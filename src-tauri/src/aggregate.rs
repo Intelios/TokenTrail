@@ -3459,16 +3459,6 @@ pub fn leaderboard_events(store: &Store, days: i64) -> DbResult<Vec<LeaderboardE
     let standings = daily_standings(store)?;
     let (names, days_map) = (&standings.names, &standings.days);
     let n_models = names.len();
-    let conn = store.read_conn();
-
-    let mut aliased_models: HashSet<String> = HashSet::new();
-    if let Ok(mut alias_stmt) = conn.prepare("SELECT alias FROM model_alias UNION SELECT canonical FROM model_alias") {
-        if let Ok(alias_rows) = alias_stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for name in alias_rows.flatten() {
-                aliased_models.insert(name);
-            }
-        }
-    }
 
     let mut cumulative: Vec<i64> = vec![0; n_models];
     // Standings, kept ordered by (tokens desc, id asc). Only the day's active
@@ -3504,11 +3494,13 @@ pub fn leaderboard_events(store: &Store, days: i64) -> DbResult<Vec<LeaderboardE
             seen_pre_window = true;
         }
 
-        // 1. First seen & record days
+        // 1. First seen & record days. `daily_standings` already resolves every
+        //    event's display name at its timestamp, so renamed, merged, and
+        //    cutover-split models naturally carry their real earliest sighting.
         for (model, daily_tokens) in day_models {
             if first_seen[*model].is_none() {
                 first_seen[*model] = Some(d.clone());
-                if in_window && !aliased_models.contains(&names[*model]) {
+                if in_window {
                     events.push(LeaderboardEvent {
                         kind: "first_seen".into(),
                         model: names[*model].clone(),
@@ -5347,10 +5339,119 @@ mod tests {
         assert!(!events.iter().any(|e| e.model == "hidden-x"));
         // raw-a2 folded into raw-a1
         assert!(events.iter().all(|e| e.model != "raw-a2"));
-        // merged/aliased model raw-a1 does NOT emit first_seen
-        assert!(!events.iter().any(|e| e.kind == "first_seen" && e.model == "raw-a1"));
+        // Merged launch-day variants emit one first_seen under the canonical name
+        let merged_fs: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "first_seen" && e.model == "raw-a1")
+            .collect();
+        assert_eq!(merged_fs.len(), 1);
+        assert_eq!(merged_fs[0].tokens, 1100);
         // unmerged model DOES emit first_seen
         assert!(events.iter().any(|e| e.kind == "first_seen" && e.model == "unmerged-model"));
+    }
+
+    #[test]
+    fn leaderboard_first_seen_follows_rename_and_preserves_history() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        let day_ms = 86_400_000i64;
+        let noon_days_ago = |d: i64| (now / day_ms - d) * day_ms + 43_200_000;
+        let pre_day = noon_days_ago(50);
+        let yesterday = noon_days_ago(1);
+        let today = noon_days_ago(0);
+
+        store
+            .insert_events(&[
+                // Established model with pre-window history, later renamed
+                test_event("raw-old", pre_day, 10_000),
+                test_event("raw-old", today, 1_000),
+                // Brand-new model appearing yesterday and climbing today, renamed to Model A
+                test_event("raw-new", yesterday, 2_000),
+                test_event("raw-new", today, 20_000),
+                // Pre-window variant merged with a variant first logged today
+                test_event("merge-old", pre_day, 4_000),
+                test_event("merge-new", today, 500),
+                // Brand-new single-day model appearing today only, renamed to Model B
+                test_event("raw-today-only", today, 3_000),
+            ])
+            .unwrap();
+
+        store.rename_model("raw-old", "Old Display").unwrap();
+        store.rename_model("raw-new", "Model A").unwrap();
+        store.rename_model("raw-today-only", "Model B").unwrap();
+        store
+            .merge_models(&["merge-old".into(), "merge-new".into()], "merge-new")
+            .unwrap();
+
+        // 30-day window:
+        let events30 = leaderboard_events(&store, 30).unwrap();
+        let first_seens30: Vec<_> = events30.iter().filter(|e| e.kind == "first_seen").collect();
+
+        // Both renamed new models emit first_seen under their display names
+        let fs_a = first_seens30
+            .iter()
+            .find(|e| e.model == "Model A")
+            .expect("renamed multi-day new model emits first_seen");
+        assert_eq!(fs_a.tokens, 2_000);
+
+        let fs_b = first_seens30
+            .iter()
+            .find(|e| e.model == "Model B")
+            .expect("renamed day-1 model emits first_seen");
+        assert_eq!(fs_b.tokens, 3_000);
+
+        // Day-1 overtakes remain intentionally absent for Model B, while Model A overtakes on day 2
+        assert!(!events30
+            .iter()
+            .any(|e| e.kind == "overtake" && e.model == "Model B"));
+        assert!(events30
+            .iter()
+            .any(|e| e.kind == "overtake" && e.model == "Model A"));
+
+        // Models with pre-window history (renamed or merged) do not emit a spurious 30D first_seen
+        assert!(!first_seens30.iter().any(|e| e.model == "Old Display"));
+        assert!(!first_seens30.iter().any(|e| e.model == "merge-new"));
+        assert!(!events30
+            .iter()
+            .any(|e| e.model == "raw-new" || e.model == "raw-today-only" || e.model == "raw-old"));
+
+        // ALL filter still surfaces first_seen for Model B and Old Display under their renamed names
+        let events_all = leaderboard_events(&store, 3650).unwrap();
+        assert!(events_all
+            .iter()
+            .any(|e| e.kind == "first_seen" && e.model == "Model B"));
+        assert!(events_all
+            .iter()
+            .any(|e| e.kind == "first_seen" && e.model == "Old Display"));
+    }
+
+    #[test]
+    fn leaderboard_first_seen_fires_for_dated_alias_cutover() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_ms();
+        let day_ms = 86_400_000i64;
+        let pre_day = (now / day_ms - 50) * day_ms + 43_200_000;
+        let today = (now / day_ms) * day_ms + 43_200_000;
+        let cut = today - 3_600_000;
+
+        store
+            .insert_events(&[
+                test_event("deepseek-flash", pre_day, 10_000),
+                test_event("deepseek-flash", today, 5_000),
+            ])
+            .unwrap();
+        store
+            .rename_model("deepseek-flash", "DeepSeek V4.1 Flash")
+            .unwrap();
+        store
+            .split_model_alias("deepseek-flash", cut, "DeepSeek V4.2 Flash")
+            .unwrap();
+
+        let events = leaderboard_events(&store, 30).unwrap();
+        let first_seens: Vec<_> = events.iter().filter(|e| e.kind == "first_seen").collect();
+        assert_eq!(first_seens.len(), 1);
+        assert_eq!(first_seens[0].model, "DeepSeek V4.2 Flash");
+        assert_eq!(first_seens[0].tokens, 5_000);
     }
 
     #[test]
