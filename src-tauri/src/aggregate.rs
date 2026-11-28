@@ -23,7 +23,7 @@ const WC_KEY: &str = "CASE WHEN COALESCE(u.purpose,'chat')='chat' AND COALESCE(u
 
 /// Housekeeping purposes support the chat rather than do its work; a session's
 /// headline model list is built from everything else (main thread, sub-agents).
-const WC_WORK: &str = "COALESCE(u.purpose,'chat') NOT IN ('title','compaction','branch_summary','goal_verification','commit_message')";
+const WC_WORK: &str = "COALESCE(u.purpose,'chat') NOT IN ('title','compaction','branch_summary','goal_verification','commit_message','step_summary')";
 
 #[derive(Debug, Serialize)]
 pub struct UsagePurposeRow {
@@ -4346,6 +4346,23 @@ mod tests {
             subagent_id: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn wackcode_step_summaries_are_housekeeping_like_titles() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let base = 1_760_000_000_000_i64;
+        let mut summary = wackcode_event("s2", base + 1000, 7);
+        summary.purpose = Some("step_summary".into());
+        summary.model = Some("claude-haiku-4-5".into());
+        store.insert_events(&[wackcode_event("s1", base, 100), summary]).unwrap();
+        let d = wackcode_detail(&store, 3650).unwrap();
+        let purposes: Vec<(&str, i64)> = d.by_purpose.iter().map(|p| (p.purpose.as_str(), p.tokens)).collect();
+        assert_eq!(purposes, vec![("code", 100), ("step_summary", 7)]);
+        // the summariser's small model stays out of the chat's headline models
+        assert_eq!(d.sessions_list[0].models, vec!["claude-sonnet-4-5"]);
+        let calls = wackcode_session_calls(&store, "chat-1").unwrap();
+        assert_eq!(calls.iter().map(|c| c.purpose.as_str()).collect::<Vec<_>>(), vec!["code", "step_summary"]);
     }
 
     #[test]

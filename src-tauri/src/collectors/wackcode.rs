@@ -84,6 +84,7 @@ fn parse(line: &str) -> Result<Option<UsageEvent>, String> {
             "branch_summary",
             "goal_verification",
             "commit_message",
+            "step_summary",
         ]
         .contains(&r.purpose.as_str())
         || !["completed", "failed", "cancelled"].contains(&r.outcome.as_str())
@@ -327,6 +328,13 @@ mod tests {
         assert_eq!(parse(&value.to_string()).unwrap().unwrap().mode.as_deref(), Some("chat"));
         value["mode"] = "plan".into();
         assert!(parse(&value.to_string()).is_err());
+        // WackCode 3.0's step summaries are a purpose of their own.
+        value["mode"] = serde_json::Value::Null;
+        value["purpose"] = "step_summary".into();
+        assert_eq!(parse(&value.to_string()).unwrap().unwrap().purpose.as_deref(), Some("step_summary"));
+        value["purpose"] = "step_summaries".into();
+        assert!(parse(&value.to_string()).is_err(), "only the ledger's own spellings");
+        value["purpose"] = "chat".into();
         value["mode"] = serde_json::Value::Null;
         assert!(parse(&value.to_string()).unwrap().is_some());
         let (home, store, file) = setup("wackcode-invalid");

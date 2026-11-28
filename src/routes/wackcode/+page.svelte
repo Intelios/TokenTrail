@@ -42,6 +42,7 @@
     'branch_summary',
     'goal_verification',
     'commit_message',
+    'step_summary',
   ];
   const PURPOSE_LABELS: Record<string, string> = {
     code: 'Code',
@@ -52,6 +53,7 @@
     branch_summary: 'Branch summaries',
     goal_verification: 'Goal verification',
     commit_message: 'Commit messages',
+    step_summary: 'Step summaries',
   };
   const PURPOSE_TAGS: Record<string, string> = {
     code: 'CODE',
@@ -62,6 +64,7 @@
     branch_summary: 'BRANCH',
     goal_verification: 'VERIFY',
     commit_message: 'COMMIT',
+    step_summary: 'STEPS',
   };
   const PURPOSE_COLORS: Record<string, string> = {
     code: '#00c2c2', // cyn — the WackCode signature
@@ -72,8 +75,9 @@
     branch_summary: '#ff1f6f',
     goal_verification: '#ff4d00',
     commit_message: '#8a8578',
+    step_summary: '#c45fb0',
   };
-  const HOUSEKEEPING = ['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message'];
+  const HOUSEKEEPING = ['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary'];
 
   let days = $state(readPref(PREF_DAYS, 90, (v) => RANGES.some(([d]) => d === v)));
   let detail = $state<WackCodeDetail | null>(null);

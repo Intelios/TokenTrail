@@ -70,12 +70,12 @@
           // Deterministic per seed: chats, their call timelines and every
           // aggregate are derived from the same rows the "backend" would store.
           const WC_PURPOSES = [
-            ['chat', 0.62], ['subagent', 0.21], ['compaction', 0.05], ['title', 0.05],
+            ['chat', 0.58], ['subagent', 0.21], ['compaction', 0.05], ['title', 0.05], ['step_summary', 0.04],
             ['branch_summary', 0.03], ['goal_verification', 0.025], ['commit_message', 0.015],
           ];
           // Chat mode never touches coding features: main calls and titles only
           const WC_CHAT_PURPOSES = [['chat', 0.88], ['title', 0.12]];
-          const WC_HK = new Set(['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message']);
+          const WC_HK = new Set(['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary']);
           // mirrors the backend's derived key: a main-thread call is Code work
           // unless it came from a real Chat mode session
           const wcKey = (purpose, mode) => (purpose === 'chat' ? mode : purpose);

@@ -13,7 +13,8 @@ nullable `workspace` (execution directory), `provider`, `model`, `purpose`, null
 `subagent_id`, `outcome`, optional `mode`, and nullable `tokens`.
 
 Purposes: `chat`, `subagent`, `title`, `compaction`, `branch_summary`, `goal_verification`,
-`commit_message`. Outcomes: `completed`, `failed`, `cancelled`. Sub-agent identity is
+`commit_message`, `step_summary` (a settled group of steps' one-line label, from its own small
+model). Outcomes: `completed`, `failed`, `cancelled`. Sub-agent identity is
 independent of purpose: a child's compaction still belongs to that child and parent chat.
 
 `mode` is the app mode the call ran in: `code` (the coding agent) or `chat` (Chat mode).
