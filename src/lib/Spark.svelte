@@ -13,6 +13,7 @@
     color = 'var(--org)',
     stroke = 1.4,
     delay = 0,
+    animate = true,
   }: {
     values: number[];
     width?: number;
@@ -20,13 +21,14 @@
     color?: string;
     stroke?: number;
     delay?: number;
+    animate?: boolean;
   } = $props();
 
   let pathEl: SVGPathElement | undefined = $state();
   const d = $derived(sparkPathD(values, width, height));
 
   onMount(() => {
-    if (!pathEl) return;
+    if (!pathEl || !animate) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const len = Math.ceil(pathEl.getTotalLength()) + 2;
     pathEl.style.strokeDasharray = String(len);
