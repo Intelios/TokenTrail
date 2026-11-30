@@ -663,6 +663,9 @@
                   active_days: Math.max(1, Math.min(Math.round((args.days ?? 90) * 0.6), 42)),
                 }));
               case 'get_model_comparison': return modelComparisonMock(args);
+              case 'get_leaderboard_events': return [
+                { kind: 'first_seen', model: 'kimi-k3', other_model: null, rank: null, date: '2026-11-28', tokens: 194000, tenure_days: null },
+              ];
               case 'get_daily_by_model': {
                 const n = Math.min(args.days ?? 90, 150);
                 const rows = [];
