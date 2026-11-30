@@ -1,6 +1,14 @@
+<script module lang="ts">
+  // Where the models list was left, kept across route visits within one app
+  // session so a return lands exactly where the reader stood. Not a persisted
+  // preference — a fresh session starts at the top.
+  let savedY = 0;
+  let visited = false;
+</script>
+
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { onMount, tick } from 'svelte';
+  import { beforeNavigate, goto } from '$app/navigation';
   import AnimatedNumber from '$lib/AnimatedNumber.svelte';
   import Spark from '$lib/Spark.svelte';
   import { api, type DailyModelRow, type ModelStatsRow, type LeaderboardEvent } from '$lib/api';
@@ -82,10 +90,29 @@
       events = evs;
       activeDays = ad;
       error = '';
+      // Coming back: put the scroll where it was, in the same frame the rows
+      // paint. Later loads (range pills, sync refreshes) never move it.
+      if (pendingRestore) {
+        pendingRestore = false;
+        await tick();
+        if (savedY > 0) window.scrollTo(0, savedY);
+      }
     } catch (e) {
       if (seq === loadSeq) error = String(e);
     }
   }
+
+  // A return should read as the page never having left: no entrance replay,
+  // and the scroll put back exactly where it was — top stays top.
+  const returning = visited;
+  let pendingRestore = returning;
+
+  beforeNavigate((nav) => {
+    if (!nav.to) return; // the window is closing
+    if (nav.to.url.pathname === '/models') return; // staying on the list
+    savedY = window.scrollY;
+    visited = true;
+  });
 
   // Also the first load on mount — onMount only wires the sync refresh.
   $effect(() => {
@@ -296,7 +323,7 @@
   }
 </script>
 
-<div class="mframe">
+<div class="mframe" class:no-anim={returning}>
   <!-- header -->
   <div class="thd">
     <div class="hdtitle up">
@@ -523,7 +550,7 @@
               <td class="num">{r.active_days ? fmtTokens(r.tokens / r.active_days) : '—'}</td>
               <td>
                 {#if trend && trend.length > 1}
-                  <Spark values={trend} width={94} height={20} color={modelFlat(r.model, i)} delay={200 + i * 45} />
+                  <Spark values={trend} width={94} height={20} color={modelFlat(r.model, i)} delay={200 + i * 45} animate={!returning} />
                 {:else}
                   <span class="dim">—</span>
                 {/if}
@@ -556,6 +583,13 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+  }
+
+  /* a return lands instantly where the reader stood; the staggered entrance
+     would hide the rows they came back to for over a second */
+  .mframe.no-anim .up,
+  .mframe.no-anim .gw {
+    animation: none;
   }
 
   .thd {
