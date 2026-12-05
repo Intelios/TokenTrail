@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { beforeNavigate } from '$app/navigation';
   import { page } from '$app/stores';
   import type { EChartsOption } from 'echarts';
   import Chart from '$lib/Chart.svelte';
   import AnimatedNumber from '$lib/AnimatedNumber.svelte';
   import AchievementIcon from '$lib/AchievementIcon.svelte';
   import { api, type ModelDetail, type Achievement, type Big6History } from '$lib/api';
+  import { armModelsScroll, clearModelsScroll } from '$lib/modelsScroll';
   import {
     fmtCost,
     fmtDate,
@@ -98,6 +100,34 @@
     writePref(PREF_DAYS, days);
   });
 
+  function isBacklinkClick(target: EventTarget | null): boolean {
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    return Boolean(el?.closest('a[data-models-back]'));
+  }
+
+  // Only the in-page "← All models" link (or history Back) restores the list's
+  // scroll position. Clicking "Models" in the top nav — or leaving for another
+  // section — clears the bookmark so the list opens at the top.
+  beforeNavigate((nav) => {
+    if (!nav.to) return;
+    if (nav.to.route.id === '/models/[model]') return;
+    if (nav.to.route.id === '/models') {
+      const fromBacklink = nav.type === 'link' && isBacklinkClick(nav.event?.target ?? null);
+      if (fromBacklink || nav.type === 'popstate') {
+        armModelsScroll();
+      } else {
+        clearModelsScroll();
+      }
+    } else {
+      clearModelsScroll();
+    }
+  });
+
   onMount(() => {
     const h = () => load();
     window.addEventListener('tt-sync', h);
@@ -168,7 +198,7 @@
   {:else if !detail}
     <div class="thd">
       <div class="up">
-        <a class="backlink" href="/models">← All models</a>
+        <a class="backlink" href="/models" data-models-back>← All models</a>
         <h1>{name}</h1>
         <div class="sub">No usage recorded for this model</div>
       </div>
@@ -177,7 +207,7 @@
     <!-- Header -->
     <div class="thd">
       <div class="up">
-        <a class="backlink" href="/models">← All models</a>
+        <a class="backlink" href="/models" data-models-back>← All models</a>
         <h1>{detail.model}</h1>
         <div class="sub">
           {detail.events.toLocaleString()} calls across

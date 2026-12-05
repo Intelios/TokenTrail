@@ -1,17 +1,10 @@
-<script module lang="ts">
-  // Where the models list was left, kept across route visits within one app
-  // session so a return lands exactly where the reader stood. Not a persisted
-  // preference — a fresh session starts at the top.
-  let savedY = 0;
-  let visited = false;
-</script>
-
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
   import AnimatedNumber from '$lib/AnimatedNumber.svelte';
   import Spark from '$lib/Spark.svelte';
   import { api, type DailyModelRow, type ModelStatsRow, type LeaderboardEvent } from '$lib/api';
+  import { clearModelsScroll, saveModelsScroll, takeModelsScroll } from '$lib/modelsScroll';
   import {
     fmtCost,
     fmtCostExact,
@@ -90,28 +83,35 @@
       events = evs;
       activeDays = ad;
       error = '';
-      // Coming back: put the scroll where it was, in the same frame the rows
-      // paint. Later loads (range pills, sync refreshes) never move it.
+      // Coming back from a model card: put the scroll where it was, in the same
+      // frame the rows paint. Later loads (range pills, sync refreshes) never move it.
       if (pendingRestore) {
         pendingRestore = false;
         await tick();
-        if (savedY > 0) window.scrollTo(0, savedY);
+        if (!destroyed && restoredY) window.scrollTo(0, restoredY);
       }
     } catch (e) {
       if (seq === loadSeq) error = String(e);
     }
   }
 
-  // A return should read as the page never having left: no entrance replay,
-  // and the scroll put back exactly where it was — top stays top.
-  const returning = visited;
+  // Only a return from a model card ("← All models" / history Back) lands back
+  // where the reader stood without replaying the entrance. Visiting from any
+  // other page — or clicking "Models" in the top nav — starts fresh at the top.
+  const restoredY = takeModelsScroll();
+  const returning = restoredY !== null;
   let pendingRestore = returning;
+  let destroyed = false;
 
   beforeNavigate((nav) => {
     if (!nav.to) return; // the window is closing
-    if (nav.to.url.pathname === '/models') return; // staying on the list
-    savedY = window.scrollY;
-    visited = true;
+    if (nav.to.route.id === '/models') return; // staying on the list
+    pendingRestore = false;
+    if (nav.to.route.id === '/models/[model]') {
+      saveModelsScroll(window.scrollY);
+    } else {
+      clearModelsScroll();
+    }
   });
 
   // Also the first load on mount — onMount only wires the sync refresh.
@@ -129,7 +129,10 @@
   onMount(() => {
     const h = () => load();
     window.addEventListener('tt-sync', h);
-    return () => window.removeEventListener('tt-sync', h);
+    return () => {
+      destroyed = true;
+      window.removeEventListener('tt-sync', h);
+    };
   });
 
   const sorted = $derived(
@@ -257,6 +260,19 @@
 
   function toggleGroup(id: string) {
     expandedGroups[id] = !expandedGroups[id];
+  }
+
+  // Let clicks on nested <a> links bubble to SvelteKit's client router instead of
+  // calling stopPropagation() on the link (which forces a full document reload and
+  // wipes session state like the saved scroll position).
+  function fromLink(target: EventTarget | null): boolean {
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    return Boolean(el?.closest('a'));
   }
 
   const feedItems = $derived.by(() => {
@@ -454,7 +470,9 @@
                   class="feedrow up grp-row"
                   class:expanded={expandedGroups[item.id]}
                   style="animation-delay:{Math.min(300, i * 25)}ms"
-                  onclick={() => toggleGroup(item.id)}
+                  onclick={(e) => {
+                    if (!fromLink(e.target)) toggleGroup(item.id);
+                  }}
                   role="button"
                   tabindex="0"
                   onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && toggleGroup(item.id)}
@@ -466,7 +484,6 @@
                       style="color:{modelFlat(item.model, 0)}"
                       href={modelUrl(item.model)}
                       title={item.model}
-                      onclick={(e) => e.stopPropagation()}
                     >
                       {item.model}
                     </a>
@@ -526,10 +543,16 @@
           {#each sorted as r, i}
             {@const trend = trendByModel.get(r.model)}
             {@const color = modelSwatch(r.model, i)}
-            <tr class="up" style="animation-delay:{i * 45}ms; cursor:pointer" onclick={() => goto(modelUrl(r.model))}>
+            <tr
+              class="up"
+              style="animation-delay:{i * 45}ms; cursor:pointer"
+              onclick={(e) => {
+                if (!fromLink(e.target)) goto(modelUrl(r.model));
+              }}
+            >
               <td class="rk"><span class="chip" style="background:{color}">{i + 1}</span></td>
               <td>
-                <a class="modellink" href={modelUrl(r.model)} onclick={(e) => e.stopPropagation()}>{r.model}</a>
+                <a class="modellink" href={modelUrl(r.model)}>{r.model}</a>
                 {#if r.sources.length}
                   <div class="tagrow">
                     {#each r.sources as s}
