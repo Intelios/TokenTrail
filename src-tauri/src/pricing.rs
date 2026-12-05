@@ -917,6 +917,48 @@ mod tests {
     }
 
     #[test]
+    fn amazon_ergo_1_prices() {
+        // Amazon Ergo 1.0 (launched 2026-12-01) lists on Bedrock Global at
+        // $1.00 input / $3.00 output with $0.03 cached read and $1.25 30-min
+        // cache write (Flex and Batch share the same list rate; discounted
+        // third-party OpenRouter endpoints are deliberately ignored). The US
+        // cross-region inference profile (`us.amazon.ergo-1.0`) carries a
+        // 10% regional surcharge ($1.10/$3.30/$0.033/$1.375).
+        for model in [
+            "ergo-1.0",
+            "ergo-1-0",
+            "amazon/ergo-1.0",
+            "amazon.ergo-1.0",
+            "global.amazon.ergo-1.0",
+            "bedrock/global.amazon.ergo-1.0",
+            "amazon-ergo-1.0",
+            "ergo",
+            "ergo:cloud",
+            "Amazon-FMR/Ergo",
+        ] {
+            let r = rates_for(model).unwrap_or_else(|| panic!("missing rates for {model}"));
+            assert_eq!(r.input, 1.0, "{model}");
+            assert_eq!(r.output, 3.0, "{model}");
+            assert_eq!(r.cache_read, 0.03, "{model}");
+            assert_eq!(r.cache_write, 1.25, "{model}");
+        }
+        for model in ["us.amazon.ergo-1.0", "bedrock/us.amazon.ergo-1.0"] {
+            let r = rates_for(model).unwrap_or_else(|| panic!("missing rates for {model}"));
+            assert_eq!(r.input, 1.1, "{model}");
+            assert_eq!(r.output, 3.3, "{model}");
+            assert_eq!(r.cache_read, 0.033, "{model}");
+            assert_eq!(r.cache_write, 1.375, "{model}");
+        }
+        // 1M input ($1.00) + 1M cache write ($1.25) + 1M cache read ($0.03) + 1M output ($3.00) = $5.28
+        let e = event(Some("amazon/ergo-1.0"), 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        let cost = cost_usd(e.model.as_deref(), &e).unwrap();
+        assert!((cost - 5.28).abs() < 1e-9);
+        // Unreleased / unknown Ergo versions do not inherit 1.0 rates.
+        assert!(rates_for("ergo-2.0").is_none());
+        assert!(rates_for("ergo-unknown").is_none());
+    }
+
+    #[test]
     fn dated_family_rates_follow_event_time() {
         let r = |input| Rates { input, output: 0.0, cache_read: 0.0, cache_write: 0.0 };
         let cut = parse_until("2026-10-17").unwrap();
