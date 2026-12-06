@@ -42,11 +42,16 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 ts: r.get::<_, i64>(4)?,
                 duration_ms: r.get::<_, Option<i64>>(5)?,
                 ttft_ms: r.get::<_, Option<i64>>(6)?,
-                input_tokens: r.get::<_, i64>(7)?,
+                // ZCode's `input_tokens` is the provider-normalized total input:
+                // cache creation and cache read are breakdowns inside it (see
+                // upstream token-usage.md). Storing it whole would bill cache
+                // hits again at the full input rate.
+                input_tokens: (r.get::<_, i64>(7)? - r.get::<_, i64>(10)? - r.get::<_, i64>(11)?).max(0),
                 output_tokens: r.get::<_, i64>(8)?,
                 reasoning_tokens: r.get::<_, Option<i64>>(9)?,
                 cache_write_tokens: r.get::<_, i64>(10)?,
                 cache_read_tokens: r.get::<_, i64>(11)?,
+                cache_write_1h_tokens: None,
                 is_subagent: false,
                 estimated: false,
                 purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
@@ -89,7 +94,7 @@ mod tests {
              );
              INSERT INTO session VALUES ('s1', '/Users/jack/proj');
              INSERT INTO model_usage (id, session_id, model_id, started_at, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens)
-               VALUES ('m1', 's1', 'deepseek-v4-flash:0731-cloud', 1754000000000, 100, 200, 300, 400);
+               VALUES ('m1', 's1', 'deepseek-v4-flash:0731-cloud', 1754000000000, 800, 200, 300, 400);
              INSERT INTO model_usage (id, session_id, model_id, started_at, input_tokens)
                VALUES ('m2', 's1', 'deepseek-v4-flash:0731-cloud', 1754000001000, 0);",
         )

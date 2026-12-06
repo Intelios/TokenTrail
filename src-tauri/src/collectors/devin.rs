@@ -173,6 +173,7 @@ fn from_message(
         reasoning_tokens: None, // output_tokens already includes thinking
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        cache_write_1h_tokens: None,
         duration_ms: metrics.get("total_time_ms").and_then(|x| x.as_i64()),
         ttft_ms: metrics.get("ttft_ms").and_then(|x| x.as_i64()),
         is_subagent: false,

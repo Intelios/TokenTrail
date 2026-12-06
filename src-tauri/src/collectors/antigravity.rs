@@ -13,8 +13,9 @@ use std::path::Path;
 ///                            9: thinking, 11: request_id }
 ///     9:  timing          { 4: start Timestamp{1: s, 2: ns}, 8: elapsed Duration }
 ///     19: model id string (e.g. "gemini-3.7-flash")
-/// `output_total` is thinking + response_output; per repo convention reasoning
-/// is kept out of output_tokens. Rows are append-only with a contiguous `idx`,
+/// `output_total` is thinking + response_output; thinking bills at the output
+/// rate, so stored output_tokens is output_total whole and thinking stays the
+/// informational reasoning subset inside it. Rows are append-only with a contiguous `idx`,
 /// so a per-file watermark on idx keeps re-ingestion cheap and idempotent.
 ///
 /// Antigravity builds from Aug 2026 dropped the absolute timestamp (timing
@@ -123,10 +124,15 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 provider_name: None,
                 model: g.model,
                 input_tokens: g.input,
-                output_tokens: g.output_total - thinking,
+                // `output_total` is thinking plus response output, and thinking
+                // bills at the output rate — so stored output carries both.
+                // reasoning_tokens stays the informational subset inside it,
+                // the invariant every source shares.
+                output_tokens: g.output_total,
                 reasoning_tokens: (thinking > 0).then_some(thinking),
                 cache_read_tokens: g.cache_read,
                 cache_write_tokens: 0,
+                cache_write_1h_tokens: None,
                 duration_ms,
                 ttft_ms: None,
                 is_subagent: false,
@@ -660,7 +666,7 @@ mod tests {
             .unwrap();
         assert_eq!(model, "gemini-3.7-flash");
         assert_eq!(input, 1000);
-        assert_eq!(output, 200); // 300 total - 100 thinking
+        assert_eq!(output, 300); // output_total carries thinking; reasoning stays informational
         assert_eq!(reasoning, Some(100));
         assert_eq!(cache, 5000);
         assert_eq!(provider.as_deref(), Some("google"));

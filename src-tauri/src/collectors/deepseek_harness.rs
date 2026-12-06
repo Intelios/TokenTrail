@@ -96,6 +96,7 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
             cache_read_tokens: c.cache_read,
             // The harness reports no separate cache-write count.
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent,

@@ -1223,7 +1223,7 @@ pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<Mo
     let sql = format!(
         "SELECT COALESCE(a.canonical, u.model, 'unknown'),
                 COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(CASE WHEN u.source = 'antigravity' THEN u.output_tokens + COALESCE(u.reasoning_tokens,0) ELSE u.output_tokens END),0),
+                COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
                 COALESCE(SUM(u.reasoning_tokens),0),
                 COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id),
@@ -1376,9 +1376,9 @@ fn comparison_timing(
 ) -> DbResult<TimingStats> {
     let eligible = "u.estimated = 0 AND u.duration_ms > 0
                     AND (u.outcome IS NULL OR u.outcome NOT IN ('failed','cancelled'))";
-    let generated = "CASE WHEN u.source = 'antigravity'
-                          THEN u.output_tokens + COALESCE(u.reasoning_tokens,0)
-                          ELSE u.output_tokens END";
+    // output_tokens includes output-billable reasoning at every source, so
+    // generated output is the same column everywhere.
+    let generated = "u.output_tokens";
     let sql = format!(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN u.ttft_ms > 0 THEN 1 ELSE 0 END),0),
@@ -1446,9 +1446,7 @@ fn comparison_side(
     let totals_sql = format!(
         "SELECT COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM(CASE WHEN u.source = 'antigravity'
-                                  THEN u.output_tokens + COALESCE(u.reasoning_tokens,0)
-                                  ELSE u.output_tokens END),0),
+                COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.reasoning_tokens),0), COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0),
                 COUNT(DISTINCT u.source || char(31) || u.session_id),
                 COALESCE(SUM(CASE WHEN u.is_subagent = 1 THEN {T} ELSE 0 END),0),
@@ -2236,7 +2234,7 @@ pub fn family_detail(store: &Store, family: &str, days: i64) -> DbResult<Option<
 
     let totals_sql = format!(
         "SELECT COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(CASE WHEN u.source = 'antigravity' THEN u.output_tokens + COALESCE(u.reasoning_tokens,0) ELSE u.output_tokens END),0),
+                COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
                 COALESCE(SUM(u.reasoning_tokens),0),
                 COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0), COUNT(DISTINCT u.session_id),
@@ -2883,7 +2881,7 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
 
     let sql = format!(
         "SELECT COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(CASE WHEN u.source = 'antigravity' THEN u.output_tokens + COALESCE(u.reasoning_tokens,0) ELSE u.output_tokens END),0),
+                COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
                 COALESCE(SUM(u.reasoning_tokens),0),
                 COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0), COUNT(DISTINCT u.session_id),
@@ -2927,7 +2925,7 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
         "SELECT COALESCE(a.canonical, u.model, 'unknown'),
                 COALESCE(SUM({T}),0),
                 COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(CASE WHEN u.source = 'antigravity' THEN u.output_tokens + COALESCE(u.reasoning_tokens,0) ELSE u.output_tokens END),0),
+                COALESCE(SUM(u.output_tokens),0),
                 SUM(u.n),
                 COUNT(DISTINCT u.session_id),
                 SUM(u.cost_usd),
@@ -4057,6 +4055,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -4336,6 +4335,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: Some(1000),
             ttft_ms: None,
             is_subagent: false,
@@ -5034,8 +5034,9 @@ mod tests {
                 UsageEvent {
                     source: Source::Antigravity,
                     input_tokens: 600,
-                    // Antigravity stores output_total - thinking in output_tokens
-                    output_tokens: 150,
+                    // At the v1 invariant Antigravity's output carries thinking:
+                    // 150 visible + 150 thinking, reasoning informational inside it
+                    output_tokens: 300,
                     reasoning_tokens: Some(150),
                     ..test_event("claude-3-7-sonnet", now - 2000, 0)
                 },
@@ -6619,7 +6620,7 @@ mod tests {
     }
 
     #[test]
-    fn model_comparison_antigravity_generated_output_excludes_reasoning_from_total() {
+    fn model_comparison_generated_output_is_uniform_across_sources() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let now = now_ms();
         let mut gravity = wrapped_event("generated-a", "generated-a", now, 100, None, None, false);
@@ -6642,17 +6643,17 @@ mod tests {
         let cmp = model_comparison(&store, "generated-a", "generated-b", 0, 1000)
             .unwrap()
             .unwrap();
-        assert_eq!(cmp.a.tokens, 129);
-        assert_eq!(cmp.a.output_tokens, 20);
-        assert_eq!(cmp.a.reasoning_tokens, 30);
-        assert_eq!(cmp.a.generated_output, 50);
-        assert_close(cmp.a.timing.end_to_end_output_tps.unwrap(), 50.0);
-        assert_close(cmp.a.timing.generation_output_tps.unwrap(), 62.5);
-        assert_eq!(cmp.b.tokens, 129);
-        assert_eq!(cmp.b.reasoning_tokens, 30);
-        assert_eq!(cmp.b.generated_output, 20);
-        assert_close(cmp.b.timing.end_to_end_output_tps.unwrap(), 20.0);
-        assert_close(cmp.b.timing.generation_output_tps.unwrap(), 25.0);
+        // Antigravity used to carry thinking outside output_tokens; at the v1
+        // invariant both sources store output the same way, so generated output
+        // and the speed figures derived from it match exactly.
+        for cmp in [cmp.a, cmp.b] {
+            assert_eq!(cmp.tokens, 129);
+            assert_eq!(cmp.output_tokens, 20);
+            assert_eq!(cmp.reasoning_tokens, 30);
+            assert_eq!(cmp.generated_output, 20);
+            assert_close(cmp.timing.end_to_end_output_tps.unwrap(), 20.0);
+            assert_close(cmp.timing.generation_output_tps.unwrap(), 25.0);
+        }
     }
 
     #[test]
@@ -6800,8 +6801,7 @@ mod tests {
                     u.cost_usd IS NOT NULL, date(u.ts/1000,'unixepoch'), strftime('%H', u.ts/1000,'unixepoch'),
                     COALESCE(a.canonical, u.model, 'unknown'), {NOT_HIDDEN},
                     SUM(u.n), SUM({TOKENS}), SUM(u.cost_usd), COALESCE(SUM(u.reasoning_tokens), 0),
-                    SUM(CASE WHEN u.source = 'antigravity' THEN u.output_tokens + COALESCE(u.reasoning_tokens,0)
-                             ELSE u.output_tokens END),
+                    SUM(u.output_tokens),
                     MIN(u.min_ts), MAX(u.max_ts), COUNT(*)
              FROM {from} u
              LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts

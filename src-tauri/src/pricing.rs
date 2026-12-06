@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::models::{Source, UsageEvent};
+use crate::models::UsageEvent;
+#[cfg(test)]
+use crate::models::Source;
 
 // Approximate API list prices (USD per million tokens) from a LiteLLM-style
 // snapshot. Every cost figure in the app is an "API-equivalent estimate",
@@ -14,6 +16,11 @@ struct Rates {
     output: f64,
     cache_read: f64,
     cache_write: f64,
+    /// Cache creation at the 1-hour TTL, where the provider prices it separately
+    /// (Anthropic: 2x input where the 5-minute write is 1.25x). Missing means
+    /// the family makes no distinction, and 1-hour writes price as 5-minute ones.
+    #[serde(default)]
+    cache_write_1h: Option<f64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -136,43 +143,42 @@ fn rates_at(model: &str, ts_ms: i64) -> Option<Rates> {
 /// the bundled list prices. Returns `None` when the model is unknown or missing.
 #[allow(clippy::too_many_arguments)]
 pub fn cost_for(
-    source: Source,
     model: Option<&str>,
     ts_ms: i64,
     input_tokens: i64,
     output_tokens: i64,
-    reasoning_tokens: Option<i64>,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
+    cache_write_1h_tokens: Option<i64>,
 ) -> Option<f64> {
     let r = rates_at(model?, ts_ms)?;
-    // Providers bill thinking tokens at the output rate. Most collectors report
-    // output including thinking (already covered by r.output); Antigravity is
-    // the one that subtracts thinking from output_tokens, so its reasoning
-    // column is billed here to keep costs comparable across harnesses.
-    let reasoning = match source {
-        Source::Antigravity => reasoning_tokens.unwrap_or(0),
-        _ => 0,
-    };
+    // output_tokens includes output-billable reasoning at every source (the
+    // stored invariant), so no source adds its reasoning column on top.
+    // cache_write_tokens is the whole cache write; cache_write_1h_tokens is the
+    // 1-hour-TTL subset inside it, surcharged to the 1-hour rate where the
+    // family carries one ( Anthropic: 2x input vs 1.25x). Rows with no
+    // recorded split (NULL) price everything at the 5-minute rate — the
+    // pre-split approximation, exact for providers without a 1-hour TTL.
+    let cw_1h = cache_write_1h_tokens.unwrap_or(0).min(cache_write_tokens);
     Some(
         (input_tokens as f64 * r.input
             + cache_write_tokens as f64 * r.cache_write
+            + cw_1h as f64 * (r.cache_write_1h.unwrap_or(r.cache_write) - r.cache_write)
             + cache_read_tokens as f64 * r.cache_read
-            + (output_tokens + reasoning) as f64 * r.output)
+            + output_tokens as f64 * r.output)
             / 1_000_000.0,
     )
 }
 
 pub fn cost_usd(model: Option<&str>, e: &UsageEvent) -> Option<f64> {
     cost_for(
-        e.source,
         model,
         e.ts,
         e.input_tokens,
         e.output_tokens,
-        e.reasoning_tokens,
         e.cache_read_tokens,
         e.cache_write_tokens,
+        e.cache_write_1h_tokens,
     )
 }
 
@@ -206,6 +212,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: cr,
             cache_write_tokens: cw,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -298,18 +305,33 @@ mod tests {
     }
 
     #[test]
-    fn bills_antigravity_reasoning_as_output() {
-        let mut e = event(Some("gemini-3.7-flash"), 0, 0, 0, 200);
-        e.source = Source::Antigravity;
-        e.reasoning_tokens = Some(100);
-        // 300 total output tokens billed at $3.75/M = $0.001125
+    fn reasoning_is_never_billed_on_top_of_output() {
+        // At every source output_tokens already includes output-billable
+        // reasoning, so the informational reasoning column must never price
+        // again — Antigravity included, since the accounting migration folded
+        // its thinking back into output.
+        for source in [Source::Antigravity, Source::Gemini, Source::Zcode] {
+            let mut e = event(Some("gemini-3.7-flash"), 0, 0, 0, 200);
+            e.source = source;
+            e.reasoning_tokens = Some(100);
+            // 200 output tokens at $3.75/M = $0.00075, regardless of reasoning.
+            let cost = cost_usd(e.model.as_deref(), &e).unwrap();
+            assert!((cost - 0.00075).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn prices_1h_cache_writes_at_the_1h_rate() {
+        // claude-opus-5.5: input $4, cache_write (5m) $5, cache_write_1h $8.
+        let mut e = event(Some("claude-opus-5.5"), 1_000_000, 1_000_000, 0, 0);
+        e.cache_write_1h_tokens = Some(1_000_000);
+        // 1M input*4 + the write surcharged to the 1h rate: 1M*(8-5) extra + 1M*5 base = $12
         let cost = cost_usd(e.model.as_deref(), &e).unwrap();
-        assert!((cost - 0.001125).abs() < 1e-12);
-        // The same event under a source that reports output including thinking
-        // (e.g. Gemini CLI) is not double-billed for reasoning.
-        e.source = Source::Gemini;
+        assert!((cost - 12.0).abs() < 1e-9);
+        // No recorded split: everything prices at the 5-minute rate.
+        e.cache_write_1h_tokens = None;
         let cost = cost_usd(e.model.as_deref(), &e).unwrap();
-        assert!((cost - 0.00075).abs() < 1e-12);
+        assert!((cost - 9.0).abs() < 1e-9);
     }
 
     #[test]
@@ -960,7 +982,7 @@ mod tests {
 
     #[test]
     fn dated_family_rates_follow_event_time() {
-        let r = |input| Rates { input, output: 0.0, cache_read: 0.0, cache_write: 0.0 };
+        let r = |input| Rates { input, output: 0.0, cache_read: 0.0, cache_write: 0.0, cache_write_1h: None };
         let cut = parse_until("2026-10-17").unwrap();
         let f = Family {
             prefix: "deepseek-flash".into(),

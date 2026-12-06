@@ -43,8 +43,28 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
     let msg = v.get("message")?;
     let usage = msg.get("usage")?;
     let get = |k: &str| usage.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
-    let (input, output, cr, cw) =
+    let (input, output, cr, cw_total) =
         (get("input_tokens"), get("output_tokens"), get("cache_read_input_tokens"), get("cache_creation_input_tokens"));
+    // Anthropic splits cache creation by TTL: the 1-hour write bills at twice
+    // the input rate where the 5-minute write bills at 1.25x. `cache_write_tokens`
+    // keeps the whole write so token totals are unaffected; the 1-hour part is
+    // the informational subset pricing surcharges, the same shape reasoning
+    // tokens have inside output. Older log lines carry only the total, so
+    // their split is unknown (NULL) and everything prices at the 5-minute rate.
+    let cc = usage.get("cache_creation");
+    let cw_1h = cc
+        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+        .and_then(|x| x.as_i64());
+    // A line can carry the breakdown without the top-level total; reconstruct
+    // it from the parts rather than drop the write.
+    let cw = if cw_total > 0 {
+        cw_total
+    } else {
+        cc.and_then(|c| c.get("ephemeral_5m_input_tokens"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            + cw_1h.unwrap_or(0)
+    };
     if input + output + cr + cw == 0 {
         return None; // empty "usage":{} sidechain markers
     }
@@ -72,6 +92,7 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
             .and_then(|x| x.as_i64()),
         cache_read_tokens: cr,
         cache_write_tokens: cw,
+        cache_write_1h_tokens: cw_1h,
         duration_ms: None,
         ttft_ms: None,
         is_subagent: is_sub_path
@@ -131,6 +152,22 @@ mod tests {
         assert_eq!(model, "claude-opus-5");
         // nothing new on an immediate re-run
         assert_eq!(collect(&store, &home).unwrap(), 0);
+    }
+
+
+    #[test]
+    fn splits_cache_writes_by_ttl() {
+        let line = r#"{"type":"assistant","sessionId":"sess-t","cwd":"/Users/jack/proj","timestamp":"2026-08-01T10:00:05.000Z","requestId":"req-t","message":{"id":"msg_t","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":150}}}}"#;
+        let ev = parse_line(line, false).unwrap();
+        // cache_write_tokens keeps the whole write; the 1-hour part is the
+        // informational subset pricing surcharges
+        assert_eq!(ev.cache_write_tokens, 200);
+        assert_eq!(ev.cache_write_1h_tokens, Some(150));
+        // no breakdown: the split is unknown, not zero
+        let line = r#"{"type":"assistant","sessionId":"sess-t","cwd":"/Users/jack/proj","timestamp":"2026-08-01T10:00:05.000Z","requestId":"req-t","message":{"id":"msg_t","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300}}}"#;
+        let ev = parse_line(line, false).unwrap();
+        assert_eq!(ev.cache_write_tokens, 200);
+        assert_eq!(ev.cache_write_1h_tokens, None);
     }
 
     #[test]

@@ -1059,6 +1059,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: Some(1000),
             ttft_ms: Some(100),
             is_subagent: false,

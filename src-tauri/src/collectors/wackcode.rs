@@ -115,6 +115,7 @@ fn parse(line: &str) -> Result<Option<UsageEvent>, String> {
         reasoning_tokens: None,
         cache_read_tokens: t.cache_read,
         cache_write_tokens: t.cache_write,
+        cache_write_1h_tokens: None,
         duration_ms: Some(r.duration_ms),
         ttft_ms: None,
         is_subagent: r.subagent_id.is_some(),

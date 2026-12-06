@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS usage_event (
     reasoning_tokens INTEGER,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER,
     duration_ms INTEGER,
     ttft_ms INTEGER,
     is_subagent INTEGER NOT NULL DEFAULT 0,
@@ -328,6 +329,128 @@ fn rollup_triggers() -> String {
     )
 }
 
+/// Reprice every row of `usage_event` in place. Runs inside the caller's
+/// transaction with the rollup triggers already dropped — `reprice_all` and
+/// the accounting migration share it, and neither may open a nested one.
+fn reprice_rows(conn: &Connection) -> rusqlite::Result<usize> {
+    // (id, source, model, ts, input, output, reasoning, cache_read, cache_write, cache_write_1h)
+    type Row = (i64, String, Option<String>, i64, i64, i64, Option<i64>, i64, i64, Option<i64>);
+    let rows: Vec<Row> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, source, model, ts, input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_tokens, cache_write_tokens, cache_write_1h_tokens FROM usage_event",
+        )?;
+        let q = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?;
+        q.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut n = 0usize;
+    for (id, _source_s, model, ts, input, output, _reasoning, cr, cw, cw_1h) in rows {
+        let cost = pricing::cost_for(model.as_deref(), ts, input, output, cr, cw, cw_1h);
+        n += conn.execute(
+            "UPDATE usage_event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1",
+            params![id, cost],
+        )?;
+    }
+    Ok(n)
+}
+
+
+/// Version of the token-accounting invariant the stored rows satisfy. 0 rows
+/// (anything written before v1) carry provider-shaped counts: Codex and ZCode
+/// stored the total input side as `input_tokens` with the cache buckets inside
+/// it, Gemini kept cached input inside input and thinking out of output, and
+/// OpenCode/Antigravity stored output without its output-billable reasoning.
+const ACCOUNTING_VERSION: i64 = 1;
+
+/// Bring pre-fix rows to the v1 invariant (non-cached input; output includes
+/// reasoning) in one transaction: the arithmetic is not idempotent, but the
+/// transaction is — an interrupted migration rolls back whole and reruns, and
+/// the version watermark only exists once every step has landed. Repricing and
+/// the rollup rebuild ride the same transaction, so readers never see
+/// normalized tokens at stale prices.
+fn run_accounting_migration(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
+    let version: i64 = conn
+        .query_row(
+            "SELECT watermark FROM ingest_state WHERE source='accounting_version' AND path=''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if version >= ACCOUNTING_VERSION {
+        return Ok(());
+    }
+
+    // A copy to fall back to before touching history. Best-effort: the
+    // transaction is what protects the data, and a full disk or a busy WAL
+    // must never stop the app from starting. Fresh installs have nothing to
+    // lose, so they get no pointless copy.
+    let has_rows: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM usage_event)", [], |r| r.get(0))
+        .unwrap_or(false);
+    if has_rows && path != Path::new(":memory:") {
+        let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+        let backup = path.with_extension("db.pre-accounting-v1.bak");
+        if !backup.exists() {
+            let _ = std::fs::copy(path, &backup);
+        }
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    // Triggers off first: the rebuild at the end makes their per-row work waste.
+    drop_rollup_triggers(&tx)?;
+    // Inclusive-input sources: cached input was billed at the full input rate.
+    // Codex cache writes bill at (or below) the input rate, so they leave input
+    // with the reads; clamped at zero for hand-written or corrupt rows.
+    tx.execute(
+        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens - cache_write_tokens)
+         WHERE source IN ('codex','zcode')",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens)
+         WHERE source = 'gemini'",
+        [],
+    )?;
+    // Output excluding its output-billable reasoning: fold it back. The
+    // reasoning column stays informational, so this is exact, and token totals
+    // for these sources do not move.
+    tx.execute(
+        "UPDATE usage_event SET output_tokens = output_tokens + COALESCE(reasoning_tokens, 0)
+         WHERE source IN ('opencode','antigravity','gemini')",
+        [],
+    )?;
+    reprice_rows(&tx)?;
+    rebuild_rollup(&tx)?;
+    // Re-read what only the sources still know: Claude's 5m/1h write split
+    // (never stored before) and Gemini's subagent files (never globbed before).
+    // The other collectors' rows are already repaired in place; the re-reads
+    // upsert identical normalized rows and change nothing. Event identity is
+    // built from raw provider values everywhere, so this never duplicates.
+    tx.execute(
+        "DELETE FROM ingest_state WHERE source IN ('claude_code','gemini') OR source LIKE 'opencode:%'",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO ingest_state(source,path,watermark,updated_at) VALUES('accounting_version','',?1,strftime('%s','now'))
+         ON CONFLICT(source,path) DO UPDATE SET watermark=excluded.watermark",
+        [ACCOUNTING_VERSION],
+    )?;
+    tx.commit()
+}
+
 fn drop_rollup_triggers(conn: &Connection) -> rusqlite::Result<()> {
     let names: Vec<String> = conn
         .prepare(
@@ -445,6 +568,12 @@ impl Store {
             "ALTER TABLE usage_event ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // The 1-hour cache-write split is nullable: NULL means the TTL split was
+        // never recorded (legacy rows) or does not apply (every non-Claude source).
+        let _ = conn.execute(
+            "ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER",
+            [],
+        );
         if !conn
             .prepare(
                 "SELECT name FROM pragma_table_info('wackchatter_membership') WHERE name='rank'",
@@ -486,6 +615,8 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_event(source, session_id, ts DESC);",
             );
         }
+        // The accounting migration rebuilds the rollup itself when it runs.
+        run_accounting_migration(&conn, path)?;
         // Last: the rollup's triggers read every column added above.
         ensure_rollup(&conn)?;
         Ok(Self {
@@ -585,27 +716,28 @@ impl Store {
             // count as processed or make the pages refresh.
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO usage_event (source, source_event_id, ts, session_id, project, provider, provider_name, model,
-                    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
                     duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome, workspace, subagent_id, mode)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
                  ON CONFLICT(source, source_event_id) DO UPDATE SET
                     ts=excluded.ts, session_id=excluded.session_id, project=excluded.project,
                     provider=excluded.provider, provider_name=excluded.provider_name, model=excluded.model,
                     input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
                     reasoning_tokens=excluded.reasoning_tokens,
                     cache_read_tokens=excluded.cache_read_tokens, cache_write_tokens=excluded.cache_write_tokens,
+                    cache_write_1h_tokens=excluded.cache_write_1h_tokens,
                     duration_ms=excluded.duration_ms, ttft_ms=excluded.ttft_ms,
                     is_subagent=excluded.is_subagent, cost_usd=excluded.cost_usd,
                     estimated=excluded.estimated, purpose=excluded.purpose, outcome=excluded.outcome,
                     workspace=excluded.workspace, subagent_id=excluded.subagent_id, mode=excluded.mode
                  WHERE (ts, session_id, project, provider, provider_name, model,
                         input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
-                        duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome,
+                        cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome,
                         workspace, subagent_id, mode)
                     IS NOT (excluded.ts, excluded.session_id, excluded.project, excluded.provider,
                         excluded.provider_name, excluded.model, excluded.input_tokens, excluded.output_tokens,
                         excluded.reasoning_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
-                        excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent, excluded.cost_usd,
+                        excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent, excluded.cost_usd,
                         excluded.estimated, excluded.purpose, excluded.outcome, excluded.workspace,
                         excluded.subagent_id, excluded.mode)",
             )?;
@@ -617,8 +749,8 @@ impl Store {
                         side += tx.execute("UPDATE OR IGNORE usage_event SET source_event_id=?1 WHERE source='wackchatter' AND source_event_id=?2", params![incoming.source_event_id, old])?;
                         side += tx.execute("DELETE FROM usage_event WHERE source='wackchatter' AND source_event_id=?1 AND EXISTS(SELECT 1 FROM usage_event WHERE source='wackchatter' AND source_event_id=?2)", params![old, incoming.source_event_id])?;
                     }
-                    let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
-                        Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,duration_ms:r.get(11)?,ttft_ms:r.get(12)?,is_subagent:r.get(13)?,estimated:r.get(14)?,purpose:r.get(15)?,outcome:r.get(16)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(17)?))
+                    let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
+                        Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
                     }).optional()?;
                     let mut rank = ctx.rank;
                     if let Some((old, old_rank)) = previous {
@@ -665,6 +797,7 @@ impl Store {
                     e.reasoning_tokens,
                     e.cache_read_tokens,
                     e.cache_write_tokens,
+                    e.cache_write_1h_tokens,
                     e.duration_ms,
                     e.ttft_ms,
                     e.is_subagent as i64,
@@ -703,42 +836,10 @@ impl Store {
     /// changes so history reflects updated list prices.
     pub fn reprice_all(&self) -> rusqlite::Result<usize> {
         let conn = self.writer();
-        // (id, source, model, ts, input, output, reasoning, cache_read, cache_write)
-        type Row = (i64, String, Option<String>, i64, i64, i64, Option<i64>, i64, i64);
-        let rows: Vec<Row> = {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, source, model, ts, input_tokens, output_tokens, reasoning_tokens,
-                        cache_read_tokens, cache_write_tokens FROM usage_event",
-            )?;
-            let q = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })?;
-            q.collect::<Result<Vec<_>, _>>()?
-        };
         let tx = conn.unchecked_transaction()?;
         // Every row's cost moves, so one rebuild beats a trigger step per row.
         drop_rollup_triggers(&tx)?;
-        let mut n = 0usize;
-        for (id, source_s, model, ts, input, output, reasoning, cr, cw) in rows {
-            // Unknown sources behave like ZCode: no reasoning-token surcharge.
-            let source = Source::from_str(&source_s).unwrap_or(Source::Zcode);
-            let cost =
-                pricing::cost_for(source, model.as_deref(), ts, input, output, reasoning, cr, cw);
-            n += tx.execute(
-                "UPDATE usage_event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1",
-                params![id, cost],
-            )?;
-        }
+        let n = reprice_rows(&tx)?;
         rebuild_rollup(&tx)?;
         tx.commit()?;
         if n > 0 {
@@ -2471,6 +2572,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -2874,6 +2976,194 @@ mod tests {
         assert_eq!(rank, 2);
     }
 
+
+    /// Seed pre-fix shaped rows straight into a fresh file-backed store, drop
+    /// the version watermark, reopen: the migration must normalize buckets,
+    /// reprice and be invisible to a second open.
+    fn seed_prefix_store(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tt-mig-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let _ = conn.execute("ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER", []);
+            conn.execute_batch(
+                "INSERT INTO usage_event (source, source_event_id, ts, input_tokens, output_tokens, reasoning_tokens,
+                        cache_read_tokens, cache_write_tokens, model, cost_usd) VALUES
+                 -- codex pre-fix: input 50 carried cached 10 + write 5 inside it
+                 ('codex','c1',1000,50,20,NULL,10,5,'gpt-5',NULL),
+                 -- zcode pre-fix: input 800 carried creation 300 + read 400
+                 ('zcode','z1',1000,800,200,NULL,400,300,'deepseek-v4-flash',NULL),
+                 -- opencode pre-fix: output 50 excluded reasoning 20
+                 ('opencode','o1',1000,100,50,20,0,0,'claude-sonnet-4.5',NULL),
+                 -- claude rows pre-fix: correct already, must not move
+                 ('claude_code','cl1',1000,10,100,NULL,300,200,'claude-sonnet-4.5',NULL)",
+            ).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn accounting_migration_normalizes_reprices_and_is_once_only() {
+        let path = seed_prefix_store("norm");
+        let store = Store::open(&path).unwrap();
+        let rows: Vec<(String, i64, i64, i64, i64)> = store
+            .read_conn()
+            .prepare("SELECT source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_event ORDER BY source")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("claude_code".to_string(), 10, 100, 300, 200), // untouched
+                ("codex".to_string(), 35, 20, 10, 5),           // 50 - 10 - 5
+                ("opencode".to_string(), 100, 70, 0, 0),        // output + reasoning
+                ("zcode".to_string(), 100, 200, 400, 300),      // 800 - 400 - 300
+            ]
+        );
+        // repriced: codex row cost is non-null and reflects the shrunk input
+        let cost: f64 = store
+            .read_conn()
+            .query_row("SELECT cost_usd FROM usage_event WHERE source_event_id='c1'", [], |r| r.get(0))
+            .unwrap();
+        // gpt-5: 35*1.25 + 20*10 + 10*0.125 + 5*1.25 per million
+        let expected = (35.0 * 1.25 + 20.0 * 10.0 + 10.0 * 0.125 + 5.0 * 1.25) / 1e6;
+        assert!((cost - expected).abs() < 1e-12, "{cost} vs {expected}");
+        // the rollup agrees with the events after the rebuild
+        let (rolled, events): (i64, i64) = store
+            .read_conn()
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(n),0) FROM usage_rollup), (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rolled, events);
+        // cursors for re-readable sources were cleared
+        let claude_rows: i64 = store
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM ingest_state WHERE source='claude_code'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(claude_rows, 0);
+        // second open is a no-op: arithmetic would corrupt if it ran again
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let input: i64 = store
+            .read_conn()
+            .query_row("SELECT input_tokens FROM usage_event WHERE source_event_id='c1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(input, 35);
+        let output: i64 = store
+            .read_conn()
+            .query_row("SELECT output_tokens FROM usage_event WHERE source_event_id='o1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(output, 70);
+        // a pre-migration backup exists beside the database
+        assert!(path.with_extension("db.pre-accounting-v1.bak").exists());
+    }
+
+    #[test]
+    fn re_ingest_after_migration_upserts_in_place() {
+        // A collector that re-reads the same normalized history must not move
+        // row count or cost: identity was built from raw provider values.
+        let path = seed_prefix_store("upsert");
+        let store = Store::open(&path).unwrap();
+        let before: i64 = store.read_conn().query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap();
+        let e = UsageEvent {
+            source: Source::Codex,
+            source_event_id: "c1".into(),
+            ts: 1000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-5".into()),
+            input_tokens: 35, // normalized, as the fixed collector writes it
+            output_tokens: 20,
+            reasoning_tokens: None,
+            cache_read_tokens: 10,
+            cache_write_tokens: 5,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        assert_eq!(store.insert_events(&[e]).unwrap(), 0); // identical: no-op
+        let after: i64 = store.read_conn().query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// Verification hook for a copy of a real database: TT_MIGRATION_CHECK_DB
+    /// pointing at a usage.db copy makes this test open it (running the
+    /// migration for real) and assert the invariants the migration promises.
+    /// Unset, it passes trivially.
+    #[test]
+    fn migration_invariants_on_real_database_copy() {
+        let Ok(path) = std::env::var("TT_MIGRATION_CHECK_DB") else { return };
+        // Sums before opening: the input side of codex/zcode/gemini must shrink
+        // (cached input stops counting twice — that shrinkage is the fix), and
+        // output must grow by exactly the reasoning folded into it.
+        let before = {
+            let conn = Connection::open_with_flags(
+                Path::new(&path),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(CASE WHEN source IN ('opencode','antigravity','gemini')
+                                          THEN COALESCE(reasoning_tokens,0) ELSE 0 END),0)
+                 FROM usage_event WHERE source IN ('codex','zcode','gemini','opencode','antigravity')",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .unwrap()
+        };
+        let store = Store::open(Path::new(&path)).unwrap();
+        let conn = store.read_conn();
+        let after: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(CASE WHEN source IN ('opencode','antigravity','gemini')
+                                          THEN COALESCE(reasoning_tokens,0) ELSE 0 END),0)
+                 FROM usage_event WHERE source IN ('codex','zcode','gemini','opencode','antigravity')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(after.0 < before.0, "cached input was not removed from input");
+        // output grew by exactly the reasoning that was folded in
+        assert_eq!(after.1, before.1 + before.2, "output fold mismatch");
+        let (rolled, events): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(n),0) FROM usage_rollup), (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rolled, events);
+        let version: i64 = conn
+            .query_row("SELECT watermark FROM ingest_state WHERE source='accounting_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, ACCOUNTING_VERSION);
+        // estimated rows are still unpriced
+        let priced_estimates: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_event WHERE estimated=1 AND cost_usd IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(priced_estimates, 0);
+    }
+
     #[test]
     fn reprice_all_recomputes_stored_costs() {
         let store = test_store();
@@ -2891,6 +3181,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -3004,6 +3295,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -3028,6 +3320,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -3052,6 +3345,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,
@@ -3076,6 +3370,7 @@ mod tests {
             reasoning_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
             duration_ms: None,
             ttft_ms: None,
             is_subagent: false,

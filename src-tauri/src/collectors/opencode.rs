@@ -33,7 +33,8 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         let watermark = store.get_watermark(&key).saturating_sub(OVERLAP_MS);
         let mut stmt = conn
             .prepare(
-                "SELECT m.id, m.session_id, m.time_created, m.data, s.directory, s.model
+                "SELECT m.id, m.session_id, m.time_created, m.data, s.directory, s.model,
+                        COALESCE(s.parent_id IS NOT NULL, 0)
                  FROM message m LEFT JOIN session s ON s.id = m.session_id
                  WHERE (CASE WHEN m.time_created < 100000000000 THEN m.time_created * 1000 ELSE m.time_created END) > ?1
                  ORDER BY (CASE WHEN m.time_created < 100000000000 THEN m.time_created * 1000 ELSE m.time_created END)",
@@ -48,6 +49,7 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             })
             .map_err(|e| format!("opencode query: {e}"))?;
@@ -55,9 +57,9 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         let mut events = Vec::new();
         let mut max_ts = 0i64;
         for row in rows {
-            let (id, session_id, time_created, data, directory, session_model) =
+            let (id, session_id, time_created, data, directory, session_model, is_sub) =
                 row.map_err(|e| format!("opencode row: {e}"))?;
-            let Some(ev) = from_message(&id, &session_id, time_created, &data, directory, session_model) else {
+            let Some(ev) = from_message(&id, &session_id, time_created, &data, directory, session_model, is_sub != 0) else {
                 continue;
             };
             max_ts = max_ts.max(ev.ts);
@@ -78,6 +80,7 @@ fn from_message(
     data: &str,
     directory: Option<String>,
     session_model: Option<String>,
+    is_subagent: bool,
 ) -> Option<UsageEvent> {
     let v: serde_json::Value = serde_json::from_str(data).ok()?;
     let tokens = v.get("tokens")?;
@@ -91,6 +94,11 @@ fn from_message(
     };
     let input = get(&["input", "prompt"]);
     let output = get(&["output", "completion"]);
+    // The persisted token shape satisfies input+output+reasoning+cache ==
+    // total exactly: output excludes reasoning while reasoning is
+    // output-billable, so stored output carries both (reasoning stays an
+    // informational subset inside it, the invariant every source shares).
+    let reasoning = tokens.get("reasoning").and_then(|x| x.as_i64());
     let cache_read = tokens.pointer("/cache/read").or_else(|| tokens.get("cache_read")).and_then(|x| x.as_i64()).unwrap_or(0);
     let cache_write = tokens.pointer("/cache/write").or_else(|| tokens.get("cache_write")).and_then(|x| x.as_i64()).unwrap_or(0);
     if input + output + cache_read + cache_write == 0 {
@@ -115,13 +123,14 @@ fn from_message(
         provider_name: None,
         model,
         input_tokens: input,
-        output_tokens: output,
-        reasoning_tokens: tokens.get("reasoning").and_then(|x| x.as_i64()),
+        output_tokens: output + reasoning.unwrap_or(0),
+        reasoning_tokens: reasoning,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        cache_write_1h_tokens: None,
         duration_ms: None,
         ttft_ms: None,
-        is_subagent: false,
+        is_subagent,
         estimated: false,
         purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
     })
@@ -138,10 +147,10 @@ mod tests {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let c = Connection::open(&db).unwrap();
         c.execute_batch(
-            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, model TEXT);
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT);
              CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                time_created INTEGER NOT NULL, data TEXT NOT NULL);
-             INSERT INTO session VALUES ('s1', '/Users/jack/oc', 'anthropic/claude-sonnet-4.5');
+             INSERT INTO session VALUES ('s1', '/Users/jack/oc', 'anthropic/claude-sonnet-4.5', NULL);
              INSERT INTO message VALUES ('msg_1', 's1', 1754100000,
                '{\"tokens\":{\"input\":100,\"output\":50,\"cache\":{\"read\":10,\"write\":5}},\"modelID\":\"anthropic/claude-sonnet-4.5\",\"providerID\":\"anthropic\"}');",
         )

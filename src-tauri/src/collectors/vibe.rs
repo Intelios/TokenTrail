@@ -221,6 +221,7 @@ fn parse_record(record: &Value, session_id: &str, context: &Context) -> Option<U
         reasoning_tokens: usage.get("reasoning_tokens").map(|_| reasoning_tokens),
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: None,
         duration_ms: None,
         ttft_ms: None,
         is_subagent: context.subagent,

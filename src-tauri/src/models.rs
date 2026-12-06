@@ -50,6 +50,7 @@ impl Source {
     }
 
     /// Parse a stored `source` column value back into a `Source`.
+    #[cfg(test)]
     pub fn from_str(s: &str) -> Option<Source> {
         match s {
             "zcode" => Some(Source::Zcode),
@@ -87,7 +88,15 @@ pub struct UsageEvent {
     pub output_tokens: i64,
     pub reasoning_tokens: Option<i64>,
     pub cache_read_tokens: i64,
+    /// All cache creation, whatever its TTL.
     pub cache_write_tokens: i64,
+    /// The 1-hour-TTL subset inside `cache_write_tokens` (informational for
+    /// totals, the way reasoning_tokens sits inside output_tokens): providers
+    /// bill it higher than the 5-minute write, so pricing surcharges it. Only
+    /// Claude Code reports the split; NULL means unknown (legacy rows) or not
+    /// applicable (every other source), and pricing then treats the whole
+    /// write as 5-minute.
+    pub cache_write_1h_tokens: Option<i64>,
     pub duration_ms: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub is_subagent: bool,

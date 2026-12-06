@@ -83,6 +83,9 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
             };
             events.push(UsageEvent {
                 source: Source::Codex,
+                // Identity keys on the raw provider tuple — never the normalized
+                // counts — so re-reading the same history upserts in place even
+                // after normalization rules change.
                 source_event_id: format!("{sid}:{ts}:{input}:{out}"),
                 ts,
                 session_id: (!sid.is_empty()).then_some(sid),
@@ -90,11 +93,15 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 provider: ns.or_else(|| Some("openai".into())),
                 provider_name: None,
                 model,
-                input_tokens: input,
+                // Codex `input_tokens` is the total input side: upstream
+                // `TokenUsage::non_cached_input()` subtracts both cache buckets.
+                // Storing it whole would bill cache hits at the full input rate.
+                input_tokens: (input - cr - cw).max(0),
                 output_tokens: out,
                 reasoning_tokens: Some(reasoning),
                 cache_read_tokens: cr,
                 cache_write_tokens: cw,
+                cache_write_1h_tokens: None,
                 duration_ms: None,
                 ttft_ms: None,
                 is_subagent: meta.is_subagent,
@@ -239,7 +246,7 @@ mod tests {
             .read_conn()
             .query_row("SELECT input_tokens + cache_read_tokens + cache_write_tokens + output_tokens FROM usage_event WHERE model = 'qwen3.8-max'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(tokens, 70 + 30 + 0 + 15);
+        assert_eq!(tokens, 40 + 30 + 0 + 15);
         assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 
@@ -310,7 +317,7 @@ mod tests {
         // aggregates still show the full history with sources deleted.
         let ov = crate::aggregate::overview(&store).unwrap();
         assert_eq!(ov.events, 2);
-        assert_eq!(ov.total_tokens, 200);
+        assert_eq!(ov.total_tokens, 155);
 
         // Restart the app after the wipe: reopen usage.db from disk. The data
         // lives here, not in anything derived from ~/.codex.
@@ -338,7 +345,7 @@ mod tests {
         assert!(after.starts_with(&before)); // pre-wipe rows byte-for-byte identical
         let ov = crate::aggregate::overview(&store).unwrap();
         assert_eq!(ov.events, 3);
-        assert_eq!(ov.total_tokens, 365);
+        assert_eq!(ov.total_tokens, 280);
 
         // Steady state: nothing new, nothing duplicated.
         assert_eq!(collect(&store, &home).unwrap(), 0);
@@ -378,8 +385,10 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].1, 85);
-        assert_eq!(rows[1].1, 115); // only in the newer file version, kept anyway
+        // additive totals at the normalized invariant: non-cached input +
+        // both cache buckets + output
+        assert_eq!(rows[0].1, 70);
+        assert_eq!(rows[1].1, 85); // only in the newer file version, kept anyway
         assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 }
