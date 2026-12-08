@@ -472,6 +472,40 @@ mod tests {
     }
 
     #[test]
+    fn muse_ember_prices() {
+        // Muse Ember 1.1 (launched 2026-12-08) lists at $0.07/$0.35 with a
+        // $0.002 cached read — 30% below Ember 1.0 on input/output and half
+        // its cache-read rate, per Meta's release notes. Ember 1.0 keeps its
+        // own $0.10/$0.50/$0.004 launch rates. Both drop their >200K
+        // long-context tiers (1.1 removed the premium entirely), as for the
+        // other entries. Meta publishes no cache-write rate, so writes bill
+        // at the uncached input rate. The week-long free launch offer
+        // (through 2026-12-15) is a promotion, not the list price, so it is
+        // deliberately not carried — same as the Haiku 5.5 precedent.
+        assert_eq!(rates_for("muse-ember-1.1").map(|r| r.input), Some(0.07));
+        assert_eq!(rates_for("muse-ember-1.1").map(|r| r.output), Some(0.35));
+        assert_eq!(rates_for("muse-ember-1.1").map(|r| r.cache_read), Some(0.002));
+        assert_eq!(rates_for("muse-ember-1.1").map(|r| r.cache_write), Some(0.07));
+        // Provider prefixes, dated snapshots and the OpenRouter :free suffix
+        // all resolve through the family.
+        assert_eq!(rates_for("meta/muse-ember-1.1").map(|r| r.input), Some(0.07));
+        assert_eq!(rates_for("muse-ember-1.1-20261208").map(|r| r.output), Some(0.35));
+        assert_eq!(rates_for("meta/muse-ember-1.1:free").map(|r| r.input), Some(0.07));
+        // 1M input + 1M cached input + 1M output = $0.422.
+        let e = event(Some("muse-ember-1.1"), 1_000_000, 0, 1_000_000, 1_000_000);
+        assert!((cost_usd(e.model.as_deref(), &e).unwrap() - 0.422).abs() < 1e-9);
+        // Ember 1.0 keeps its launch rates and must not be swallowed by the
+        // 1.1 prefix (it isn't, as neither prefixes the other).
+        assert_eq!(rates_for("muse-ember-1.0").map(|r| r.input), Some(0.1));
+        assert_eq!(rates_for("muse-ember-1.0").map(|r| r.output), Some(0.5));
+        assert_eq!(rates_for("muse-ember-1.0").map(|r| r.cache_read), Some(0.004));
+        assert_eq!(rates_for("meta/muse-ember-1.0").map(|r| r.output), Some(0.5));
+        // The other Muse families keep their own rates.
+        assert_eq!(rates_for("muse-spark-1.2").map(|r| r.input), Some(1.25));
+        assert_eq!(rates_for("muse-wonder").map(|r| r.input), Some(4.0));
+    }
+
+    #[test]
     fn kimi_prices() {
         // Kimi K3 has its own $3/$15 rates, distinct from the K2.x catch-all.
         assert_eq!(rates_for("kimi-k3").map(|r| r.input), Some(3.0));
