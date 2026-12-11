@@ -829,6 +829,72 @@ mod tests {
     }
 
     #[test]
+    fn gpt_6_2_sol_and_astra_prices() {
+        // GPT-6.2 Astra and GPT-6.2 Sol (released 2026-11-17) carry full
+        // standard short-context list pricing only: promotional discounts
+        // (such as the 50% targeted Astra offer), Batch/Background discounts,
+        // Fast/Ultrafast multipliers, 12-hour extended cache writes and >272K
+        // long-context tiers are ignored, as elsewhere.
+        // Astra cut GPT-6 Astra's $10/$50 by 20% to $8/$40 with $0.40 cached
+        // input (95% discount) and a 1.25x 30-minute cache write ($10).
+        assert_eq!(rates_for("gpt-6.2-astra").map(|r| r.input), Some(8.0));
+        assert_eq!(rates_for("gpt-6.2-astra").map(|r| r.output), Some(40.0));
+        assert_eq!(rates_for("gpt-6.2-astra").map(|r| r.cache_read), Some(0.4));
+        assert_eq!(rates_for("gpt-6.2-astra").map(|r| r.cache_write), Some(10.0));
+        // Sol keeps GPT-6.1 Sol's $2/$10 with $0.10 cached input and a 1.25x
+        // 30-minute cache write ($2.50).
+        assert_eq!(rates_for("gpt-6.2-sol").map(|r| r.input), Some(2.0));
+        assert_eq!(rates_for("gpt-6.2-sol").map(|r| r.output), Some(10.0));
+        assert_eq!(rates_for("gpt-6.2-sol").map(|r| r.cache_read), Some(0.1));
+        assert_eq!(rates_for("gpt-6.2-sol").map(|r| r.cache_write), Some(2.5));
+        // Dated snapshots, provider prefixes, domain variants and
+        // "model/variant" spellings resolve through the families.
+        assert_eq!(rates_for("gpt-6.2-astra-2026-11-17").map(|r| r.output), Some(40.0));
+        assert_eq!(rates_for("openai/gpt-6.2-astra").map(|r| r.cache_read), Some(0.4));
+        assert_eq!(rates_for("gpt-6.2-astra-law").map(|r| r.input), Some(8.0));
+        assert_eq!(rates_for("gpt-6.2-astra-healthcare").map(|r| r.output), Some(40.0));
+        assert_eq!(rates_for("gpt-6.2-sol-2026-11-17").map(|r| r.output), Some(10.0));
+        assert_eq!(rates_for("openai/gpt-6.2-sol").map(|r| r.cache_read), Some(0.1));
+        assert_eq!(rates_for("gpt-6.2-sol-healthcare").map(|r| r.input), Some(2.0));
+        assert_eq!(rates_for("gpt-6.2-sol/long-context").map(|r| r.input), Some(2.0));
+        // 1M input + 1M cache write + 1M cached input + 1M output:
+        // Astra = $8 + $10 + $0.40 + $40 = $58.40; Sol = $2 + $2.50 + $0.10 + $10 = $14.60.
+        let e_astra = event(Some("gpt-6.2-astra"), 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert!((cost_usd(e_astra.model.as_deref(), &e_astra).unwrap() - 58.4).abs() < 1e-9);
+        let e_sol = event(Some("gpt-6.2-sol"), 1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        assert!((cost_usd(e_sol.model.as_deref(), &e_sol).unwrap() - 14.6).abs() < 1e-9);
+        // Earlier GPT-6 / 6.1 entries and the generic gpt catch-all stay intact.
+        assert_eq!(rates_for("gpt-6-astra").map(|r| r.input), Some(10.0));
+        assert_eq!(rates_for("gpt-6-sol").map(|r| r.cache_read), Some(0.2));
+        assert_eq!(rates_for("gpt-6.1-terra").map(|r| r.input), Some(1.0));
+        assert_eq!(rates_for("gpt-unknown").map(|r| r.input), Some(1.25));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_prices() {
+        // GPT-6.3 Astra (released 2026-12-11) keeps GPT-6.2 Astra's full list
+        // rates across standard short-context usage: $8 input, $40 output,
+        // $0.40 cached input and $10 30-minute cache write (1.25x). Batch,
+        // Fast, Background, 12-hour cache write and >272K long-context tiers
+        // are ignored, as for the other GPT-6 entries.
+        assert_eq!(rates_for("gpt-6.3-astra").map(|r| r.input), Some(8.0));
+        assert_eq!(rates_for("gpt-6.3-astra").map(|r| r.output), Some(40.0));
+        assert_eq!(rates_for("gpt-6.3-astra").map(|r| r.cache_read), Some(0.4));
+        assert_eq!(rates_for("gpt-6.3-astra").map(|r| r.cache_write), Some(10.0));
+        // Dated snapshots, provider prefixes, domain variants and
+        // "model/variant" spellings resolve through the family.
+        assert_eq!(rates_for("gpt-6.3-astra-2026-12-11").map(|r| r.output), Some(40.0));
+        assert_eq!(rates_for("openai/gpt-6.3-astra").map(|r| r.input), Some(8.0));
+        assert_eq!(rates_for("gpt-6.3-astra-healthcare").map(|r| r.cache_read), Some(0.4));
+        assert_eq!(rates_for("gpt-6.3-astra/long-context").map(|r| r.input), Some(8.0));
+        // 1M input + 1M cached input + 1M output = $48.40.
+        let e = event(Some("gpt-6.3-astra"), 1_000_000, 0, 1_000_000, 1_000_000);
+        assert!((cost_usd(e.model.as_deref(), &e).unwrap() - 48.4).abs() < 1e-9);
+        // GPT-6 Astra keeps its pricier $10/$50 rates.
+        assert_eq!(rates_for("gpt-6-astra").map(|r| r.input), Some(10.0));
+    }
+
+    #[test]
     fn opus_55_prices() {
         // Opus 5.5 (launched 2026-09-22) dropped to $4/$20 with a 5% cache hit
         // ($0.20) and Anthropic's standard 1.25x cache write ($5). Both the
