@@ -55,8 +55,14 @@ Costs are API-equivalent estimates from bundled list prices, not subscription
 spend. Mistral Large 4 (including `mistral-large-4-0`) is priced at $0.70 input,
 $0.07 cached input, and $2.10 output per million tokens, per
 [Mistral's model documentation](https://docs.mistral.ai/models/mistral-large-4-0).
-Devstral and Codestral names group under the Mistral family, but unbundled model
-prices are left unknown.
+Mistral 5 Flash (`mistral-5-flash`, API id `mistral-5-0-flash`) is priced at
+$0.21 input, $0.025 cached input, and $0.60 output per million tokens; Mistral 5
+Nano (`mistral-5-nano`, API id `mistral-5-0-nano`) at $0.105 input, $0.0125
+cached input, and $0.30 output, per
+[Mistral's announcement](https://mistral.ai/news/mistral-5/). Those are full
+list rates; the 50% launch discount is not carried. Devstral and Codestral
+names group under the Mistral family, but unbundled model prices are left
+unknown.
 
 ## Validation
 

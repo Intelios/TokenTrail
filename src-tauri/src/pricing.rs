@@ -244,6 +244,56 @@ mod tests {
     }
 
     #[test]
+    fn mistral_5_flash_and_nano_prices() {
+        // Mistral 5 Flash (launched 2026-12-17) lists at $0.21 input,
+        // $0.025 cached input and $0.60 output per million tokens; Mistral 5
+        // Nano is half that: $0.105/$0.30 with $0.0125 cached input, per
+        // https://mistral.ai/news/mistral-5/. OpenRouter and the Mistral API
+        // run a 50% launch discount ($0.105/$0.30 and $0.0525/$0.15), which is
+        // deliberately not carried — full list pricing only, as elsewhere.
+        // Mistral publishes no cache-write rate, so writes bill at the
+        // uncached input rate, as for Mistral Large 4. The 10% EU in-region
+        // endpoint surcharge is not part of standard list pricing either.
+        for model in ["mistral-5-flash", "mistral-5-0-flash", "mistral-5.0-flash", "nemochonk-flash"] {
+            let r = rates_for(model).unwrap_or_else(|| panic!("missing rates for {model}"));
+            assert_eq!(r.input, 0.21, "{model}");
+            assert_eq!(r.output, 0.6, "{model}");
+            assert_eq!(r.cache_read, 0.025, "{model}");
+            assert_eq!(r.cache_write, 0.21, "{model}");
+        }
+        for model in ["mistral-5-nano", "mistral-5-0-nano", "mistral-5.0-nano", "nemochonk-nano"] {
+            let r = rates_for(model).unwrap_or_else(|| panic!("missing rates for {model}"));
+            assert_eq!(r.input, 0.105, "{model}");
+            assert_eq!(r.output, 0.3, "{model}");
+            assert_eq!(r.cache_read, 0.0125, "{model}");
+            assert_eq!(r.cache_write, 0.105, "{model}");
+        }
+        // Provider prefixes, preview names, dated API ids and the Hugging Face
+        // repository spelling all resolve through the families.
+        assert_eq!(rates_for("mistralai/mistral-5-flash").map(|r| r.input), Some(0.21));
+        assert_eq!(rates_for("mistralai/mistral-5-nano").map(|r| r.output), Some(0.3));
+        assert_eq!(rates_for("mistral-5-flash-preview").map(|r| r.cache_read), Some(0.025));
+        assert_eq!(rates_for("mistral-5-nano-preview").map(|r| r.cache_read), Some(0.0125));
+        assert_eq!(rates_for("mistral-5-0-flash-20261217").map(|r| r.input), Some(0.21));
+        assert_eq!(
+            rates_for("mistralai/NemoChonk-Flash-422B-A24B-Preview").map(|r| r.input),
+            Some(0.21)
+        );
+        // 1M input + 1M cached input + 1M output:
+        // Flash = $0.21 + $0.025 + $0.60 = $0.835; Nano = $0.105 + $0.0125 + $0.30 = $0.4175.
+        let e_flash = event(Some("mistral-5-flash"), 1_000_000, 0, 1_000_000, 1_000_000);
+        assert!((cost_usd(e_flash.model.as_deref(), &e_flash).unwrap() - 0.835).abs() < 1e-9);
+        let e_nano = event(Some("mistral-5-nano"), 1_000_000, 0, 1_000_000, 1_000_000);
+        assert!((cost_usd(e_nano.model.as_deref(), &e_nano).unwrap() - 0.4175).abs() < 1e-9);
+        // Mistral Large 4 keeps its own rates, and unknown Mistral 5 variants
+        // stay unpriced rather than inheriting a generic Mistral rate.
+        assert_eq!(rates_for("mistral-large-4-0").map(|r| r.input), Some(0.7));
+        assert!(rates_for("mistral-5-pro").is_none());
+        assert!(rates_for("mistral-5").is_none());
+        assert!(rates_for("mistral-unknown").is_none());
+    }
+
+    #[test]
     fn resolves_provider_prefixes() {
         // "provider/model" from OpenCode-style harnesses must price the model.
         assert_eq!(rates_for("anthropic/claude-sonnet-4.5").map(|r| r.output), Some(15.0));
