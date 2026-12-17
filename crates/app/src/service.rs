@@ -22,6 +22,8 @@ pub enum Status {
     Opening,
     /// Copying TokenTrail 1's history in (first launch only).
     Importing,
+    /// Moving an older database to the current storage layout (once).
+    Upgrading,
     Ready,
     Failed(String),
 }
@@ -118,6 +120,9 @@ fn run(shared: &Shared, options: &Options) {
         }
     }
 
+    if Store::needs_upgrade(&path) {
+        shared.set_status(Status::Upgrading);
+    }
     let store = match Store::open(&path) {
         Ok(s) => Arc::new(s),
         Err(e) => {

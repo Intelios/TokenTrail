@@ -392,14 +392,18 @@ pub(crate) const NOT_HIDDEN: &str = "(COALESCE(u.model, 'unknown') NOT IN (SELEC
 /// narrows: a row can show as `?N` only if its raw name is `?N` or an alias
 /// with a segment shown as `?N`, plus the NULL-model rows that show as
 /// 'unknown'. Without it SQLite reads every event to find one model's rows;
-/// with it, it walks `idx_usage_model` for just those names.
+/// with it, it walks `idx_event_model` for just those names. It tests the
+/// dictionary id, never `u.model`: a string test on the `usage_event` view
+/// cannot use the index (`schema.rs`).
 const MODEL_IS_1: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?1
-    AND (u.model IN (SELECT ?1 UNION SELECT alias FROM model_alias WHERE canonical = ?1)
-         OR u.model IS NULL)";
+    AND (u.model_ref IN (SELECT id FROM dict_model WHERE text IN
+             (SELECT ?1 UNION SELECT alias FROM model_alias WHERE canonical = ?1))
+         OR u.model_ref = 0)";
 /// `MODEL_IS_1` for queries that bind the model as `?2`.
 const MODEL_IS_2: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?2
-    AND (u.model IN (SELECT ?2 UNION SELECT alias FROM model_alias WHERE canonical = ?2)
-         OR u.model IS NULL)";
+    AND (u.model_ref IN (SELECT id FROM dict_model WHERE text IN
+             (SELECT ?2 UNION SELECT alias FROM model_alias WHERE canonical = ?2))
+         OR u.model_ref = 0)";
 
 /// `MODEL_IS_1`'s exact test alone, for queries over `usage_rows_where(..,
 /// &model_rows(1))`, which does the narrowing inside.
@@ -413,8 +417,9 @@ const SHOWS_AS_2: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?2";
 fn model_rows(param: u8) -> impl Fn(&str) -> String {
     move |row| {
         format!(
-            "({row}.model IN (SELECT ?{param} UNION SELECT alias FROM model_alias WHERE canonical = ?{param})
-              OR {row}.model IS NULL)"
+            "({row}.model_ref IN (SELECT id FROM dict_model WHERE text IN
+                  (SELECT ?{param} UNION SELECT alias FROM model_alias WHERE canonical = ?{param}))
+              OR {row}.model_ref = 0)"
         )
     }
 }
@@ -428,12 +433,22 @@ fn model_rows(param: u8) -> impl Fn(&str) -> String {
 const PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown')";
 
 /// Narrows a query on one named project (never 'unknown') to its own folder and
-/// the folders aliased to it, so SQLite walks `idx_usage_project` instead of
+/// the folders aliased to it, so SQLite walks `idx_event_project` instead of
 /// every event. Only a narrowing: the exact `PROJECT = ?n` test stays beside it.
 /// NULL projects show as 'unknown', so they can never match a named project.
 /// `row` is the alias of the table it filters (`u` or a `usage_rows_where` row).
 fn project_rows(row: &str, param: u8) -> String {
-    format!("{row}.project IN (SELECT ?{param} UNION SELECT alias FROM project_alias WHERE canonical = ?{param})")
+    format!(
+        "{row}.project_ref IN (SELECT id FROM dict_folder WHERE text IN
+             (SELECT ?{param} UNION SELECT alias FROM project_alias WHERE canonical = ?{param}))"
+    )
+}
+
+/// Rows recorded with no folder or the literal folder 'unknown': the 'unknown'
+/// project's own narrowing, and its exact test, since 'unknown' is matched on
+/// the raw folder. `row` is `u` or a `usage_rows_where` row.
+fn unknown_project_rows(row: &str) -> String {
+    format!("({row}.project_ref = 0 OR {row}.project_ref IN (SELECT id FROM dict_folder WHERE text = 'unknown'))")
 }
 
 /// Columns of a `usage_rows` row: an event's own, plus `n` (events it stands
@@ -446,21 +461,27 @@ fn project_rows(row: &str, param: u8) -> String {
 /// exactly when `SUM` over its events would be, and `cost_usd IS NOT NULL`
 /// still tells priced rows apart. `reasoning_tokens` is a bucket's sum (0 when
 /// none reported, which every query already reads through `COALESCE`).
-const ROLLUP_COLS: &str = "r.source, r.model, r.project, r.session_id, r.estimated, r.is_subagent,
-    r.min_ts AS ts, r.n, r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
-    r.reasoning_tokens, CASE WHEN r.priced = 1 THEN r.cost_sum END AS cost_usd, r.min_ts, r.max_ts";
+///
+/// Rows also carry the dictionary ids (`source_ref`, `model_ref`,
+/// `project_ref`, `session_ref`) that narrowings test.
+const ROLLUP_COLS: &str = "r.source, r.model, r.project, r.session_id,
+    r.estimated, r.is_subagent, r.min_ts AS ts, r.n, r.input_tokens, r.output_tokens, r.cache_read_tokens,
+    r.cache_write_tokens, r.reasoning_tokens, CASE WHEN r.priced = 1 THEN r.cost_sum END AS cost_usd,
+    r.min_ts, r.max_ts, r.source_ref, r.model_ref, r.project_ref, r.session_ref";
 const EVENT_COLS: &str = "e.source, e.model, e.project, e.session_id, e.estimated, e.is_subagent,
     e.ts, 1 AS n, e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_write_tokens,
-    e.reasoning_tokens, e.cost_usd, e.ts AS min_ts, e.ts AS max_ts";
+    e.reasoning_tokens, e.cost_usd, e.ts AS min_ts, e.ts AS max_ts,
+    e.source_ref, e.model_ref, e.project_ref, e.session_ref";
 
 /// A bucket whose events fall on both sides of one of its model's alias
 /// cutovers (a segment starting or ending after its first event and no later
 /// than its last), so they do not all show as one display name. Almost always
 /// none: the `IN` list is the aliases that have any cutover at all.
-const STRADDLES: &str = "r.model IS NOT NULL
-    AND r.model IN (SELECT alias FROM model_alias WHERE from_ts > 0 OR until_ts < 9223372036854775807)
+const STRADDLES: &str = "r.model_ref <> 0
+    AND r.model_ref IN (SELECT d.id FROM dict_model d JOIN model_alias x ON x.alias = d.text
+                        WHERE x.from_ts > 0 OR x.until_ts < 9223372036854775807)
     AND EXISTS (
-        SELECT 1 FROM model_alias x WHERE x.alias = r.model
+        SELECT 1 FROM model_alias x JOIN dict_model d ON d.text = x.alias WHERE d.id = r.model_ref
           AND ((x.from_ts > r.min_ts AND x.from_ts <= r.max_ts)
             OR (x.until_ts > r.min_ts AND x.until_ts <= r.max_ts)))";
 
@@ -475,7 +496,7 @@ const STRADDLES: &str = "r.model IS NOT NULL
 ///
 /// `since` is the SQL for the window's start (a bound parameter, `"?1"`) and
 /// replaces the query's own `u.ts >= ?1`; `None` is all time. The window's
-/// first, partial hour comes from `usage_event` (one `idx_usage_ts` range), as
+/// first, partial hour comes from `usage_event` (one `idx_event_ts` range), as
 /// do the events of a bucket that straddles an alias cutover and anything
 /// before 1970, which the rollup leaves out.
 ///
@@ -507,8 +528,8 @@ fn usage_rows_where(since: Option<&str>, narrow: &dyn Fn(&str) -> String) -> Str
           SELECT {EVENT_COLS} FROM usage_event e WHERE {events} AND {e}
           UNION ALL
           SELECT {EVENT_COLS} FROM usage_rollup r JOIN usage_event e
-            ON e.model = r.model AND e.ts >= r.hour * 3600000 AND e.ts < (r.hour + 1) * 3600000
-           AND e.source = r.source AND e.project IS r.project AND e.session_id IS r.session_id
+            ON e.model_ref = r.model_ref AND e.ts >= r.hour * 3600000 AND e.ts < (r.hour + 1) * 3600000
+           AND e.source_ref = r.source_ref AND e.project_ref = r.project_ref AND e.session_ref = r.session_ref
            AND e.estimated = r.estimated AND e.is_subagent = r.is_subagent
            AND (e.cost_usd IS NOT NULL) = r.priced
           WHERE {hours} AND {r} AND {STRADDLES})"
@@ -2197,7 +2218,9 @@ fn family_shows_as(names: &[String], first: usize) -> String {
 /// SQLite skip rows that cannot match.
 fn family_rows(names: &[String], raw: &[String], first: usize) -> impl Fn(&str) -> String {
     let raw_holes = holes(first + names.len(), raw.len());
-    move |row| format!("({row}.model IN ({raw_holes}) OR {row}.model IS NULL)")
+    move |row| {
+        format!("({row}.model_ref IN (SELECT id FROM dict_model WHERE text IN ({raw_holes})) OR {row}.model_ref = 0)")
+    }
 }
 
 /// Values for the family holes: member names, then raw names.
@@ -2843,7 +2866,8 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
     let is_unknown = project == "unknown";
     let exists_sql = if is_unknown {
         format!(
-            "SELECT 1 FROM usage_event u WHERE (u.project IS NULL OR u.project = 'unknown') AND {H} LIMIT 1",
+            "SELECT 1 FROM usage_event u WHERE {U} AND {H} LIMIT 1",
+            U = unknown_project_rows("u"),
             H = NOT_HIDDEN
         )
     } else {
@@ -2871,7 +2895,7 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
 
     let cutoff_ts = cutoff(days);
     // 'unknown' is matched on the raw folder, so its filter is its own narrowing.
-    let unknown_rows = |row: &str| format!("({row}.project IS NULL OR {row}.project = 'unknown')");
+    let unknown_rows = |row: &str| unknown_project_rows(row);
     let named_rows = |row: &str| project_rows(row, 2);
     let (proj_filter, rows) = if is_unknown {
         (unknown_rows("u"), usage_rows_where(Some("?1"), &unknown_rows))
@@ -3362,7 +3386,7 @@ fn standings_key(store: &Store, conn: &rusqlite::Connection) -> DbResult<String>
     // Two subqueries, not one SELECT: alone, each takes SQLite's O(1)-ish fast
     // path; together they would walk a whole index on every call.
     let (rows, newest): (i64, Option<i64>) = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM usage_event), (SELECT MAX(id) FROM usage_event)",
+        "SELECT (SELECT COUNT(*) FROM event), (SELECT MAX(id) FROM event)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -6868,7 +6892,7 @@ mod tests {
         let family_narrow = family_rows(&names, &raw, 2);
         let model_narrow = model_rows(2);
         let project_narrow = |row: &str| project_rows(row, 2);
-        let unknown_narrow = |row: &str| format!("({row}.project IS NULL OR {row}.project = 'unknown')");
+        let unknown_narrow = |row: &str| unknown_project_rows(row);
         let shows_project = format!("{PROJECT} = ?2");
         // (what, exact test, narrowing, values bound after the window start)
         type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&str) -> String, Vec<Value>);
@@ -6958,5 +6982,46 @@ mod tests {
             .map(|a| (a.kind, a.tier.unwrap(), a.earned_ts.unwrap()))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// A query about one model, family or project walks its index, never every
+    /// event. The narrowings test `*_ref` ids because a string test through the
+    /// `usage_event` view cannot use an index: written as `u.model IN (…)`,
+    /// each of these would read all events.
+    #[test]
+    fn narrowings_walk_their_index() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let conn = store.read_conn();
+        let plan = |sql: &str| -> Vec<String> {
+            let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = st.raw_query();
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                out.push(row.get::<_, String>(3).unwrap());
+            }
+            out
+        };
+        let names = ["Claude".to_string()];
+        let raw = ["claude-x".to_string()];
+        let alias_join = "LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts";
+        let cases = [
+            ("model", format!("SELECT COUNT(*) FROM usage_event u {alias_join} WHERE u.ts >= ?1 AND {MODEL_IS_2}"), "idx_event_model"),
+            ("family", format!("SELECT COUNT(*) FROM usage_event u WHERE {}", family_rows(&names, &raw, 1)("u")), "idx_event_model"),
+            ("project", format!("SELECT COUNT(*) FROM usage_event u WHERE {}", project_rows("u", 1)), "idx_event_project"),
+            ("unknown project", format!("SELECT COUNT(*) FROM usage_event u WHERE {}", unknown_project_rows("u")), "idx_event_project"),
+            ("model over the rollup", format!("SELECT COUNT(*) FROM {} u", usage_rows_where(Some("?1"), &model_rows(2))), "idx_event"),
+            ("project over the rollup", format!("SELECT COUNT(*) FROM {} u", usage_rows_where(None, &|r| project_rows(r, 1))), "idx_event"),
+        ];
+        // The check itself: the old string narrowing does read every event.
+        let strings = plan("SELECT COUNT(*) FROM usage_event u WHERE (u.model IN (SELECT ?1) OR u.model IS NULL)");
+        assert!(strings.iter().any(|s| s.starts_with("SCAN e")), "{strings:#?}");
+        for (what, sql, index) in cases {
+            let steps = plan(&sql);
+            assert!(steps.iter().any(|s| s.contains(index)), "{what} should use {index}: {steps:#?}");
+            assert!(
+                !steps.iter().any(|s| s.starts_with("SCAN e")),
+                "{what} reads every event: {steps:#?}"
+            );
+        }
     }
 }

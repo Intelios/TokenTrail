@@ -9,8 +9,10 @@ use crate::models::{
     ModelAlias, ProjectAlias, ProjectAutoLink, ProjectColor, ProjectIgnore, ProjectPathRow,
     ProjectStack, Source, UsageEvent,
 };
+use crate::migrate;
 use crate::pricing;
 use crate::project_id::{self, Repo};
+use crate::schema::{self, Dict, Interner};
 
 /// How long a connection waits for a locked database before giving up. With
 /// readers and writer on separate WAL connections the remaining contention is
@@ -114,40 +116,9 @@ pub const ALIAS_OPEN_END: i64 = i64::MAX;
 pub const MODEL_ALIAS_JOIN: &str =
     "LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts";
 
+/// Every table but the events: settings, aliases, projects, WackChatter
+/// provenance and read cursors. The event layout lives in `schema.rs`.
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS usage_event (
-    id INTEGER PRIMARY KEY,
-    source TEXT NOT NULL,
-    source_event_id TEXT NOT NULL,
-    ts INTEGER NOT NULL,
-    session_id TEXT,
-    project TEXT,
-    provider TEXT,
-    provider_name TEXT,
-    model TEXT,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    reasoning_tokens INTEGER,
-    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_write_1h_tokens INTEGER,
-    duration_ms INTEGER,
-    ttft_ms INTEGER,
-    is_subagent INTEGER NOT NULL DEFAULT 0,
-    cost_usd REAL,
-    estimated INTEGER NOT NULL DEFAULT 0,
-    purpose TEXT,
-    outcome TEXT,
-    workspace TEXT,
-    subagent_id TEXT,
-    mode TEXT,
-    UNIQUE(source, source_event_id)
-);
-CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_event(ts);
-CREATE INDEX IF NOT EXISTS idx_usage_source_ts ON usage_event(source, ts);
-CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_event(source, session_id, ts DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_event(model, ts);
-CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_event(project, ts);
 CREATE TABLE IF NOT EXISTS wackchatter_library (
     path TEXT PRIMARY KEY, library_id TEXT NOT NULL
 );
@@ -216,16 +187,22 @@ CREATE TABLE IF NOT EXISTS project_auto_link (
 
 /// Layout version of `usage_rollup` and its triggers, carried in the trigger
 /// names. Bump it whenever either changes: `ensure_rollup` finds no triggers of
-/// the current version and rebuilds the table from `usage_event`.
-const ROLLUP_VERSION: u32 = 2;
+/// the current version and rebuilds the table from `event`.
+const ROLLUP_VERSION: u32 = 3;
 
-/// What puts `row` (`new`, `old` or a table alias) in a bucket: its UTC hour and
-/// everything a query may group or filter it by. Whether it is priced is part
-/// of it, so a bucket's cost is either every event's or none (as `SUM` over the
-/// events would give), and "priced tokens" and "priced calls" stay exact.
+/// `usage_rollup`'s key: an event's UTC hour and everything a query may group
+/// or filter it by, as dictionary ids (0 for none, so the key never holds a
+/// NULL, which would never conflict). Whether it is priced is part of it, so a
+/// bucket's cost is either every event's or none (as `SUM` over the events
+/// would give), and "priced tokens" and "priced calls" stay exact.
+const ROLLUP_KEY: &str = "hour, source_ref, model_ref, project_ref, session_ref, estimated, is_subagent, priced";
+
+/// Where `row` (`new`, `old` or a table alias over `event`) sits: its exact
+/// time and its bucket's other key parts. Unchanged place, changed sums is a
+/// recount; anything else moves the row between buckets.
 fn rollup_place(row: &str) -> String {
     format!(
-        "({row}.ts, {row}.source, {row}.model, {row}.project, {row}.session_id, {row}.estimated, \
+        "({row}.ts, {row}.source_ref, {row}.model_ref, {row}.project_ref, {row}.session_ref, {row}.estimated, \
          {row}.is_subagent, {row}.cost_usd IS NOT NULL)"
     )
 }
@@ -238,32 +215,58 @@ fn rollup_sums(row: &str) -> String {
     )
 }
 
-/// The hour bucket `row` falls in, as one text key. `quote()` keeps it
-/// injective — every part is a self-delimiting SQL literal — and gives NULL a
-/// key of its own, which a composite UNIQUE could not: NULLs never conflict, so
-/// an upsert on one would never merge them.
-fn rollup_key(row: &str) -> String {
+/// `row`'s bucket, as a test on `usage_rollup`'s key columns.
+fn rollup_is(row: &str) -> String {
     format!(
-        "quote({row}.ts / 3600000) || ',' || quote({row}.source) || ',' || quote({row}.model) || ',' || \
-         quote({row}.project) || ',' || quote({row}.session_id) || ',' || quote({row}.estimated) || ',' || \
-         quote({row}.is_subagent) || ',' || quote({row}.cost_usd IS NOT NULL)"
+        "hour = {row}.ts / 3600000 AND source_ref = {row}.source_ref AND model_ref = {row}.model_ref \
+         AND project_ref = {row}.project_ref AND session_ref = {row}.session_ref \
+         AND estimated = {row}.estimated AND is_subagent = {row}.is_subagent \
+         AND priced = ({row}.cost_usd IS NOT NULL)"
     )
 }
 
-/// Trigger body that counts `row` into its bucket. Rows before 1970 stay out:
-/// `ts / 3600000` truncates toward zero, so they would share hour 0 with rows
-/// after it, and `aggregate::usage_rows` reads them from `usage_event` instead.
+/// Every event summed into its bucket: what `usage_rollup` holds, laid out
+/// afresh. Rows before 1970 stay out: `ts / 3600000` truncates toward zero, so
+/// they would share hour 0 with rows after it, and `aggregate::usage_rows`
+/// reads them from the events instead.
+///
+/// A bucket also stores its four names. They are the dictionaries' text for its
+/// ids, which never changes, and having them in the row halves the cost of
+/// reading the rollup (no join per bucket on every page query).
+pub(crate) const ROLLUP_FRESH: &str = "SELECT g.hour, g.source_ref, g.model_ref, g.project_ref, g.session_ref,
+        g.estimated, g.is_subagent, g.priced, ds.text, dm.text, df.text, dss.text,
+        g.n, g.input_tokens, g.output_tokens, g.cache_read_tokens, g.cache_write_tokens, g.reasoning_tokens,
+        g.cost_sum, g.min_ts, g.max_ts
+    FROM (SELECT e.ts / 3600000 AS hour, e.source_ref, e.model_ref, e.project_ref, e.session_ref, e.estimated,
+                 e.is_subagent, e.cost_usd IS NOT NULL AS priced, COUNT(*) AS n,
+                 SUM(e.input_tokens) AS input_tokens, SUM(e.output_tokens) AS output_tokens,
+                 SUM(e.cache_read_tokens) AS cache_read_tokens, SUM(e.cache_write_tokens) AS cache_write_tokens,
+                 SUM(COALESCE(e.reasoning_tokens, 0)) AS reasoning_tokens, TOTAL(e.cost_usd) AS cost_sum,
+                 MIN(e.ts) AS min_ts, MAX(e.ts) AS max_ts
+          FROM event e WHERE e.ts >= 0
+          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8) g
+    LEFT JOIN dict_source ds ON ds.id = g.source_ref
+    LEFT JOIN dict_model dm ON dm.id = g.model_ref
+    LEFT JOIN dict_folder df ON df.id = g.project_ref
+    LEFT JOIN dict_session dss ON dss.id = g.session_ref";
+
+/// Trigger body that counts `row` into its bucket (never a row before 1970;
+/// see `ROLLUP_FRESH`).
 fn rollup_add(row: &str) -> String {
     format!(
-        "INSERT INTO usage_rollup (bucket, hour, source, model, project, session_id, estimated, is_subagent,
-                                   priced, n, input_tokens, output_tokens, cache_read_tokens,
-                                   cache_write_tokens, reasoning_tokens, cost_sum, min_ts, max_ts)
-         SELECT {key}, {row}.ts / 3600000, {row}.source, {row}.model, {row}.project, {row}.session_id,
-                {row}.estimated, {row}.is_subagent, {row}.cost_usd IS NOT NULL, 1, {row}.input_tokens,
+        "INSERT INTO usage_rollup ({ROLLUP_KEY}, source, model, project, session_id, n, input_tokens,
+                                   output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                                   cost_sum, min_ts, max_ts)
+         SELECT {row}.ts / 3600000, {row}.source_ref, {row}.model_ref, {row}.project_ref, {row}.session_ref,
+                {row}.estimated, {row}.is_subagent, {row}.cost_usd IS NOT NULL,
+                (SELECT text FROM dict_source WHERE id = {row}.source_ref),
+                (SELECT text FROM dict_model WHERE id = {row}.model_ref),
+                (SELECT text FROM dict_folder WHERE id = {row}.project_ref),
+                (SELECT text FROM dict_session WHERE id = {row}.session_ref), 1, {row}.input_tokens,
                 {row}.output_tokens, {row}.cache_read_tokens, {row}.cache_write_tokens,
                 COALESCE({row}.reasoning_tokens, 0), COALESCE({row}.cost_usd, 0.0), {row}.ts, {row}.ts
          WHERE {row}.ts >= 0
-         ON CONFLICT(bucket) DO UPDATE SET
+         ON CONFLICT({ROLLUP_KEY}) DO UPDATE SET
              n = n + 1,
              input_tokens = input_tokens + excluded.input_tokens,
              output_tokens = output_tokens + excluded.output_tokens,
@@ -272,18 +275,17 @@ fn rollup_add(row: &str) -> String {
              reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
              cost_sum = cost_sum + excluded.cost_sum,
              min_ts = MIN(min_ts, excluded.min_ts),
-             max_ts = MAX(max_ts, excluded.max_ts);",
-        key = rollup_key(row)
+             max_ts = MAX(max_ts, excluded.max_ts);"
     )
 }
 
 /// Trigger body that takes `row` back out of its bucket: the sums step down,
 /// an emptied bucket goes, and if `row` was the bucket's first or last event
 /// its time span is read again from the events still in it (one short walk of
-/// `idx_usage_session`). The fallbacks to the stored span only matter if the
+/// `idx_event_session`). The fallbacks to the stored span only matter if the
 /// table had drifted; a trigger must never fail an ingest over it.
 fn rollup_remove(row: &str) -> String {
-    let key = rollup_key(row);
+    let is = rollup_is(row);
     format!(
         "UPDATE usage_rollup SET
              n = n - 1,
@@ -293,36 +295,36 @@ fn rollup_remove(row: &str) -> String {
              cache_write_tokens = cache_write_tokens - {row}.cache_write_tokens,
              reasoning_tokens = reasoning_tokens - COALESCE({row}.reasoning_tokens, 0),
              cost_sum = cost_sum - COALESCE({row}.cost_usd, 0.0)
-         WHERE bucket = {key} AND {row}.ts >= 0;
-         DELETE FROM usage_rollup WHERE bucket = {key} AND {row}.ts >= 0 AND n <= 0;
+         WHERE {is} AND {row}.ts >= 0;
+         DELETE FROM usage_rollup WHERE {is} AND {row}.ts >= 0 AND n <= 0;
          UPDATE usage_rollup SET (min_ts, max_ts) = (
              SELECT COALESCE(MIN(e.ts), usage_rollup.min_ts), COALESCE(MAX(e.ts), usage_rollup.max_ts)
-             FROM usage_event e
-             WHERE e.source = {row}.source AND e.session_id IS {row}.session_id
+             FROM event e
+             WHERE e.source_ref = {row}.source_ref AND e.session_ref = {row}.session_ref
                AND e.ts >= {row}.ts / 3600000 * 3600000 AND e.ts < ({row}.ts / 3600000 + 1) * 3600000
-               AND e.model IS {row}.model AND e.project IS {row}.project AND e.estimated = {row}.estimated
-               AND e.is_subagent = {row}.is_subagent
+               AND e.model_ref = {row}.model_ref AND e.project_ref = {row}.project_ref
+               AND e.estimated = {row}.estimated AND e.is_subagent = {row}.is_subagent
                AND (e.cost_usd IS NOT NULL) = ({row}.cost_usd IS NOT NULL))
-         WHERE bucket = {key} AND {row}.ts >= 0 AND (min_ts = {row}.ts OR max_ts = {row}.ts);"
+         WHERE {is} AND {row}.ts >= 0 AND (min_ts = {row}.ts OR max_ts = {row}.ts);"
     )
 }
 
-/// The triggers that keep `usage_rollup` equal to `usage_event` summed by hour
+/// The triggers that keep `usage_rollup` equal to `event` summed by hour
 /// bucket, through every write path — ingest upserts, WackChatter's repairs,
-/// the startup cost repair and anything added later — without the write path
-/// knowing about it.
+/// the startup cost repair, writes through the `usage_event` view and anything
+/// added later — without the write path knowing about it.
 fn rollup_triggers() -> String {
     let v = ROLLUP_VERSION;
     let (old_place, new_place) = (rollup_place("old"), rollup_place("new"));
     let (old_sums, new_sums) = (rollup_sums("old"), rollup_sums("new"));
     format!(
-        "CREATE TRIGGER usage_rollup_v{v}_insert AFTER INSERT ON usage_event
+        "CREATE TRIGGER usage_rollup_v{v}_insert AFTER INSERT ON event
          BEGIN {add_new} END;
-         CREATE TRIGGER usage_rollup_v{v}_delete AFTER DELETE ON usage_event
+         CREATE TRIGGER usage_rollup_v{v}_delete AFTER DELETE ON event
          BEGIN {remove_old} END;
          -- Same row in the same place, new counts: a late-finalized reply or a
          -- reprice. The common update, so it is one step on the bucket's key.
-         CREATE TRIGGER usage_rollup_v{v}_recount AFTER UPDATE ON usage_event
+         CREATE TRIGGER usage_rollup_v{v}_recount AFTER UPDATE ON event
          WHEN new.ts >= 0 AND {old_place} IS {new_place} AND {old_sums} IS NOT {new_sums}
          BEGIN
              UPDATE usage_rollup SET
@@ -333,53 +335,41 @@ fn rollup_triggers() -> String {
                  reasoning_tokens = reasoning_tokens + COALESCE(new.reasoning_tokens, 0)
                                     - COALESCE(old.reasoning_tokens, 0),
                  cost_sum = cost_sum + COALESCE(new.cost_usd, 0.0) - COALESCE(old.cost_usd, 0.0)
-             WHERE bucket = {new_key};
+             WHERE {new_is};
          END;
          -- Anything that moves the row (its time, model, project, session, whether
          -- it is priced…): out of the old bucket, into the new one.
-         CREATE TRIGGER usage_rollup_v{v}_move AFTER UPDATE ON usage_event
+         CREATE TRIGGER usage_rollup_v{v}_move AFTER UPDATE ON event
          WHEN {old_place} IS NOT {new_place}
          BEGIN {remove_old} {add_new} END;",
         add_new = rollup_add("new"),
         remove_old = rollup_remove("old"),
-        new_key = rollup_key("new"),
+        new_is = rollup_is("new"),
     )
 }
 
-/// Reprice every row of `usage_event` in place. Runs inside the caller's
-/// transaction with the rollup triggers already dropped — `reprice_all` and
-/// the accounting migration share it, and neither may open a nested one.
+/// Reprice every event in place. Runs inside the caller's transaction with
+/// the rollup triggers already dropped — `reprice_all` and the accounting
+/// migration share it, and neither may open a nested one.
 fn reprice_rows(conn: &Connection) -> rusqlite::Result<usize> {
-    // (id, source, model, ts, input, output, reasoning, cache_read, cache_write, cache_write_1h)
-    type Row = (i64, String, Option<String>, i64, i64, i64, Option<i64>, i64, i64, Option<i64>);
+    // (id, model, ts, input, output, cache_read, cache_write, cache_write_1h)
+    type Row = (i64, Option<String>, i64, i64, i64, i64, i64, Option<i64>);
     let rows: Vec<Row> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, source, model, ts, input_tokens, output_tokens, reasoning_tokens,
-                    cache_read_tokens, cache_write_tokens, cache_write_1h_tokens FROM usage_event",
+            "SELECT id, model, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                    cache_write_1h_tokens FROM usage_event",
         )?;
         let q = stmt.query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
         })?;
         q.collect::<Result<Vec<_>, _>>()?
     };
+    let mut update =
+        conn.prepare_cached("UPDATE event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1")?;
     let mut n = 0usize;
-    for (id, _source_s, model, ts, input, output, _reasoning, cr, cw, cw_1h) in rows {
+    for (id, model, ts, input, output, cr, cw, cw_1h) in rows {
         let cost = pricing::cost_for(model.as_deref(), ts, input, output, cr, cw, cw_1h);
-        n += conn.execute(
-            "UPDATE usage_event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1",
-            params![id, cost],
-        )?;
+        n += update.execute(params![id, cost])?;
     }
     Ok(n)
 }
@@ -398,7 +388,11 @@ pub(crate) const ACCOUNTING_VERSION: i64 = 1;
 /// the version watermark only exists once every step has landed. Repricing and
 /// the rollup rebuild ride the same transaction, so readers never see
 /// normalized tokens at stale prices.
-fn run_accounting_migration(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
+///
+/// No loose `.bak` copy (TT1 left a full-size one beside the database): the
+/// transaction is what protects the data, and a database imported from
+/// TokenTrail 1 still has TT1's own file, never modified, behind it.
+fn run_accounting_migration(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn
         .query_row(
             "SELECT watermark FROM ingest_state WHERE source='accounting_version' AND path=''",
@@ -410,33 +404,36 @@ fn run_accounting_migration(conn: &Connection, path: &Path) -> rusqlite::Result<
         return Ok(());
     }
 
-    // No loose `.bak` copy (TT1 left a full-size one beside the database): the
-    // transaction is what protects the data, and a database imported from
-    // TokenTrail 1 still has TT1's own file, never modified, behind it.
-    let _ = path;
-
     let tx = conn.unchecked_transaction()?;
     // Triggers off first: the rebuild at the end makes their per-row work waste.
     drop_rollup_triggers(&tx)?;
+    let sources = |names: &str| format!("source_ref IN (SELECT id FROM dict_source WHERE text IN ({names}))");
     // Inclusive-input sources: cached input was billed at the full input rate.
     // Codex cache writes bill at (or below) the input rate, so they leave input
     // with the reads; clamped at zero for hand-written or corrupt rows.
     tx.execute(
-        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens - cache_write_tokens)
-         WHERE source IN ('codex','zcode')",
+        &format!(
+            "UPDATE event SET input_tokens = MAX(0, input_tokens - cache_read_tokens - cache_write_tokens)
+             WHERE {}",
+            sources("'codex','zcode'")
+        ),
         [],
     )?;
     tx.execute(
-        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens)
-         WHERE source = 'gemini'",
+        &format!(
+            "UPDATE event SET input_tokens = MAX(0, input_tokens - cache_read_tokens) WHERE {}",
+            sources("'gemini'")
+        ),
         [],
     )?;
     // Output excluding its output-billable reasoning: fold it back. The
     // reasoning column stays informational, so this is exact, and token totals
     // for these sources do not move.
     tx.execute(
-        "UPDATE usage_event SET output_tokens = output_tokens + COALESCE(reasoning_tokens, 0)
-         WHERE source IN ('opencode','antigravity','gemini')",
+        &format!(
+            "UPDATE event SET output_tokens = output_tokens + COALESCE(reasoning_tokens, 0) WHERE {}",
+            sources("'opencode','antigravity','gemini'")
+        ),
         [],
     )?;
     reprice_rows(&tx)?;
@@ -458,11 +455,13 @@ fn run_accounting_migration(conn: &Connection, path: &Path) -> rusqlite::Result<
     tx.commit()
 }
 
-fn drop_rollup_triggers(conn: &Connection) -> rusqlite::Result<()> {
+/// Drop every rollup trigger of any version, on whichever table it sits
+/// (`usage_event` before storage v2, `event` after).
+pub(crate) fn drop_rollup_triggers(conn: &Connection) -> rusqlite::Result<()> {
     let names: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_master
-             WHERE type = 'trigger' AND tbl_name = 'usage_event' AND name LIKE 'usage\\_rollup\\_%' ESCAPE '\\'",
+             WHERE type = 'trigger' AND name LIKE 'usage\\_rollup\\_%' ESCAPE '\\'",
         )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -475,20 +474,26 @@ fn drop_rollup_triggers(conn: &Connection) -> rusqlite::Result<()> {
 /// Lay `usage_rollup` out again from every event and install the triggers that
 /// keep it current. Run inside the caller's transaction, so readers see the old
 /// table or the new one, never a half-built one.
-fn rebuild_rollup(conn: &Connection) -> rusqlite::Result<()> {
+///
+/// Keyed on its bucket (`ROLLUP_KEY`) with no rowid: the key leads with the
+/// hour, so a window's buckets are one range of the table itself.
+pub(crate) fn rebuild_rollup(conn: &Connection) -> rusqlite::Result<()> {
     drop_rollup_triggers(conn)?;
     conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS usage_rollup;
          CREATE TABLE usage_rollup (
-             bucket TEXT PRIMARY KEY,
              hour INTEGER NOT NULL,
+             source_ref INTEGER NOT NULL,
+             model_ref INTEGER NOT NULL,
+             project_ref INTEGER NOT NULL,
+             session_ref INTEGER NOT NULL,
+             estimated INTEGER NOT NULL,
+             is_subagent INTEGER NOT NULL,
+             priced INTEGER NOT NULL,
              source TEXT NOT NULL,
              model TEXT,
              project TEXT,
              session_id TEXT,
-             estimated INTEGER NOT NULL,
-             is_subagent INTEGER NOT NULL,
-             priced INTEGER NOT NULL,
              n INTEGER NOT NULL,
              input_tokens INTEGER NOT NULL,
              output_tokens INTEGER NOT NULL,
@@ -497,27 +502,19 @@ fn rebuild_rollup(conn: &Connection) -> rusqlite::Result<()> {
              reasoning_tokens INTEGER NOT NULL,
              cost_sum REAL NOT NULL,
              min_ts INTEGER NOT NULL,
-             max_ts INTEGER NOT NULL
-         );
-         CREATE INDEX idx_rollup_hour ON usage_rollup(hour);
-         CREATE INDEX idx_rollup_model ON usage_rollup(model, hour);
-         CREATE INDEX idx_rollup_project ON usage_rollup(project, hour);
-         INSERT INTO usage_rollup
-         SELECT {key}, u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
-                u.cost_usd IS NOT NULL, COUNT(*), SUM(u.input_tokens), SUM(u.output_tokens),
-                SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(COALESCE(u.reasoning_tokens, 0)),
-                TOTAL(u.cost_usd), MIN(u.ts), MAX(u.ts)
-         FROM usage_event u WHERE u.ts >= 0
-         GROUP BY u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
-                  u.cost_usd IS NOT NULL;",
-        key = rollup_key("u")
+             max_ts INTEGER NOT NULL,
+             PRIMARY KEY ({ROLLUP_KEY})
+         ) WITHOUT ROWID;
+         CREATE INDEX idx_rollup_model ON usage_rollup(model_ref, hour);
+         CREATE INDEX idx_rollup_project ON usage_rollup(project_ref, hour);
+         INSERT INTO usage_rollup {ROLLUP_FRESH};"
     ))?;
     conn.execute_batch(&rollup_triggers())
 }
 
 /// Make sure `usage_rollup` exists, is this build's layout and agrees with
-/// `usage_event`. The triggers keep it exact on their own; the count check is a
-/// cheap tripwire (one walk of `idx_usage_ts`) for a database that was ever
+/// `event`. The triggers keep it exact on their own; the count check is a
+/// cheap tripwire (one walk of `idx_event_ts`) for a database that was ever
 /// written without them.
 fn ensure_rollup(conn: &Connection) -> rusqlite::Result<()> {
     let current = conn
@@ -526,7 +523,7 @@ fn ensure_rollup(conn: &Connection) -> rusqlite::Result<()> {
     if current {
         let (rolled, events): (i64, i64) = conn.query_row(
             "SELECT (SELECT COALESCE(SUM(n), 0) FROM usage_rollup),
-                    (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+                    (SELECT COUNT(*) FROM event WHERE ts >= 0)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -539,12 +536,53 @@ fn ensure_rollup(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Columns TokenTrail 1 added to `usage_event` over its releases. A database
+/// from an older TT1 gets them before storage v2 copies the table.
+fn add_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (column, kind) in [
+        ("purpose", "TEXT"),
+        ("outcome", "TEXT"),
+        ("workspace", "TEXT"),
+        ("subagent_id", "TEXT"),
+        ("provider_name", "TEXT"),
+        ("mode", "TEXT"),
+        ("estimated", "INTEGER NOT NULL DEFAULT 0"),
+        ("cache_write_1h_tokens", "INTEGER"),
+    ] {
+        let exists = conn
+            .prepare("SELECT name FROM pragma_table_info('usage_event') WHERE name=?1")?
+            .exists([column])?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE usage_event ADD COLUMN {column} {kind}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+/// Free pages kept before `Store::checkpoint` hands them back to the disk:
+/// 2 MiB at 4 KiB pages. Below it, they are reused by the next writes anyway.
+const FREE_PAGES_KEPT: i64 = 512;
+
+/// For `dict_model d`: some event still names the model. Dictionaries never
+/// drop a string, so a list of what is in use checks (one index probe each).
+const USED_MODEL: &str = "EXISTS (SELECT 1 FROM event e WHERE e.model_ref = d.id)";
+
+/// Every folder some event records as its project (not only as a workspace):
+/// what `SELECT DISTINCT project FROM usage_event` gave, from the dictionary.
+const USED_FOLDERS: &str = "SELECT text FROM dict_folder d WHERE text <> ''
+     AND EXISTS (SELECT 1 FROM event e WHERE e.project_ref = d.id)";
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        // A new file starts incremental, which only works before its first table.
+        let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        if pages == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -552,37 +590,6 @@ impl Store {
         tune(&conn)?;
         conn.execute_batch(SCHEMA)?;
         migrate_model_alias_segments(&conn)?;
-        for column in [
-            "purpose",
-            "outcome",
-            "workspace",
-            "subagent_id",
-            "provider_name",
-            "mode",
-        ] {
-            let exists = conn
-                .prepare("SELECT name FROM pragma_table_info('usage_event') WHERE name=?1")?
-                .exists([column])?;
-            if !exists {
-                conn.execute(
-                    &format!("ALTER TABLE usage_event ADD COLUMN {column} TEXT"),
-                    [],
-                )?;
-            }
-        }
-        // CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a column added
-        // after a release has to be added here too. Errors are ignored on purpose: the
-        // only one this can raise is "duplicate column name", which means it already ran.
-        let _ = conn.execute(
-            "ALTER TABLE usage_event ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        // The 1-hour cache-write split is nullable: NULL means the TTL split was
-        // never recorded (legacy rows) or does not apply (every non-Claude source).
-        let _ = conn.execute(
-            "ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER",
-            [],
-        );
         if !conn
             .prepare(
                 "SELECT name FROM pragma_table_info('wackchatter_membership') WHERE name='rank'",
@@ -594,40 +601,26 @@ impl Store {
                 [],
             )?;
         }
+        match schema::layout(&conn)? {
+            schema::Layout::Missing => schema::create(&conn)?,
+            schema::Layout::Legacy => {
+                add_legacy_columns(&conn)?;
+                migrate::migrate_v2(&conn)?;
+            }
+            schema::Layout::V2 => {}
+        }
         // Repair estimates priced by an older reprice_all implementation. Idempotent,
         // and independent of whether the bundled pricing fingerprint changed.
         conn.execute(
-            "UPDATE usage_event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
+            "UPDATE event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
             [],
         )?;
-        // Ensure new indexes exist on databases created before they were added to SCHEMA.
-        let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_event(model, ts);
-             CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_event(project, ts);",
-        );
-        // Existing databases created before idx_usage_session included `ts DESC` need to be
-        // upgraded so latest_session_model can use an index seek instead of sorting in memory.
-        let needs_session_idx_rebuild = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
-                [],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .map(|sql| !sql.to_lowercase().contains("ts"))
-            .unwrap_or(false);
-
-        if needs_session_idx_rebuild {
-            let _ = conn.execute_batch(
-                "DROP INDEX IF EXISTS idx_usage_session;
-                 CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_event(source, session_id, ts DESC);",
-            );
-        }
         // The accounting migration rebuilds the rollup itself when it runs.
-        run_accounting_migration(&conn, path)?;
-        // Last: the rollup's triggers read every column added above.
+        run_accounting_migration(&conn)?;
         ensure_rollup(&conn)?;
+        if path != Path::new(":memory:") {
+            migrate::compact(&conn);
+        }
         Ok(Self {
             writer: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -635,6 +628,14 @@ impl Store {
             generation: AtomicU64::new(0),
             standings: Memo::default(),
         })
+    }
+
+    /// Whether opening the database at `path` will move it to storage v2
+    /// first, which takes a few seconds on a large history. Read-only.
+    pub fn needs_upgrade(path: &Path) -> bool {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| schema::layout(&c))
+            .is_ok_and(|layout| layout == schema::Layout::Legacy)
     }
 
     /// Changes to stored usage since the store opened; see the field. Only
@@ -658,8 +659,15 @@ impl Store {
     /// pass that wrote: the WAL then never grows past one pass's worth of
     /// pages. Waits on readers through the busy timeout, so call it off the UI
     /// thread; a checkpoint that cannot finish is retried next pass.
+    ///
+    /// Free pages past `FREE_PAGES_KEPT` (left by a reprice or a rollup
+    /// rebuild) go back to the disk first, so the file never keeps dead space.
     pub fn checkpoint(&self) {
         let conn = self.writer();
+        let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap_or(0);
+        if free > FREE_PAGES_KEPT {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum");
+        }
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
@@ -750,39 +758,44 @@ impl Store {
             // five minutes, WackChatter's transcripts), and only a real change should
             // count as processed or make the pages refresh.
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO usage_event (source, source_event_id, ts, session_id, project, provider, provider_name, model,
-                    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-                    duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome, workspace, subagent_id, mode)
+                "INSERT INTO event (source_ref, source_event_id, ts, session_ref, project_ref, provider_ref,
+                    provider_name_ref, model_ref, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
+                    cache_write_tokens, cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated,
+                    purpose_ref, outcome_ref, workspace_ref, subagent_ref, mode_ref)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
-                 ON CONFLICT(source, source_event_id) DO UPDATE SET
-                    ts=excluded.ts, session_id=excluded.session_id, project=excluded.project,
-                    provider=excluded.provider, provider_name=excluded.provider_name, model=excluded.model,
-                    input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
-                    reasoning_tokens=excluded.reasoning_tokens,
+                 ON CONFLICT(source_ref, source_event_id) DO UPDATE SET
+                    ts=excluded.ts, session_ref=excluded.session_ref, project_ref=excluded.project_ref,
+                    provider_ref=excluded.provider_ref, provider_name_ref=excluded.provider_name_ref,
+                    model_ref=excluded.model_ref, input_tokens=excluded.input_tokens,
+                    output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
                     cache_read_tokens=excluded.cache_read_tokens, cache_write_tokens=excluded.cache_write_tokens,
                     cache_write_1h_tokens=excluded.cache_write_1h_tokens,
                     duration_ms=excluded.duration_ms, ttft_ms=excluded.ttft_ms,
                     is_subagent=excluded.is_subagent, cost_usd=excluded.cost_usd,
-                    estimated=excluded.estimated, purpose=excluded.purpose, outcome=excluded.outcome,
-                    workspace=excluded.workspace, subagent_id=excluded.subagent_id, mode=excluded.mode
-                 WHERE (ts, session_id, project, provider, provider_name, model,
+                    estimated=excluded.estimated, purpose_ref=excluded.purpose_ref, outcome_ref=excluded.outcome_ref,
+                    workspace_ref=excluded.workspace_ref, subagent_ref=excluded.subagent_ref, mode_ref=excluded.mode_ref
+                 WHERE (ts, session_ref, project_ref, provider_ref, provider_name_ref, model_ref,
                         input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
-                        cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome,
-                        workspace, subagent_id, mode)
-                    IS NOT (excluded.ts, excluded.session_id, excluded.project, excluded.provider,
-                        excluded.provider_name, excluded.model, excluded.input_tokens, excluded.output_tokens,
+                        cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose_ref,
+                        outcome_ref, workspace_ref, subagent_ref, mode_ref)
+                    IS NOT (excluded.ts, excluded.session_ref, excluded.project_ref, excluded.provider_ref,
+                        excluded.provider_name_ref, excluded.model_ref, excluded.input_tokens, excluded.output_tokens,
                         excluded.reasoning_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
-                        excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent, excluded.cost_usd,
-                        excluded.estimated, excluded.purpose, excluded.outcome, excluded.workspace,
-                        excluded.subagent_id, excluded.mode)",
+                        excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent,
+                        excluded.cost_usd, excluded.estimated, excluded.purpose_ref, excluded.outcome_ref,
+                        excluded.workspace_ref, excluded.subagent_ref, excluded.mode_ref)",
             )?;
+            // One string, one id: an identical re-read stores identical refs, so the
+            // WHERE above still turns it into a no-op.
+            let mut ids = Interner::default();
             for (index, incoming) in events.iter().enumerate() {
                 let mut merged = incoming.clone();
                 if let Some(ctx) = contexts.get(index) {
                     // Repair pre-library fallback identities in place, never duplicate them.
                     if let Some(old) = &ctx.legacy_id {
-                        side += tx.execute("UPDATE OR IGNORE usage_event SET source_event_id=?1 WHERE source='wackchatter' AND source_event_id=?2", params![incoming.source_event_id, old])?;
-                        side += tx.execute("DELETE FROM usage_event WHERE source='wackchatter' AND source_event_id=?1 AND EXISTS(SELECT 1 FROM usage_event WHERE source='wackchatter' AND source_event_id=?2)", params![old, incoming.source_event_id])?;
+                        let wc = ids.id(&tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
+                        side += tx.execute("UPDATE OR IGNORE event SET source_event_id=?1 WHERE source_ref=?3 AND source_event_id=?2", params![incoming.source_event_id, old, wc])?;
+                        side += tx.execute("DELETE FROM event WHERE source_ref=?3 AND source_event_id=?1 AND EXISTS(SELECT 1 FROM event WHERE source_ref=?3 AND source_event_id=?2)", params![old, incoming.source_event_id, wc])?;
                     }
                     let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
                         Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
@@ -818,15 +831,29 @@ impl Store {
                 }
                 let e = &merged;
                 let cost = pricing::cost_usd(e.model.as_deref(), e);
+                let mut id = |dict: Dict, text: Option<&str>| ids.id(&tx, dict, text);
+                let refs = [
+                    id(Dict::Source, Some(e.source.as_str()))?,
+                    id(Dict::Session, e.session_id.as_deref())?,
+                    id(Dict::Folder, e.project.as_deref())?,
+                    id(Dict::Label, e.provider.as_deref())?,
+                    id(Dict::Label, e.provider_name.as_deref())?,
+                    id(Dict::Model, e.model.as_deref())?,
+                    id(Dict::Label, e.purpose.as_deref())?,
+                    id(Dict::Label, e.outcome.as_deref())?,
+                    id(Dict::Folder, e.workspace.as_deref())?,
+                    id(Dict::Session, e.subagent_id.as_deref())?,
+                    id(Dict::Label, e.mode.as_deref())?,
+                ];
                 n += stmt.execute(params![
-                    e.source.as_str(),
+                    refs[0],
                     e.source_event_id,
                     e.ts,
-                    e.session_id,
-                    e.project,
-                    e.provider,
-                    e.provider_name,
-                    e.model,
+                    refs[1],
+                    refs[2],
+                    refs[3],
+                    refs[4],
+                    refs[5],
                     e.input_tokens,
                     e.output_tokens,
                     e.reasoning_tokens,
@@ -838,11 +865,11 @@ impl Store {
                     e.is_subagent as i64,
                     cost,
                     e.estimated as i64,
-                    e.purpose,
-                    e.outcome,
-                    e.workspace,
-                    e.subagent_id,
-                    e.mode,
+                    refs[6],
+                    refs[7],
+                    refs[8],
+                    refs[9],
+                    refs[10],
                 ])?;
             }
         }
@@ -968,8 +995,10 @@ impl Store {
     pub fn latest_session_model(&self, source: &str, session_id: &str) -> Option<String> {
         let conn = self.writer();
         conn.query_row(
-            "SELECT model FROM usage_event WHERE source=?1 AND session_id=?2 AND model IS NOT NULL
-             ORDER BY ts DESC LIMIT 1",
+            "SELECT m.text FROM event e JOIN dict_model m ON m.id = e.model_ref
+             WHERE e.source_ref = (SELECT id FROM dict_source WHERE text = ?1)
+               AND e.session_ref = (SELECT id FROM dict_session WHERE text = ?2)
+             ORDER BY e.ts DESC LIMIT 1",
             params![source, session_id],
             |r| r.get(0),
         )
@@ -979,7 +1008,7 @@ impl Store {
     pub fn get_raw_models(&self) -> rusqlite::Result<Vec<String>> {
         let conn = self.read_conn();
         let mut stmt = conn
-            .prepare_cached("SELECT DISTINCT model FROM usage_event WHERE model IS NOT NULL AND model <> '' ORDER BY model")?;
+            .prepare_cached(&format!("SELECT text FROM dict_model d WHERE text <> '' AND {USED_MODEL} ORDER BY text"))?;
         let rows = stmt
             .query_map([], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1338,7 +1367,7 @@ impl Store {
         seed_project_ignores(&conn)?;
         let projects: Vec<String> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''",
+                USED_FOLDERS,
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -1576,7 +1605,7 @@ impl Store {
         let rules = vec![prefix.to_string()];
         let paths: Vec<String> = {
             let mut stmt = conn
-                .prepare("SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''")
+                .prepare(USED_FOLDERS)
                 .map_err(|e| format!("read projects: {e}"))?;
             let paths = stmt
                 .query_map([], |r| r.get(0))
@@ -2185,7 +2214,7 @@ fn apply_ignore_rule(conn: &Connection, rule: &str) -> rusqlite::Result<usize> {
     let rules = vec![rule.to_string()];
     let paths: Vec<String> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''",
+            USED_FOLDERS,
         )?;
         let paths = stmt
             .query_map([], |r| r.get(0))?
@@ -2445,6 +2474,32 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
         Ok(c) => Ok(c),
         Err(_) => {
             Connection::open_with_flags(format!("file:{}?immutable=1", path.display()), flags)
+        }
+    }
+}
+
+/// The stored rollup against one laid out afresh from the events.
+#[cfg(test)]
+pub(crate) fn assert_rollup_exact(store: &Store) {
+    use rusqlite::types::Value;
+    let conn = store.read_conn();
+    let read = |sql: &str| -> Vec<Vec<Value>> {
+        let mut st = conn.prepare(sql).unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i)).collect::<Result<Vec<_>, _>>())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let stored = read(&format!("SELECT * FROM usage_rollup ORDER BY {ROLLUP_KEY}"));
+    let fresh = read(&format!("{ROLLUP_FRESH} ORDER BY 1, 2, 3, 4, 5, 6, 7, 8"));
+    assert_eq!(stored.len(), fresh.len(), "buckets: {stored:?} vs {fresh:?}");
+    for (s, f) in stored.iter().zip(&fresh) {
+        for (a, b) in s.iter().zip(f) {
+            match (a, b) {
+                (Value::Real(a), Value::Real(b)) => assert!((a - b).abs() < 1e-9, "{s:?} vs {f:?}"),
+                _ => assert_eq!(a, b, "{s:?} vs {f:?}"),
+            }
         }
     }
 }
@@ -3022,9 +3077,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("usage.db");
         {
+            // TokenTrail 1's layout from before the accounting fix: no version watermark.
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(SCHEMA).unwrap();
-            let _ = conn.execute("ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER", []);
+            conn.execute_batch(crate::migrate::tt1::SCHEMA).unwrap();
             conn.execute_batch(
                 "INSERT INTO usage_event (source, source_event_id, ts, input_tokens, output_tokens, reasoning_tokens,
                         cache_read_tokens, cache_write_tokens, model, cost_usd) VALUES
@@ -3424,28 +3479,30 @@ mod tests {
         assert_eq!(raw, vec!["gpt-4o", "gpt-4o-2024-08-06"]);
     }
 
+    /// `event`'s secondary indexes, by name.
+    fn event_indexes(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='event'
+               AND name NOT LIKE 'sqlite_autoindex%' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
     #[test]
     fn schema_creates_expected_indexes() {
         let store = test_store();
         let conn = store.read_conn();
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_event' ORDER BY name")
-            .unwrap();
-        let names: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-
-        assert!(names.contains(&"idx_usage_ts".to_string()));
-        assert!(names.contains(&"idx_usage_source_ts".to_string()));
-        assert!(names.contains(&"idx_usage_session".to_string()));
-        assert!(names.contains(&"idx_usage_model".to_string()));
-        assert!(names.contains(&"idx_usage_project".to_string()));
-
+        assert_eq!(
+            event_indexes(&conn),
+            ["idx_event_model", "idx_event_project", "idx_event_session", "idx_event_source_ts", "idx_event_ts"]
+        );
         let session_sql: String = conn
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_event_session'",
                 [],
                 |r| r.get(0),
             )
@@ -3453,12 +3510,13 @@ mod tests {
         assert!(session_sql.to_lowercase().contains("ts desc"));
     }
 
+    /// The oldest layout TokenTrail 1 ever wrote — no estimate, purpose or
+    /// 1-hour columns, a two-column session index, no model or project index —
+    /// still opens into storage v2 with its rows and v2's indexes.
     #[test]
     fn open_migrates_legacy_indexes() {
         let dir = tmp_dir("legacy_idx");
         let db_path = dir.join("usage.db");
-
-        // Manually create legacy schema with 2-column idx_usage_session and without model/project indexes
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -3484,38 +3542,28 @@ mod tests {
                 );
                 CREATE INDEX idx_usage_ts ON usage_event(ts);
                 CREATE INDEX idx_usage_source_ts ON usage_event(source, ts);
-                CREATE INDEX idx_usage_session ON usage_event(source, session_id);",
+                CREATE INDEX idx_usage_session ON usage_event(source, session_id);
+                INSERT INTO usage_event (source, source_event_id, ts, session_id, model, input_tokens)
+                VALUES ('claude_code', 'old-1', 1700000000000, 's', 'claude-3-opus', 12);",
             )
             .unwrap();
         }
 
-        // Open with Store::open, which should run migrations
         let store = Store::open(&db_path).unwrap();
         let conn = store.read_conn();
-
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_event' ORDER BY name")
+        assert_eq!(event_indexes(&conn).len(), 5);
+        let old: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'idx_usage%'", [], |r| r.get(0))
             .unwrap();
-        let names: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-
-        assert!(names.contains(&"idx_usage_model".to_string()));
-        assert!(names.contains(&"idx_usage_project".to_string()));
-        assert!(names.contains(&"idx_usage_session".to_string()));
-
-        let session_sql: String = conn
+        assert_eq!(old, 0, "the legacy indexes went with the legacy table");
+        let row: (String, i64, i64, Option<String>) = conn
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
+                "SELECT model, input_tokens, estimated, purpose FROM usage_event WHERE source_event_id = 'old-1'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert!(session_sql.to_lowercase().contains("ts desc"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(row, ("claude-3-opus".to_string(), 12, 0, None));
     }
 
     fn fake_repo(name: &str, remote: Option<&str>) -> std::path::PathBuf {
@@ -3786,41 +3834,6 @@ mod tests {
         assert_eq!(store.project_canonical(&repo_s), other_s);
         // one distinct project left: nothing to merge
         assert!(store.merge_projects(&[sub, repo_s], "/elsewhere").is_err());
-    }
-
-    /// The stored rollup against one laid out afresh from the events.
-    fn assert_rollup_exact(store: &Store) {
-        use rusqlite::types::Value;
-        let conn = store.read_conn();
-        let read = |sql: &str| -> Vec<Vec<Value>> {
-            let mut st = conn.prepare(sql).unwrap();
-            let n = st.column_count();
-            st.query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i)).collect::<Result<Vec<_>, _>>())
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        };
-        let stored = read("SELECT * FROM usage_rollup ORDER BY bucket");
-        let fresh = read(&format!(
-            "SELECT {key}, u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated,
-                    u.is_subagent, u.cost_usd IS NOT NULL, COUNT(*), SUM(u.input_tokens), SUM(u.output_tokens),
-                    SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(COALESCE(u.reasoning_tokens, 0)),
-                    TOTAL(u.cost_usd), MIN(u.ts), MAX(u.ts)
-             FROM usage_event u WHERE u.ts >= 0
-             GROUP BY u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
-                      u.cost_usd IS NOT NULL
-             ORDER BY 1",
-            key = rollup_key("u")
-        ));
-        assert_eq!(stored.len(), fresh.len(), "buckets: {stored:?} vs {fresh:?}");
-        for (s, f) in stored.iter().zip(&fresh) {
-            for (a, b) in s.iter().zip(f) {
-                match (a, b) {
-                    (Value::Real(a), Value::Real(b)) => assert!((a - b).abs() < 1e-9, "{s:?} vs {f:?}"),
-                    _ => assert_eq!(a, b, "{s:?} vs {f:?}"),
-                }
-            }
-        }
     }
 
     /// The triggers keep `usage_rollup` exact through every way an event can

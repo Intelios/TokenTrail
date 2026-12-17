@@ -64,6 +64,7 @@ fn sync_indicator(s: &State) -> El {
     let (label, color) = match &s.status {
         Status::Opening => ("opening".to_string(), theme::mute()),
         Status::Importing => ("bringing over your history".to_string(), theme::live()),
+        Status::Upgrading => ("updating your history".to_string(), theme::live()),
         Status::Failed(_) => ("sync paused".to_string(), Color::srgb(0xff5c5c)),
         Status::Ready if s.synced_at == 0 => ("syncing".to_string(), theme::live()),
         Status::Ready => (format!("synced {}", format::clock(s.synced_at)), theme::live()),

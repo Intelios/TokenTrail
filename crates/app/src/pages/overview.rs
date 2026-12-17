@@ -180,6 +180,7 @@ fn section(title: &str, body: El) -> El {
 fn waiting(s: &State) -> El {
     let line = match &s.status {
         Status::Importing => "bringing over your tokentrail history…".to_string(),
+        Status::Upgrading => "updating your history…".to_string(),
         Status::Failed(e) => format!("couldn't open your history: {e}"),
         _ => match &s.error {
             Some(e) => format!("couldn't read your history: {e}"),

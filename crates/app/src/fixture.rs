@@ -6,9 +6,14 @@ use tt_core::store::Store;
 use tt_core::tt1_import;
 
 /// The development database's real overview, for a headless look at real data
-/// (`--scene live`). `None` until the app has run once and made that database.
+/// (`--scene live`), or the one `TOKENTRAIL_DB` names. Opening migrates an
+/// older layout, so point `TOKENTRAIL_DB` at a copy to look at one untouched.
+/// `None` until the app has run once and made that database.
 pub fn live(range: Range) -> Option<OverviewPage> {
-    let path = tt1_import::tt2_db_path(&tt1_import::data_dir()?, true);
+    let path = match std::env::var_os("TOKENTRAIL_DB") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => tt1_import::tt2_db_path(&tt1_import::data_dir()?, true),
+    };
     if !path.is_file() {
         return None;
     }

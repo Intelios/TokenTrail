@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::schema;
 use crate::store::{Store, ACCOUNTING_VERSION};
 
 /// TokenTrail's folder in the platform data directory (`~/Library/Application
@@ -144,19 +145,17 @@ pub fn merge_from_tt1(store: &Store, tt1: &Path) -> Result<MergeReport, String> 
     Ok(MergeReport { events })
 }
 
-const EVENT_COLUMNS: &str = "source, source_event_id, ts, session_id, project, provider, provider_name, \
-     model, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, \
-     cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome, \
-     workspace, subagent_id, mode";
-
 fn merge_attached(conn: &Connection) -> rusqlite::Result<usize> {
     let tx = conn.unchecked_transaction()?;
+    // TT1's strings into TT2's dictionaries first, so every row below finds its ids.
+    tx.execute_batch(&schema::intern_table("tt1.usage_event"))?;
+    let (cols, values) = schema::stored_row("t");
     // DO NOTHING on conflict: a row TT2 holds came from its own collectors.
     let events = tx.execute(
         &format!(
-            "INSERT INTO main.usage_event ({EVENT_COLUMNS})
-             SELECT {EVENT_COLUMNS} FROM tt1.usage_event WHERE true
-             ON CONFLICT(source, source_event_id) DO NOTHING"
+            "INSERT INTO main.event ({cols})
+             SELECT {values} FROM tt1.usage_event t WHERE true
+             ON CONFLICT(source_ref, source_event_id) DO NOTHING"
         ),
         [],
     )?;
@@ -296,24 +295,68 @@ mod tests {
         out
     }
 
+    /// A TokenTrail 1 database as TT1 leaves one: its real schema, rows as its
+    /// ingest wrote them, and a few settings.
     fn tt1_fixture(home: &Path) -> PathBuf {
-        // TT1's store is this same code before TT2 touched it, so a store
-        // opened here is a TT1-shaped database.
         let path = home.join("TokenTrail/usage.db");
-        let tt1 = Store::open(&path).unwrap();
-        tt1.insert_events(&[
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tt1 = crate::migrate::tt1::database(&path);
+        tt1.pragma_update(None, "journal_mode", "WAL").unwrap();
+        for e in [
             event("a", 1_700_000_000_000, "claude-opus-5", "/tmp/tt-proj-a", 100),
             event("b", 1_700_000_360_000, "claude-sonnet-5", "/tmp/tt-proj-a", 50),
             event("c", 1_700_086_400_000, "claude-opus-5", "/tmp/tt-proj-b", 10),
-        ])
+        ] {
+            insert_tt1(&tt1, &e);
+        }
+        tt1.execute_batch(
+            "INSERT INTO model_alias (alias, canonical) VALUES ('claude-sonnet-5', 'Sonnet Five');
+             INSERT INTO hidden_model (name) VALUES ('claude-opus-5');
+             INSERT INTO project_color (project, color) VALUES ('/tmp/tt-proj-a', '#ff00aa');
+             INSERT INTO ingest_state (source, path, watermark) VALUES ('pricing_fingerprint', '', 42);",
+        )
         .unwrap();
-        tt1.rename_model("claude-sonnet-5", "Sonnet Five").unwrap();
-        tt1.hide_models(&["claude-opus-5".into()]).unwrap();
-        tt1.set_project_color("/tmp/tt-proj-a", "#ff00aa").unwrap();
-        tt1.set_watermark("pricing_fingerprint", 42);
         // Left open on purpose: the import must copy a live database, WAL and all.
         std::mem::forget(tt1);
         path
+    }
+
+    /// `e` stored the way TokenTrail 1's ingest stored it, priced at list.
+    fn insert_tt1(conn: &Connection, e: &UsageEvent) {
+        conn.execute(
+            "INSERT INTO usage_event (source, source_event_id, ts, session_id, project, provider, provider_name,
+                 model, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                 cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome,
+                 workspace, subagent_id, mode)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+            rusqlite::params![
+                e.source.as_str(),
+                e.source_event_id,
+                e.ts,
+                e.session_id,
+                e.project,
+                e.provider,
+                e.provider_name,
+                e.model,
+                e.input_tokens,
+                e.output_tokens,
+                e.reasoning_tokens,
+                e.cache_read_tokens,
+                e.cache_write_tokens,
+                e.cache_write_1h_tokens,
+                e.duration_ms,
+                e.ttft_ms,
+                e.is_subagent as i64,
+                crate::pricing::cost_usd(e.model.as_deref(), e),
+                e.estimated as i64,
+                e.purpose,
+                e.outcome,
+                e.workspace,
+                e.subagent_id,
+                e.mode,
+            ],
+        )
+        .unwrap();
     }
 
     #[test]

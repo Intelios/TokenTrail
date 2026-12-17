@@ -425,19 +425,23 @@ mod tests {
     }
     #[test]
     fn migration_is_idempotent_and_preserves_existing_rows() {
+        // A database from before WackCode's columns existed: TokenTrail 1's
+        // layout without them, holding one call.
         let home = test_home("wackcode-migration");
         let path = home.join("old.db");
-        let store = Store::open(&path).unwrap();
-        store
-            .insert_events(&[parse(FIXTURE.lines().next().unwrap()).unwrap().unwrap()])
+        {
+            let conn = crate::migrate::tt1::database(&path);
+            for col in ["purpose", "outcome", "workspace", "subagent_id", "provider_name", "mode"] {
+                conn.execute(&format!("ALTER TABLE usage_event DROP COLUMN {col}"), []).unwrap();
+            }
+            let e = parse(FIXTURE.lines().next().unwrap()).unwrap().unwrap();
+            conn.execute(
+                "INSERT INTO usage_event (source, source_event_id, ts, model, input_tokens, output_tokens)
+                 VALUES ('wackcode', ?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![e.source_event_id, e.ts, e.model, e.input_tokens, e.output_tokens],
+            )
             .unwrap();
-        for col in ["purpose", "outcome", "workspace", "subagent_id", "provider_name", "mode"] {
-            store
-                .read_conn()
-                .execute(&format!("ALTER TABLE usage_event DROP COLUMN {col}"), [])
-                .unwrap();
         }
-        drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(count(&store), 1);
         drop(store);

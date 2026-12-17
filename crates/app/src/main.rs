@@ -106,6 +106,7 @@ const SCENES: &[Scene] = &[
         s.overview = Some(Arc::new(fixture::overview(Range::D30)));
     }),
     ("importing", |s| s.status = service::Status::Importing),
+    ("upgrading", |s| s.status = service::Status::Upgrading),
     ("models", |s| {
         synced(s);
         s.page = Page::Models;
