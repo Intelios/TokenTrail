@@ -1,0 +1,3904 @@
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::models::{
+    ModelAlias, ProjectAlias, ProjectAutoLink, ProjectColor, ProjectIgnore, ProjectPathRow,
+    ProjectStack, Source, UsageEvent,
+};
+use crate::pricing;
+use crate::project_id::{self, Repo};
+
+/// How long a connection waits for a locked database before giving up. With
+/// readers and writer on separate WAL connections the remaining contention is
+/// a checkpoint racing a query, which passes quickly.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read connections kept alive between queries; beyond this they are opened
+/// per call and dropped when their guard goes out of scope. Two: the UI runs
+/// one query at a time per page, and every idle connection holds a page cache.
+const MAX_POOLED_READERS: usize = 2;
+
+/// Page cache per connection, in KiB (SQLite's negative `cache_size`). The
+/// rollup keeps queries small, so a large cache buys little and costs RAM.
+const CACHE_KIB: i64 = 2048;
+
+/// The WAL file is truncated back to this many bytes whenever a checkpoint
+/// resets it, so one big write (an import, a reprice) cannot leave a WAL the
+/// size of the database behind for good.
+const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
+
+/// Per-connection settings every store connection shares.
+fn tune(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    conn.pragma_update(None, "mmap_size", 0)?;
+    Ok(())
+}
+
+/// WackChatter delivery provenance: transcript rank 1, retained ledger rank 2.
+#[derive(Default)]
+pub struct WackContext {
+    pub rank: i64,
+    pub library_id: Option<String>,
+    pub character_id: Option<String>,
+    pub legacy_id: Option<String>,
+}
+
+/// TokenTrail's own long-term store. Append-mostly: rows are keyed by
+/// (source, source_event_id) so re-ingesting harness data is always safe,
+/// and upserts let late-finalized token counts (e.g. ZCode) land correctly.
+///
+/// One writer connection plus a small pool of readers. The database is in
+/// WAL mode, so a query never queues behind a sync's write batches — the
+/// background sync can commit while UI reads run right past it.
+pub struct Store {
+    writer: Mutex<Connection>,
+    path: PathBuf,
+    readers: Mutex<Vec<Connection>>,
+    /// Bumped whenever ingest actually changes stored data. A sync compares it
+    /// before and after its pass, so a pass that only re-read what was already
+    /// stored (collectors overlap their windows on purpose) doesn't make every
+    /// page re-run its queries.
+    generation: AtomicU64,
+    /// `aggregate::daily_standings`: every visible model's tokens per day, which
+    /// the Big-6, leaderboard, podium, champion badges and family lists all read.
+    pub standings: Memo,
+}
+
+/// One cached value, recomputed when its key changes. The key must name
+/// everything the value depends on; see `aggregate::standings_key`.
+///
+/// The lock is held while computing, so a page's parallel queries that all need
+/// the value wait for one computation instead of each running it.
+#[derive(Default)]
+pub struct Memo(Mutex<Option<(String, Arc<dyn Any + Send + Sync>)>>);
+
+impl Memo {
+    pub fn get_or_compute<T, E>(
+        &self,
+        key: String,
+        compute: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Arc<T>, E>
+    where
+        T: Any + Send + Sync,
+    {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_key, value)) = slot.as_ref() {
+            if *cached_key == key {
+                if let Ok(hit) = Arc::clone(value).downcast::<T>() {
+                    return Ok(hit);
+                }
+            }
+        }
+        let value = Arc::new(compute()?);
+        *slot = Some((key, Arc::clone(&value) as Arc<dyn Any + Send + Sync>));
+        Ok(value)
+    }
+}
+
+/// Open end of a `model_alias` segment. A sentinel rather than NULL so the
+/// join stays a plain half-open range test.
+pub const ALIAS_OPEN_END: i64 = i64::MAX;
+
+/// Resolve `u.model` to its display name *at the time of the event*. A raw
+/// name can map to different display names over time (a floating API name like
+/// `deepseek-flash` that silently moves to each new release), so `model_alias`
+/// rows are half-open `[from_ts, until_ts)` segments that never overlap for one
+/// alias. Every query that displays model names joins exactly this (spelled
+/// out inline in `aggregate.rs`; a test there holds every join to it), so the
+/// non-overlap invariant is what keeps the join from duplicating rows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MODEL_ALIAS_JOIN: &str =
+    "LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts";
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS usage_event (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    session_id TEXT,
+    project TEXT,
+    provider TEXT,
+    provider_name TEXT,
+    model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER,
+    duration_ms INTEGER,
+    ttft_ms INTEGER,
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    estimated INTEGER NOT NULL DEFAULT 0,
+    purpose TEXT,
+    outcome TEXT,
+    workspace TEXT,
+    subagent_id TEXT,
+    mode TEXT,
+    UNIQUE(source, source_event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_event(ts);
+CREATE INDEX IF NOT EXISTS idx_usage_source_ts ON usage_event(source, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_event(source, session_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_event(model, ts);
+CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_event(project, ts);
+CREATE TABLE IF NOT EXISTS wackchatter_library (
+    path TEXT PRIMARY KEY, library_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wackchatter_provenance (
+    event_id TEXT PRIMARY KEY, rank INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wackchatter_membership (
+    event_id TEXT NOT NULL, library_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+    character_id TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(event_id, library_id, session_id, character_id)
+);
+CREATE TABLE IF NOT EXISTS ingest_state (
+    source TEXT NOT NULL,
+    path TEXT NOT NULL,
+    offset INTEGER NOT NULL DEFAULT 0,
+    watermark INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(source, path)
+);
+CREATE TABLE IF NOT EXISTS model_alias (
+    alias TEXT NOT NULL,
+    canonical TEXT NOT NULL,
+    from_ts INTEGER NOT NULL DEFAULT 0,
+    until_ts INTEGER NOT NULL DEFAULT 9223372036854775807,
+    PRIMARY KEY(alias, from_ts)
+);
+CREATE TABLE IF NOT EXISTS hidden_model (
+    name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS project_color (
+    project TEXT PRIMARY KEY,
+    color TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_alias (
+    alias TEXT PRIMARY KEY,
+    canonical TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_stack (
+    project TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    ord INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project, tag)
+);
+CREATE TABLE IF NOT EXISTS project_identity (
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    canonical TEXT NOT NULL,
+    seen_ts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(kind, value)
+);
+CREATE TABLE IF NOT EXISTS project_ignore (
+    prefix TEXT PRIMARY KEY,
+    builtin INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS project_auto_link (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    folder TEXT NOT NULL,
+    from_canonical TEXT,
+    to_canonical TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+/// Layout version of `usage_rollup` and its triggers, carried in the trigger
+/// names. Bump it whenever either changes: `ensure_rollup` finds no triggers of
+/// the current version and rebuilds the table from `usage_event`.
+const ROLLUP_VERSION: u32 = 2;
+
+/// What puts `row` (`new`, `old` or a table alias) in a bucket: its UTC hour and
+/// everything a query may group or filter it by. Whether it is priced is part
+/// of it, so a bucket's cost is either every event's or none (as `SUM` over the
+/// events would give), and "priced tokens" and "priced calls" stay exact.
+fn rollup_place(row: &str) -> String {
+    format!(
+        "({row}.ts, {row}.source, {row}.model, {row}.project, {row}.session_id, {row}.estimated, \
+         {row}.is_subagent, {row}.cost_usd IS NOT NULL)"
+    )
+}
+
+/// What `row` adds to its bucket.
+fn rollup_sums(row: &str) -> String {
+    format!(
+        "({row}.input_tokens, {row}.output_tokens, {row}.cache_read_tokens, {row}.cache_write_tokens, \
+         {row}.reasoning_tokens, {row}.cost_usd)"
+    )
+}
+
+/// The hour bucket `row` falls in, as one text key. `quote()` keeps it
+/// injective — every part is a self-delimiting SQL literal — and gives NULL a
+/// key of its own, which a composite UNIQUE could not: NULLs never conflict, so
+/// an upsert on one would never merge them.
+fn rollup_key(row: &str) -> String {
+    format!(
+        "quote({row}.ts / 3600000) || ',' || quote({row}.source) || ',' || quote({row}.model) || ',' || \
+         quote({row}.project) || ',' || quote({row}.session_id) || ',' || quote({row}.estimated) || ',' || \
+         quote({row}.is_subagent) || ',' || quote({row}.cost_usd IS NOT NULL)"
+    )
+}
+
+/// Trigger body that counts `row` into its bucket. Rows before 1970 stay out:
+/// `ts / 3600000` truncates toward zero, so they would share hour 0 with rows
+/// after it, and `aggregate::usage_rows` reads them from `usage_event` instead.
+fn rollup_add(row: &str) -> String {
+    format!(
+        "INSERT INTO usage_rollup (bucket, hour, source, model, project, session_id, estimated, is_subagent,
+                                   priced, n, input_tokens, output_tokens, cache_read_tokens,
+                                   cache_write_tokens, reasoning_tokens, cost_sum, min_ts, max_ts)
+         SELECT {key}, {row}.ts / 3600000, {row}.source, {row}.model, {row}.project, {row}.session_id,
+                {row}.estimated, {row}.is_subagent, {row}.cost_usd IS NOT NULL, 1, {row}.input_tokens,
+                {row}.output_tokens, {row}.cache_read_tokens, {row}.cache_write_tokens,
+                COALESCE({row}.reasoning_tokens, 0), COALESCE({row}.cost_usd, 0.0), {row}.ts, {row}.ts
+         WHERE {row}.ts >= 0
+         ON CONFLICT(bucket) DO UPDATE SET
+             n = n + 1,
+             input_tokens = input_tokens + excluded.input_tokens,
+             output_tokens = output_tokens + excluded.output_tokens,
+             cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+             cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+             reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+             cost_sum = cost_sum + excluded.cost_sum,
+             min_ts = MIN(min_ts, excluded.min_ts),
+             max_ts = MAX(max_ts, excluded.max_ts);",
+        key = rollup_key(row)
+    )
+}
+
+/// Trigger body that takes `row` back out of its bucket: the sums step down,
+/// an emptied bucket goes, and if `row` was the bucket's first or last event
+/// its time span is read again from the events still in it (one short walk of
+/// `idx_usage_session`). The fallbacks to the stored span only matter if the
+/// table had drifted; a trigger must never fail an ingest over it.
+fn rollup_remove(row: &str) -> String {
+    let key = rollup_key(row);
+    format!(
+        "UPDATE usage_rollup SET
+             n = n - 1,
+             input_tokens = input_tokens - {row}.input_tokens,
+             output_tokens = output_tokens - {row}.output_tokens,
+             cache_read_tokens = cache_read_tokens - {row}.cache_read_tokens,
+             cache_write_tokens = cache_write_tokens - {row}.cache_write_tokens,
+             reasoning_tokens = reasoning_tokens - COALESCE({row}.reasoning_tokens, 0),
+             cost_sum = cost_sum - COALESCE({row}.cost_usd, 0.0)
+         WHERE bucket = {key} AND {row}.ts >= 0;
+         DELETE FROM usage_rollup WHERE bucket = {key} AND {row}.ts >= 0 AND n <= 0;
+         UPDATE usage_rollup SET (min_ts, max_ts) = (
+             SELECT COALESCE(MIN(e.ts), usage_rollup.min_ts), COALESCE(MAX(e.ts), usage_rollup.max_ts)
+             FROM usage_event e
+             WHERE e.source = {row}.source AND e.session_id IS {row}.session_id
+               AND e.ts >= {row}.ts / 3600000 * 3600000 AND e.ts < ({row}.ts / 3600000 + 1) * 3600000
+               AND e.model IS {row}.model AND e.project IS {row}.project AND e.estimated = {row}.estimated
+               AND e.is_subagent = {row}.is_subagent
+               AND (e.cost_usd IS NOT NULL) = ({row}.cost_usd IS NOT NULL))
+         WHERE bucket = {key} AND {row}.ts >= 0 AND (min_ts = {row}.ts OR max_ts = {row}.ts);"
+    )
+}
+
+/// The triggers that keep `usage_rollup` equal to `usage_event` summed by hour
+/// bucket, through every write path — ingest upserts, WackChatter's repairs,
+/// the startup cost repair and anything added later — without the write path
+/// knowing about it.
+fn rollup_triggers() -> String {
+    let v = ROLLUP_VERSION;
+    let (old_place, new_place) = (rollup_place("old"), rollup_place("new"));
+    let (old_sums, new_sums) = (rollup_sums("old"), rollup_sums("new"));
+    format!(
+        "CREATE TRIGGER usage_rollup_v{v}_insert AFTER INSERT ON usage_event
+         BEGIN {add_new} END;
+         CREATE TRIGGER usage_rollup_v{v}_delete AFTER DELETE ON usage_event
+         BEGIN {remove_old} END;
+         -- Same row in the same place, new counts: a late-finalized reply or a
+         -- reprice. The common update, so it is one step on the bucket's key.
+         CREATE TRIGGER usage_rollup_v{v}_recount AFTER UPDATE ON usage_event
+         WHEN new.ts >= 0 AND {old_place} IS {new_place} AND {old_sums} IS NOT {new_sums}
+         BEGIN
+             UPDATE usage_rollup SET
+                 input_tokens = input_tokens + new.input_tokens - old.input_tokens,
+                 output_tokens = output_tokens + new.output_tokens - old.output_tokens,
+                 cache_read_tokens = cache_read_tokens + new.cache_read_tokens - old.cache_read_tokens,
+                 cache_write_tokens = cache_write_tokens + new.cache_write_tokens - old.cache_write_tokens,
+                 reasoning_tokens = reasoning_tokens + COALESCE(new.reasoning_tokens, 0)
+                                    - COALESCE(old.reasoning_tokens, 0),
+                 cost_sum = cost_sum + COALESCE(new.cost_usd, 0.0) - COALESCE(old.cost_usd, 0.0)
+             WHERE bucket = {new_key};
+         END;
+         -- Anything that moves the row (its time, model, project, session, whether
+         -- it is priced…): out of the old bucket, into the new one.
+         CREATE TRIGGER usage_rollup_v{v}_move AFTER UPDATE ON usage_event
+         WHEN {old_place} IS NOT {new_place}
+         BEGIN {remove_old} {add_new} END;",
+        add_new = rollup_add("new"),
+        remove_old = rollup_remove("old"),
+        new_key = rollup_key("new"),
+    )
+}
+
+/// Reprice every row of `usage_event` in place. Runs inside the caller's
+/// transaction with the rollup triggers already dropped — `reprice_all` and
+/// the accounting migration share it, and neither may open a nested one.
+fn reprice_rows(conn: &Connection) -> rusqlite::Result<usize> {
+    // (id, source, model, ts, input, output, reasoning, cache_read, cache_write, cache_write_1h)
+    type Row = (i64, String, Option<String>, i64, i64, i64, Option<i64>, i64, i64, Option<i64>);
+    let rows: Vec<Row> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, source, model, ts, input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_tokens, cache_write_tokens, cache_write_1h_tokens FROM usage_event",
+        )?;
+        let q = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?;
+        q.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut n = 0usize;
+    for (id, _source_s, model, ts, input, output, _reasoning, cr, cw, cw_1h) in rows {
+        let cost = pricing::cost_for(model.as_deref(), ts, input, output, cr, cw, cw_1h);
+        n += conn.execute(
+            "UPDATE usage_event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1",
+            params![id, cost],
+        )?;
+    }
+    Ok(n)
+}
+
+
+/// Version of the token-accounting invariant the stored rows satisfy. 0 rows
+/// (anything written before v1) carry provider-shaped counts: Codex and ZCode
+/// stored the total input side as `input_tokens` with the cache buckets inside
+/// it, Gemini kept cached input inside input and thinking out of output, and
+/// OpenCode/Antigravity stored output without its output-billable reasoning.
+pub(crate) const ACCOUNTING_VERSION: i64 = 1;
+
+/// Bring pre-fix rows to the v1 invariant (non-cached input; output includes
+/// reasoning) in one transaction: the arithmetic is not idempotent, but the
+/// transaction is — an interrupted migration rolls back whole and reruns, and
+/// the version watermark only exists once every step has landed. Repricing and
+/// the rollup rebuild ride the same transaction, so readers never see
+/// normalized tokens at stale prices.
+fn run_accounting_migration(conn: &Connection, path: &Path) -> rusqlite::Result<()> {
+    let version: i64 = conn
+        .query_row(
+            "SELECT watermark FROM ingest_state WHERE source='accounting_version' AND path=''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if version >= ACCOUNTING_VERSION {
+        return Ok(());
+    }
+
+    // No loose `.bak` copy (TT1 left a full-size one beside the database): the
+    // transaction is what protects the data, and a database imported from
+    // TokenTrail 1 still has TT1's own file, never modified, behind it.
+    let _ = path;
+
+    let tx = conn.unchecked_transaction()?;
+    // Triggers off first: the rebuild at the end makes their per-row work waste.
+    drop_rollup_triggers(&tx)?;
+    // Inclusive-input sources: cached input was billed at the full input rate.
+    // Codex cache writes bill at (or below) the input rate, so they leave input
+    // with the reads; clamped at zero for hand-written or corrupt rows.
+    tx.execute(
+        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens - cache_write_tokens)
+         WHERE source IN ('codex','zcode')",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE usage_event SET input_tokens = MAX(0, input_tokens - cache_read_tokens)
+         WHERE source = 'gemini'",
+        [],
+    )?;
+    // Output excluding its output-billable reasoning: fold it back. The
+    // reasoning column stays informational, so this is exact, and token totals
+    // for these sources do not move.
+    tx.execute(
+        "UPDATE usage_event SET output_tokens = output_tokens + COALESCE(reasoning_tokens, 0)
+         WHERE source IN ('opencode','antigravity','gemini')",
+        [],
+    )?;
+    reprice_rows(&tx)?;
+    rebuild_rollup(&tx)?;
+    // Re-read what only the sources still know: Claude's 5m/1h write split
+    // (never stored before) and Gemini's subagent files (never globbed before).
+    // The other collectors' rows are already repaired in place; the re-reads
+    // upsert identical normalized rows and change nothing. Event identity is
+    // built from raw provider values everywhere, so this never duplicates.
+    tx.execute(
+        "DELETE FROM ingest_state WHERE source IN ('claude_code','gemini') OR source LIKE 'opencode:%'",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO ingest_state(source,path,watermark,updated_at) VALUES('accounting_version','',?1,strftime('%s','now'))
+         ON CONFLICT(source,path) DO UPDATE SET watermark=excluded.watermark",
+        [ACCOUNTING_VERSION],
+    )?;
+    tx.commit()
+}
+
+fn drop_rollup_triggers(conn: &Connection) -> rusqlite::Result<()> {
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'trigger' AND tbl_name = 'usage_event' AND name LIKE 'usage\\_rollup\\_%' ESCAPE '\\'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for name in names {
+        conn.execute(&format!("DROP TRIGGER IF EXISTS \"{name}\""), [])?;
+    }
+    Ok(())
+}
+
+/// Lay `usage_rollup` out again from every event and install the triggers that
+/// keep it current. Run inside the caller's transaction, so readers see the old
+/// table or the new one, never a half-built one.
+fn rebuild_rollup(conn: &Connection) -> rusqlite::Result<()> {
+    drop_rollup_triggers(conn)?;
+    conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS usage_rollup;
+         CREATE TABLE usage_rollup (
+             bucket TEXT PRIMARY KEY,
+             hour INTEGER NOT NULL,
+             source TEXT NOT NULL,
+             model TEXT,
+             project TEXT,
+             session_id TEXT,
+             estimated INTEGER NOT NULL,
+             is_subagent INTEGER NOT NULL,
+             priced INTEGER NOT NULL,
+             n INTEGER NOT NULL,
+             input_tokens INTEGER NOT NULL,
+             output_tokens INTEGER NOT NULL,
+             cache_read_tokens INTEGER NOT NULL,
+             cache_write_tokens INTEGER NOT NULL,
+             reasoning_tokens INTEGER NOT NULL,
+             cost_sum REAL NOT NULL,
+             min_ts INTEGER NOT NULL,
+             max_ts INTEGER NOT NULL
+         );
+         CREATE INDEX idx_rollup_hour ON usage_rollup(hour);
+         CREATE INDEX idx_rollup_model ON usage_rollup(model, hour);
+         CREATE INDEX idx_rollup_project ON usage_rollup(project, hour);
+         INSERT INTO usage_rollup
+         SELECT {key}, u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
+                u.cost_usd IS NOT NULL, COUNT(*), SUM(u.input_tokens), SUM(u.output_tokens),
+                SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(COALESCE(u.reasoning_tokens, 0)),
+                TOTAL(u.cost_usd), MIN(u.ts), MAX(u.ts)
+         FROM usage_event u WHERE u.ts >= 0
+         GROUP BY u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
+                  u.cost_usd IS NOT NULL;",
+        key = rollup_key("u")
+    ))?;
+    conn.execute_batch(&rollup_triggers())
+}
+
+/// Make sure `usage_rollup` exists, is this build's layout and agrees with
+/// `usage_event`. The triggers keep it exact on their own; the count check is a
+/// cheap tripwire (one walk of `idx_usage_ts`) for a database that was ever
+/// written without them.
+fn ensure_rollup(conn: &Connection) -> rusqlite::Result<()> {
+    let current = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1")?
+        .exists([format!("usage_rollup_v{ROLLUP_VERSION}_insert")])?;
+    if current {
+        let (rolled, events): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COALESCE(SUM(n), 0) FROM usage_rollup),
+                    (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if rolled == events {
+            return Ok(());
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    rebuild_rollup(&tx)?;
+    tx.commit()
+}
+
+impl Store {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
+        tune(&conn)?;
+        conn.execute_batch(SCHEMA)?;
+        migrate_model_alias_segments(&conn)?;
+        for column in [
+            "purpose",
+            "outcome",
+            "workspace",
+            "subagent_id",
+            "provider_name",
+            "mode",
+        ] {
+            let exists = conn
+                .prepare("SELECT name FROM pragma_table_info('usage_event') WHERE name=?1")?
+                .exists([column])?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE usage_event ADD COLUMN {column} TEXT"),
+                    [],
+                )?;
+            }
+        }
+        // CREATE TABLE IF NOT EXISTS leaves an existing table alone, so a column added
+        // after a release has to be added here too. Errors are ignored on purpose: the
+        // only one this can raise is "duplicate column name", which means it already ran.
+        let _ = conn.execute(
+            "ALTER TABLE usage_event ADD COLUMN estimated INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // The 1-hour cache-write split is nullable: NULL means the TTL split was
+        // never recorded (legacy rows) or does not apply (every non-Claude source).
+        let _ = conn.execute(
+            "ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER",
+            [],
+        );
+        if !conn
+            .prepare(
+                "SELECT name FROM pragma_table_info('wackchatter_membership') WHERE name='rank'",
+            )?
+            .exists([])?
+        {
+            conn.execute(
+                "ALTER TABLE wackchatter_membership ADD COLUMN rank INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        // Repair estimates priced by an older reprice_all implementation. Idempotent,
+        // and independent of whether the bundled pricing fingerprint changed.
+        conn.execute(
+            "UPDATE usage_event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
+            [],
+        )?;
+        // Ensure new indexes exist on databases created before they were added to SCHEMA.
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_event(model, ts);
+             CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_event(project, ts);",
+        );
+        // Existing databases created before idx_usage_session included `ts DESC` need to be
+        // upgraded so latest_session_model can use an index seek instead of sorting in memory.
+        let needs_session_idx_rebuild = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|sql| !sql.to_lowercase().contains("ts"))
+            .unwrap_or(false);
+
+        if needs_session_idx_rebuild {
+            let _ = conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_usage_session;
+                 CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_event(source, session_id, ts DESC);",
+            );
+        }
+        // The accounting migration rebuilds the rollup itself when it runs.
+        run_accounting_migration(&conn, path)?;
+        // Last: the rollup's triggers read every column added above.
+        ensure_rollup(&conn)?;
+        Ok(Self {
+            writer: Mutex::new(conn),
+            path: path.to_path_buf(),
+            readers: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+            standings: Memo::default(),
+        })
+    }
+
+    /// Changes to stored usage since the store opened; see the field. Only
+    /// compared for equality — the value itself means nothing.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Note a change made outside the ingest path (a merge from TokenTrail 1),
+    /// so the UI re-reads.
+    pub(crate) fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Where the database lives (`:memory:` for an in-memory store).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fold the WAL back into the database and truncate it. Run after a sync
+    /// pass that wrote: the WAL then never grows past one pass's worth of
+    /// pages. Waits on readers through the busy timeout, so call it off the UI
+    /// thread; a checkpoint that cannot finish is retried next pass.
+    pub fn checkpoint(&self) {
+        let conn = self.writer();
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+
+    /// Run `f` on the single write connection. For whole-database operations
+    /// (`tt1_import::merge_from_tt1`) that need `ATTACH` and one transaction.
+    pub(crate) fn with_writer<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        f(&self.writer())
+    }
+
+    /// The single write connection, for ingest state and all mutations. Poison
+    /// is recovered from rather than propagated: a panicking thread must not
+    /// turn the app's storage into a brick.
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        self.writer.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A connection to run read-only queries against: a pooled reader when the
+    /// store is file-backed, the writer connection itself for in-memory stores
+    /// (a second connection to `:memory:` would be a different, empty database).
+    pub fn read_conn(&self) -> ReadConn<'_> {
+        if self.path == Path::new(":memory:") {
+            return ReadConn::Writer(self.writer());
+        }
+        let pooled = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        match pooled {
+            Some(conn) => ReadConn::Pooled(PooledRead {
+                conn: Some(conn),
+                pool: &self.readers,
+            }),
+            None => match open_reader(&self.path) {
+                Ok(conn) => ReadConn::Pooled(PooledRead {
+                    conn: Some(conn),
+                    pool: &self.readers,
+                }),
+                // Unreachable in practice (Store::open created the file), but a
+                // query should degrade to the writer rather than fail outright.
+                Err(_) => ReadConn::Writer(self.writer()),
+            },
+        }
+    }
+
+    pub fn remember_wackchatter_library(&self, path: &str, id: &str) -> rusqlite::Result<()> {
+        self.writer().execute("INSERT INTO wackchatter_library(path,library_id) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET library_id=excluded.library_id", params![path,id])?;
+        Ok(())
+    }
+    pub fn wackchatter_library_id(&self, path: &str) -> Option<String> {
+        self.read_conn()
+            .query_row(
+                "SELECT library_id FROM wackchatter_library WHERE path=?1",
+                [path],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn insert_events(&self, events: &[UsageEvent]) -> rusqlite::Result<usize> {
+        self.insert_with_context(events, &[])
+    }
+
+    pub fn insert_wackchatter(
+        &self,
+        events: &[UsageEvent],
+        contexts: &[WackContext],
+    ) -> rusqlite::Result<usize> {
+        self.insert_with_context(events, contexts)
+    }
+
+    fn insert_with_context(
+        &self,
+        events: &[UsageEvent],
+        contexts: &[WackContext],
+    ) -> rusqlite::Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        // One transaction per batch. Each row used to commit on its own, so a
+        // large sync spent most of its time in per-row WAL commits.
+        let conn = self.writer();
+        let tx = conn.unchecked_transaction()?;
+        // Events inserted or actually changed — what a collector reports as processed.
+        let mut n = 0;
+        // Everything else this batch really changed: WackChatter identity repairs and
+        // bookkeeping, and project folding. Feeds `generation`, not the processed count.
+        let mut side = 0;
+        {
+            // The WHERE makes re-ingesting an identical row a no-op that reports zero
+            // changes: collectors re-read overlapping windows on purpose (OpenCode's
+            // five minutes, WackChatter's transcripts), and only a real change should
+            // count as processed or make the pages refresh.
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO usage_event (source, source_event_id, ts, session_id, project, provider, provider_name, model,
+                    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                    duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome, workspace, subagent_id, mode)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+                 ON CONFLICT(source, source_event_id) DO UPDATE SET
+                    ts=excluded.ts, session_id=excluded.session_id, project=excluded.project,
+                    provider=excluded.provider, provider_name=excluded.provider_name, model=excluded.model,
+                    input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                    reasoning_tokens=excluded.reasoning_tokens,
+                    cache_read_tokens=excluded.cache_read_tokens, cache_write_tokens=excluded.cache_write_tokens,
+                    cache_write_1h_tokens=excluded.cache_write_1h_tokens,
+                    duration_ms=excluded.duration_ms, ttft_ms=excluded.ttft_ms,
+                    is_subagent=excluded.is_subagent, cost_usd=excluded.cost_usd,
+                    estimated=excluded.estimated, purpose=excluded.purpose, outcome=excluded.outcome,
+                    workspace=excluded.workspace, subagent_id=excluded.subagent_id, mode=excluded.mode
+                 WHERE (ts, session_id, project, provider, provider_name, model,
+                        input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                        cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose, outcome,
+                        workspace, subagent_id, mode)
+                    IS NOT (excluded.ts, excluded.session_id, excluded.project, excluded.provider,
+                        excluded.provider_name, excluded.model, excluded.input_tokens, excluded.output_tokens,
+                        excluded.reasoning_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
+                        excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent, excluded.cost_usd,
+                        excluded.estimated, excluded.purpose, excluded.outcome, excluded.workspace,
+                        excluded.subagent_id, excluded.mode)",
+            )?;
+            for (index, incoming) in events.iter().enumerate() {
+                let mut merged = incoming.clone();
+                if let Some(ctx) = contexts.get(index) {
+                    // Repair pre-library fallback identities in place, never duplicate them.
+                    if let Some(old) = &ctx.legacy_id {
+                        side += tx.execute("UPDATE OR IGNORE usage_event SET source_event_id=?1 WHERE source='wackchatter' AND source_event_id=?2", params![incoming.source_event_id, old])?;
+                        side += tx.execute("DELETE FROM usage_event WHERE source='wackchatter' AND source_event_id=?1 AND EXISTS(SELECT 1 FROM usage_event WHERE source='wackchatter' AND source_event_id=?2)", params![old, incoming.source_event_id])?;
+                    }
+                    let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
+                        Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
+                    }).optional()?;
+                    let mut rank = ctx.rank;
+                    if let Some((old, old_rank)) = previous {
+                        let keep_old = (!old.estimated && incoming.estimated)
+                            || (old.estimated == incoming.estimated && old_rank > ctx.rank);
+                        let (winner, loser) = if keep_old {
+                            rank = old_rank;
+                            (old, incoming.clone())
+                        } else {
+                            (incoming.clone(), old)
+                        };
+                        merged = winner;
+                        merged.session_id = merged.session_id.or(loser.session_id);
+                        merged.provider = merged.provider.or(loser.provider);
+                        merged.provider_name = merged.provider_name.or(loser.provider_name);
+                        merged.model = merged.model.or(loser.model);
+                        merged.purpose = merged.purpose.or(loser.purpose);
+                        merged.outcome = merged.outcome.or(loser.outcome);
+                        merged.duration_ms = merged.duration_ms.or(loser.duration_ms);
+                        merged.ttft_ms = merged.ttft_ms.or(loser.ttft_ms);
+                        if merged.estimated == loser.estimated {
+                            merged.reasoning_tokens =
+                                merged.reasoning_tokens.or(loser.reasoning_tokens);
+                        }
+                    }
+                    side += tx.execute("INSERT INTO wackchatter_provenance(event_id,rank) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET rank=excluded.rank WHERE rank IS NOT excluded.rank", params![incoming.source_event_id,rank])?;
+                    if let Some(library) = &ctx.library_id {
+                        side += tx.execute("INSERT INTO wackchatter_membership(event_id,library_id,session_id,character_id,rank) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(event_id,library_id,session_id,character_id) DO UPDATE SET rank=MAX(rank,excluded.rank) WHERE excluded.rank > rank",params![incoming.source_event_id,library,incoming.session_id.as_deref().unwrap_or(""),ctx.character_id.as_deref().unwrap_or(""),ctx.rank])?;
+                    }
+                }
+                let e = &merged;
+                let cost = pricing::cost_usd(e.model.as_deref(), e);
+                n += stmt.execute(params![
+                    e.source.as_str(),
+                    e.source_event_id,
+                    e.ts,
+                    e.session_id,
+                    e.project,
+                    e.provider,
+                    e.provider_name,
+                    e.model,
+                    e.input_tokens,
+                    e.output_tokens,
+                    e.reasoning_tokens,
+                    e.cache_read_tokens,
+                    e.cache_write_tokens,
+                    e.cache_write_1h_tokens,
+                    e.duration_ms,
+                    e.ttft_ms,
+                    e.is_subagent as i64,
+                    cost,
+                    e.estimated as i64,
+                    e.purpose,
+                    e.outcome,
+                    e.workspace,
+                    e.subagent_id,
+                    e.mode,
+                ])?;
+            }
+        }
+        // Fold freshly seen folders into their project right away: a subdirectory
+        // recorded mid-sync must never render as its own project.
+        let mut projects = std::collections::HashSet::new();
+        for e in events {
+            if let Some(p) = &e.project {
+                if !p.is_empty() {
+                    projects.insert(p.clone());
+                }
+            }
+        }
+        for p in &projects {
+            side += fold_project_alias(&tx, p)?;
+        }
+        tx.commit()?;
+        if n + side > 0 {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(n)
+    }
+
+    /// Recompute `cost_usd` for every stored event against the current bundled
+    /// pricing table. Called on startup when the embedded pricing fingerprint
+    /// changes so history reflects updated list prices.
+    pub fn reprice_all(&self) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        let tx = conn.unchecked_transaction()?;
+        // Every row's cost moves, so one rebuild beats a trigger step per row.
+        drop_rollup_triggers(&tx)?;
+        let n = reprice_rows(&tx)?;
+        rebuild_rollup(&tx)?;
+        tx.commit()?;
+        if n > 0 {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(n)
+    }
+
+    pub fn get_offset(&self, source: &str, path: &str) -> Option<u64> {
+        let conn = self.writer();
+        conn.query_row(
+            "SELECT offset FROM ingest_state WHERE source=?1 AND path=?2",
+            params![source, path],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .map(|v| v as u64)
+    }
+
+    pub fn set_offset(&self, source: &str, path: &str, offset: u64) {
+        let conn = self.writer();
+        let _ = conn.execute(
+            "INSERT INTO ingest_state(source,path,offset,updated_at) VALUES(?1,?2,?3,strftime('%s','now'))
+             ON CONFLICT(source,path) DO UPDATE SET offset=excluded.offset, updated_at=excluded.updated_at",
+            params![source, path, offset as i64],
+        );
+    }
+
+    /// Record that `path` is somewhere this source reads from, and list them back.
+    ///
+    /// For sources whose target can be swapped underneath them: a collector that only
+    /// ever looks at wherever it is pointed *now* stops keeping the others current the
+    /// moment the pointer moves. Remembering is what makes several of them one source.
+    ///
+    /// A path is never forgotten. One that has gone missing is skipped, not dropped —
+    /// an external drive comes back, and a library on it should still be there when it
+    /// does. The cost of keeping a genuinely dead entry is one `exists()` per sync.
+    pub fn remember_path(&self, source: &str, path: &str) {
+        let conn = self.writer();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO ingest_state(source,path,updated_at)
+             VALUES(?1,?2,strftime('%s','now'))",
+            params![source, path],
+        );
+    }
+
+    pub fn known_paths(&self, source: &str) -> Vec<String> {
+        let conn = self.writer();
+        let Ok(mut stmt) = conn
+            .prepare("SELECT path FROM ingest_state WHERE source=?1 AND path<>'' ORDER BY path")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map(params![source], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_watermark(&self, key: &str) -> i64 {
+        let conn = self.writer();
+        conn.query_row(
+            "SELECT watermark FROM ingest_state WHERE source=?1 AND path=''",
+            params![key],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn set_watermark(&self, key: &str, watermark: i64) {
+        let conn = self.writer();
+        let _ = conn.execute(
+            "INSERT INTO ingest_state(source,path,watermark,updated_at) VALUES(?1,'',?2,strftime('%s','now'))
+             ON CONFLICT(source,path) DO UPDATE SET watermark=excluded.watermark, updated_at=excluded.updated_at",
+            params![key, watermark],
+        );
+    }
+
+    /// Drop every watermark whose key matches the LIKE `pattern` (e.g.
+    /// "antigravity:%"). Collectors use this to force a full re-read after a
+    /// parser fix: rows the old parser skipped still advanced their
+    /// watermarks, and re-ingesting is safe because events upsert on
+    /// (source, source_event_id).
+    pub fn clear_watermarks(&self, pattern: &str) {
+        let conn = self.writer();
+        let _ = conn.execute(
+            "DELETE FROM ingest_state WHERE source LIKE ?1",
+            params![pattern],
+        );
+    }
+
+    pub fn latest_session_model(&self, source: &str, session_id: &str) -> Option<String> {
+        let conn = self.writer();
+        conn.query_row(
+            "SELECT model FROM usage_event WHERE source=?1 AND session_id=?2 AND model IS NOT NULL
+             ORDER BY ts DESC LIMIT 1",
+            params![source, session_id],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    pub fn get_raw_models(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT model FROM usage_event WHERE model IS NOT NULL AND model <> '' ORDER BY model")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_model_aliases(&self) -> rusqlite::Result<Vec<ModelAlias>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT alias, canonical, from_ts, until_ts FROM model_alias
+             ORDER BY canonical, alias, from_ts",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ModelAlias {
+                    alias: r.get(0)?,
+                    canonical: r.get(1)?,
+                    from_ts: r.get(2)?,
+                    until_ts: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Merge `names` into one display name `canonical` (which must be one of the
+    /// names). Existing aliases whose canonical is being absorbed are repointed to
+    /// `canonical` so the table never forms alias -> alias chains. Idempotent.
+    ///
+    /// An absorbed raw name with dated segments keeps them: only the time it
+    /// still displays under its own name is folded in, which is exactly what the
+    /// user saw listed under that name.
+    pub fn merge_models(&self, names: &[String], canonical: &str) -> Result<usize, String> {
+        if names.len() < 2 {
+            return Err("merge needs at least two model names".to_string());
+        }
+        if !names.iter().any(|n| n == canonical) {
+            return Err("canonical name must be one of the merged names".to_string());
+        }
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin merge transaction: {e}"))?;
+        // A canonical that was previously an alias must not keep its own row.
+        clear_plain_self_alias(&tx, canonical)?;
+        let mut n = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for name in names.iter().filter(|n| *n != canonical) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            // Existing aliases pointing at an absorbed name follow it to the new canonical.
+            n += tx
+                .execute(
+                    "UPDATE model_alias SET canonical = ?1 WHERE canonical = ?2 AND alias <> ?1",
+                    params![canonical, name],
+                )
+                .map_err(|e| format!("repoint aliases: {e}"))?;
+            n += fill_alias_gaps(&tx, name, canonical)?;
+        }
+        tx.commit().map_err(|e| format!("commit merge: {e}"))?;
+        Ok(n)
+    }
+
+    /// Reset a raw name entirely: every segment goes, all of its history
+    /// displays under its own name again.
+    pub fn remove_model_alias(&self, alias: &str) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        conn.execute("DELETE FROM model_alias WHERE alias = ?1", params![alias])
+    }
+
+    pub fn remove_aliases_for(&self, canonical: &str) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        conn.execute(
+            "DELETE FROM model_alias WHERE canonical = ?1",
+            params![canonical],
+        )
+    }
+
+    /// From `at_ms` onward, show raw model `alias` as `canonical`. Cuts the
+    /// segment (or the unaliased gap) covering `at_ms` in two; the earlier half
+    /// keeps its name. The new segment ends where the covering one ended, so a
+    /// later cutover the user already made is left alone. `canonical == alias`
+    /// means "from here on, back to the raw name".
+    pub fn split_model_alias(&self, alias: &str, at_ms: i64, canonical: &str) -> Result<(), String> {
+        let alias = alias.trim();
+        let canonical = canonical.trim();
+        if alias.is_empty() {
+            return Err("model name cannot be empty".to_string());
+        }
+        if canonical.is_empty() {
+            return Err("new model name cannot be empty".to_string());
+        }
+        if at_ms < 0 {
+            return Err("cutover must not be before 1970".to_string());
+        }
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin split transaction: {e}"))?;
+        let segs = read_segments(&tx, alias)?;
+        let after = if canonical == alias { None } else { Some(canonical.to_string()) };
+        let mut out: Vec<Segment> = Vec::new();
+        let mut placed = false;
+        for s in &segs {
+            if s.from <= at_ms && at_ms < s.until {
+                if s.from < at_ms {
+                    out.push(Segment { until: at_ms, ..s.clone() });
+                }
+                if let Some(c) = &after {
+                    out.push(Segment { from: at_ms, until: s.until, canonical: c.clone() });
+                }
+                placed = true;
+            } else {
+                out.push(s.clone());
+            }
+        }
+        if !placed {
+            // `at_ms` falls in a gap: the new name runs until the next segment.
+            if let Some(c) = after {
+                let until = segs
+                    .iter()
+                    .map(|s| s.from)
+                    .filter(|&f| f > at_ms)
+                    .min()
+                    .unwrap_or(ALIAS_OPEN_END);
+                out.push(Segment { from: at_ms, until, canonical: c });
+            }
+        }
+        write_segments(&tx, alias, out)?;
+        tx.commit().map_err(|e| format!("commit split: {e}"))?;
+        Ok(())
+    }
+
+    /// Remove one dated segment of `alias`. The segment just before it, when
+    /// they touch, grows over the freed range, so removing a cutover rejoins the
+    /// two halves under the earlier name; with nothing before it the range goes
+    /// back to the raw name.
+    pub fn remove_model_alias_segment(&self, alias: &str, from_ts: i64) -> Result<(), String> {
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin segment removal: {e}"))?;
+        let mut segs = read_segments(&tx, alias)?;
+        let Some(i) = segs.iter().position(|s| s.from == from_ts) else {
+            return Err(format!("no alias segment for {alias} starting at {from_ts}"));
+        };
+        let removed = segs.remove(i);
+        if i > 0 && segs[i - 1].until == removed.from {
+            segs[i - 1].until = removed.until;
+        }
+        write_segments(&tx, alias, segs)?;
+        tx.commit().map_err(|e| format!("commit segment removal: {e}"))?;
+        Ok(())
+    }
+
+    /// Rename a model display name: sets `current_name` to display as `new_name`.
+    /// Pure query-time alias; raw `usage_event` rows are completely untouched.
+    /// If `current_name == new_name`, removes any existing alias (reverting to default).
+    /// If `current_name` was previously a canonical name for other aliases, repoints them to `new_name`.
+    /// A raw name with dated segments keeps them: only the time still shown
+    /// under `current_name` itself is renamed.
+    pub fn rename_model(&self, current_name: &str, new_name: &str) -> Result<(), String> {
+        let current = current_name.trim();
+        let target = new_name.trim();
+        if current.is_empty() {
+            return Err("current model name cannot be empty".to_string());
+        }
+        if target.is_empty() {
+            return Err("new model name cannot be empty".to_string());
+        }
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin rename transaction: {e}"))?;
+
+        if current == target {
+            // Reverting to default / removing alias
+            tx.execute("DELETE FROM model_alias WHERE alias = ?1", params![current])
+                .map_err(|e| format!("remove alias: {e}"))?;
+        } else {
+            // Target must not have a self-alias
+            clear_plain_self_alias(&tx, target)?;
+
+            // If `current` was a canonical name for other aliases, repoint them to `target`
+            tx.execute(
+                "UPDATE model_alias SET canonical = ?1 WHERE canonical = ?2 AND alias <> ?1",
+                params![target, current],
+            )
+            .map_err(|e| format!("repoint aliases: {e}"))?;
+
+            // Set current -> target wherever current still shows as itself
+            fill_alias_gaps(&tx, current, target)?;
+        }
+
+        tx.commit().map_err(|e| format!("commit rename: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_hidden_models(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached("SELECT name FROM hidden_model ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record `names` as hidden so they are excluded from every aggregate.
+    /// Idempotent; existing entries are left untouched.
+    pub fn hide_models(&self, names: &[String]) -> Result<usize, String> {
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin hide transaction: {e}"))?;
+        let mut n = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            n += tx
+                .execute(
+                    "INSERT INTO hidden_model(name) VALUES(?1) ON CONFLICT(name) DO NOTHING",
+                    params![name],
+                )
+                .map_err(|e| format!("hide model: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("commit hide: {e}"))?;
+        Ok(n)
+    }
+
+    pub fn unhide_model(&self, name: &str) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        conn.execute("DELETE FROM hidden_model WHERE name = ?1", params![name])
+    }
+
+    pub fn get_project_colors(&self) -> rusqlite::Result<Vec<ProjectColor>> {
+        let conn = self.read_conn();
+        let mut stmt =
+            conn.prepare_cached("SELECT project, color FROM project_color ORDER BY project")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProjectColor {
+                    project: r.get(0)?,
+                    color: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Pin `project` to `color` (a `#rrggbb` hex, stored lowercase). Purely a display
+    /// annotation: no aggregate reads this table. "unknown" is the bucket for events
+    /// with no project, not a project, so it can't be colored.
+    pub fn set_project_color(&self, project: &str, color: &str) -> Result<(), String> {
+        let project = project.trim();
+        if project.is_empty() || project == "unknown" {
+            return Err(format!("cannot color project {project:?}"));
+        }
+        let color = normalize_hex(color).ok_or_else(|| format!("invalid color {color:?}"))?;
+        let conn = self.writer();
+        conn.execute(
+            "INSERT INTO project_color(project, color) VALUES(?1, ?2)
+             ON CONFLICT(project) DO UPDATE SET color = excluded.color",
+            params![project, color],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("set project color: {e}"))
+    }
+
+    pub fn clear_project_color(&self, project: &str) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        conn.execute(
+            "DELETE FROM project_color WHERE project = ?1",
+            params![project.trim()],
+        )
+    }
+
+    pub fn get_project_stacks(&self) -> rusqlite::Result<Vec<ProjectStack>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT project, tag FROM project_stack ORDER BY project, ord, tag",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out: Vec<ProjectStack> = Vec::new();
+        for (project, tag) in rows {
+            if let Some(last) = out.last_mut().filter(|p| p.project == project) {
+                if !last.stack.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                    last.stack.push(tag);
+                }
+            } else {
+                out.push(ProjectStack {
+                    project,
+                    stack: vec![tag],
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace a project's tech stack tags (preserving order, deduplicated
+    /// case-insensitively). Passing an empty list clears the project's stack.
+    pub fn set_project_stack(&self, project: &str, stack: &[String]) -> Result<(), String> {
+        let project = project.trim();
+        if project.is_empty() || project == "unknown" {
+            return Err(format!("cannot tag project {project:?}"));
+        }
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in stack {
+            let tag = raw.trim();
+            if tag.is_empty() {
+                continue;
+            }
+            if !cleaned.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                cleaned.push(tag.to_string());
+            }
+        }
+        let conn = self.writer();
+        let canonical = project_canonical(&conn, project);
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin project stack transaction: {e}"))?;
+        tx.execute(
+            "DELETE FROM project_stack WHERE project = ?1",
+            params![canonical],
+        )
+        .map_err(|e| format!("clear project stack: {e}"))?;
+        for (ord, tag) in cleaned.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO project_stack(project, tag, ord) VALUES(?1, ?2, ?3)",
+                params![canonical, tag, ord as i64],
+            )
+            .map_err(|e| format!("insert project stack tag: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit project stack: {e}"))?;
+        Ok(())
+    }
+
+    /// The project a recorded folder counts under: its mapped target if one exists,
+    /// else the folder itself. Flat by construction — writers never map a folder
+    /// onto another mapped folder, so one join is always enough.
+    pub fn project_canonical(&self, name: &str) -> String {
+        let conn = self.read_conn();
+        project_canonical(&conn, name)
+    }
+
+    /// Map every recorded folder to its project. Idempotent and sticky: a decision
+    /// once recorded is never recomputed, so history stays grouped the way it was
+    /// seen and repositories that moved stay whole.
+    pub fn ensure_project_aliases(&self) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        seed_project_ignores(&conn)?;
+        let projects: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut n = 0;
+        for p in &projects {
+            n += fold_project_alias(&conn, p)?;
+        }
+        remap_project_colors(&conn)?;
+        remap_project_stacks(&conn)?;
+        Ok(n)
+    }
+
+    /// Run the resolution pass on demand (startup and the Settings "Re-check"
+    /// button). Cheap: folders that already have a mapping are only re-inspected
+    /// for identity, never re-decided.
+    pub fn refresh_project_links(&self) -> Result<usize, String> {
+        self.ensure_project_aliases()
+            .map_err(|e| format!("resolve project folders: {e}"))
+    }
+
+    pub fn get_project_aliases(&self) -> rusqlite::Result<Vec<ProjectAlias>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT alias, canonical FROM project_alias ORDER BY canonical, alias",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProjectAlias {
+                    alias: r.get(0)?,
+                    canonical: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every folder recorded in `usage_event.project`, the project it counts under
+    /// and whether it still exists on disk. The merge list needs the last two to
+    /// tell a live project from one whose folder was moved away.
+    pub fn get_project_paths(&self) -> rusqlite::Result<Vec<ProjectPathRow>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT u.project, COALESCE(pj.canonical, u.project, 'unknown'),
+                    COUNT(*), MAX(u.ts)
+             FROM usage_event u LEFT JOIN project_alias pj ON pj.alias = u.project
+             WHERE u.project IS NOT NULL AND u.project != ''
+             GROUP BY u.project ORDER BY MAX(u.ts) DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let path: String = r.get(0)?;
+                // Synthetic names are not filesystem paths, so they are never missing.
+                let exists = !path.starts_with('/') || Path::new(&path).is_dir();
+                Ok(ProjectPathRow {
+                    path,
+                    canonical: r.get(1)?,
+                    exists,
+                    events: r.get(2)?,
+                    last_ts: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Automatic links newest first, as shown in Settings.
+    pub fn get_project_auto_links(&self, limit: i64) -> rusqlite::Result<Vec<ProjectAutoLink>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, ts, folder, from_canonical, to_canonical, reason, undone
+             FROM project_auto_link ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1)], |r| {
+                Ok(ProjectAutoLink {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    folder: r.get(2)?,
+                    from_canonical: r.get(3)?,
+                    to_canonical: r.get(4)?,
+                    reason: r.get(5)?,
+                    undone: r.get::<_, i64>(6)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Undo the automatic links from `through_id` upward, newest first. Each link's
+    /// snapshot is restored exactly, the folder it linked is pinned as its own
+    /// project, and the entries are marked undone so the next pass cannot re-link
+    /// them. Returns how many links were undone.
+    pub fn undo_project_auto_links(&self, through_id: i64) -> Result<usize, String> {
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin undo transaction: {e}"))?;
+        let rows: Vec<(i64, String, Option<String>, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, folder, from_canonical, to_canonical, snapshot
+                     FROM project_auto_link WHERE undone=0 AND id>=?1 ORDER BY id DESC",
+                )
+                .map_err(|e| format!("read auto links: {e}"))?;
+            let rows = stmt
+                .query_map(params![through_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(|e| format!("read auto links: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read auto links: {e}"))?;
+            rows
+        };
+        if rows.is_empty() {
+            return Err("nothing to undo".to_string());
+        }
+        for (id, folder, from, to, snapshot) in &rows {
+            let snap: ProjectSnapshot =
+                serde_json::from_str(snapshot).unwrap_or_default();
+            // Drop the rows this link wrote, then put the snapshot back verbatim.
+            for (alias, _) in &snap.aliases {
+                tx.execute("DELETE FROM project_alias WHERE alias=?1", params![alias])
+                    .map_err(|e| format!("clear alias: {e}"))?;
+            }
+            let mut keys = vec![folder.clone()];
+            let normalized = project_id::normalize_project_path(folder);
+            if !normalized.is_empty() && normalized != *folder {
+                keys.push(normalized);
+            }
+            for key in &keys {
+                tx.execute("DELETE FROM project_alias WHERE alias=?1", params![key])
+                    .map_err(|e| format!("clear alias: {e}"))?;
+            }
+            // The repoint also aliased the old name onto the new one; undo drops that
+            // too, so the old name is a project again rather than an alias of its
+            // replacement.
+            if let Some(from) = from {
+                tx.execute("DELETE FROM project_alias WHERE alias=?1", params![from])
+                    .map_err(|e| format!("clear alias: {e}"))?;
+            }
+            for (alias, canonical) in &snap.aliases {
+                tx.execute(
+                    "INSERT INTO project_alias(alias, canonical) VALUES(?1,?2)
+                     ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",
+                    params![alias, canonical],
+                )
+                .map_err(|e| format!("restore alias: {e}"))?;
+            }
+            // Pins and stacks are restored from the same snapshot, so a colored
+            // project keeps the color it had before the link moved it.
+            for project in [from.as_deref(), Some(to.as_str())].into_iter().flatten() {
+                tx.execute("DELETE FROM project_color WHERE project=?1", params![project])
+                    .map_err(|e| format!("clear color: {e}"))?;
+                tx.execute("DELETE FROM project_stack WHERE project=?1", params![project])
+                    .map_err(|e| format!("clear stack: {e}"))?;
+            }
+            for (project, color) in &snap.colors {
+                tx.execute(
+                    "INSERT OR REPLACE INTO project_color(project, color) VALUES(?1,?2)",
+                    params![project, color],
+                )
+                .map_err(|e| format!("restore color: {e}"))?;
+            }
+            for (project, tag, ord) in &snap.stacks {
+                tx.execute(
+                    "INSERT OR REPLACE INTO project_stack(project, tag, ord) VALUES(?1,?2,?3)",
+                    params![project, tag, ord],
+                )
+                .map_err(|e| format!("restore stack: {e}"))?;
+            }
+            if let Some(from) = from {
+                tx.execute(
+                    "UPDATE project_identity SET canonical=?1 WHERE canonical=?2",
+                    params![from, to],
+                )
+                .map_err(|e| format!("restore identity: {e}"))?;
+            }
+            // Keep it undone: a plain delete would hand the folder straight back
+            // to the same identity match on the next pass.
+            for key in &keys {
+                tx.execute(
+                    "INSERT INTO project_alias(alias, canonical) VALUES(?1,?1)
+                     ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",
+                    params![key],
+                )
+                .map_err(|e| format!("pin folder: {e}"))?;
+            }
+            tx.execute("UPDATE project_auto_link SET undone=1 WHERE id=?1", params![id])
+                .map_err(|e| format!("mark undone: {e}"))?;
+        }
+        let n = rows.len();
+        tx.commit().map_err(|e| format!("commit undo: {e}"))?;
+        Ok(n)
+    }
+
+    pub fn get_project_ignores(&self) -> rusqlite::Result<Vec<ProjectIgnore>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached("SELECT prefix, builtin FROM project_ignore ORDER BY builtin DESC, prefix")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProjectIgnore {
+                    prefix: r.get(0)?,
+                    builtin: r.get::<_, i64>(1)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Hide a folder subtree from Projects. Events under it keep counting in every
+    /// total — they land in the shared 'unknown' bucket instead of a project. The
+    /// rule also rewrites folders that were already recorded.
+    pub fn add_project_ignore(&self, prefix: &str) -> Result<usize, String> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() || prefix == "/" {
+            return Err("enter a folder path to ignore".to_string());
+        }
+        let conn = self.writer();
+        conn.execute(
+            "INSERT INTO project_ignore(prefix, builtin) VALUES(?1, 0) ON CONFLICT(prefix) DO NOTHING",
+            params![prefix],
+        )
+        .map_err(|e| format!("add ignore rule: {e}"))?;
+        apply_ignore_rule(&conn, prefix).map_err(|e| format!("apply ignore rule: {e}"))
+    }
+
+    /// Hand an ignored subtree back: its folders resolve again through the ladder.
+    pub fn remove_project_ignore(&self, prefix: &str) -> Result<usize, String> {
+        let prefix = prefix.trim();
+        let conn = self.writer();
+        conn.execute("DELETE FROM project_ignore WHERE prefix=?1", params![prefix])
+            .map_err(|e| format!("remove ignore rule: {e}"))?;
+        let home = project_id::home_dir();
+        let rules = vec![prefix.to_string()];
+        let paths: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''")
+                .map_err(|e| format!("read projects: {e}"))?;
+            let paths = stmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| format!("read projects: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read projects: {e}"))?;
+            paths
+        };
+        let mut n = 0;
+        for path in &paths {
+            let repo = project_id::inspect(path);
+            let target = repo.root.clone().unwrap_or_else(|| repo.alias_key.clone());
+            if !project_id::ignore_matches(&rules, &target, &home) {
+                continue;
+            }
+            for key in ignore_keys(&repo, path) {
+                conn.execute(
+                    "DELETE FROM project_alias WHERE alias=?1 AND canonical='unknown'",
+                    params![key],
+                )
+                .map_err(|e| format!("clear ignored alias: {e}"))?;
+            }
+            n += fold_project_alias(&conn, path).map_err(|e| format!("re-resolve folder: {e}"))?;
+        }
+        remap_project_colors(&conn).map_err(|e| format!("remap project colors: {e}"))?;
+        remap_project_stacks(&conn).map_err(|e| format!("remap project stacks: {e}"))?;
+        Ok(n)
+    }
+
+    /// Merge projects `names` into one project `canonical` (which must be one of the
+    /// names). Folders already folded into an absorbed name follow it, so the table
+    /// never forms alias -> alias chains. Idempotent.
+    pub fn merge_projects(&self, names: &[String], canonical: &str) -> Result<usize, String> {
+        let conn = self.writer();
+        // Names may be projects or any folder folded into one: the merge list can
+        // only offer what it knows, and after a move the folder is often an alias.
+        let mut resolved: Vec<String> = Vec::new();
+        for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            let project = project_canonical(&conn, name);
+            if !resolved.contains(&project) {
+                resolved.push(project);
+            }
+        }
+        let canonical = project_canonical(&conn, canonical.trim());
+        if resolved.len() < 2 {
+            return Err("merge needs at least two projects".to_string());
+        }
+        if canonical.is_empty() || canonical == "unknown" {
+            return Err(format!("cannot merge into project {canonical:?}"));
+        }
+        if !resolved.contains(&canonical) {
+            return Err("canonical project must be one of the merged names".to_string());
+        }
+        if resolved.iter().any(|n| n == "unknown") {
+            return Err("the 'unknown' bucket cannot be merged".to_string());
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin merge transaction: {e}"))?;
+        // A canonical kept separate from its own root must not keep that row.
+        tx.execute(
+            "DELETE FROM project_alias WHERE alias = ?1",
+            params![canonical],
+        )
+        .map_err(|e| format!("clear canonical mapping: {e}"))?;
+        let mut n = 0usize;
+        for name in resolved.iter().filter(|n| **n != canonical) {
+            // Folders already folded into an absorbed name follow it to the new canonical.
+            n += tx
+                .execute(
+                    "UPDATE project_alias SET canonical = ?1 WHERE canonical = ?2 AND alias <> ?1",
+                    params![canonical, name],
+                )
+                .map_err(|e| format!("repoint folders: {e}"))?;
+            n += tx
+                .execute(
+                    "INSERT INTO project_alias(alias, canonical) VALUES(?1, ?2)
+                     ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical",
+                    params![name, canonical],
+                )
+                .map_err(|e| format!("set mapping: {e}"))?;
+            // The repositories that named the absorbed project now name the merged one,
+            // so the next move of either side links here instead of resurrecting it.
+            tx.execute(
+                "UPDATE project_identity SET canonical = ?1 WHERE canonical = ?2",
+                params![canonical, name],
+            )
+            .map_err(|e| format!("repoint project identity: {e}"))?;
+        }
+        for name in &resolved {
+            let repo = project_id::inspect(name);
+            record_identity(&tx, &repo, &canonical)
+                .map_err(|e| format!("record project identity: {e}"))?;
+        }
+        // Re-key pinned colors and tech stacks inside the transaction so a merge
+        // moves folders and their annotations together or not at all.
+        remap_project_colors(&tx).map_err(|e| format!("remap project colors: {e}"))?;
+        remap_project_stacks(&tx).map_err(|e| format!("remap project stacks: {e}"))?;
+        tx.commit().map_err(|e| format!("commit merge: {e}"))?;
+        Ok(n)
+    }
+
+    /// Pin each folder as its own project — "no, keep this one separate". The row
+    /// maps the folder to itself on purpose: a plain delete would hand it straight
+    /// back to automatic root-folding on the next pass.
+    ///
+    /// A pinned folder also owns its own checkout: its inode identity points at it,
+    /// and the remote only moves when the folder *is* the repository's main worktree
+    /// — otherwise one pinned worktree would capture the next worktree of the same
+    /// repository.
+    pub fn unmerge_projects(&self, names: &[String]) -> Result<usize, String> {
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin unmerge transaction: {e}"))?;
+        let mut n = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for name in names.iter().filter(|n| !n.is_empty() && **n != "unknown") {
+            let repo = project_id::inspect(name);
+            let key = if repo.alias_key.is_empty() {
+                name.clone()
+            } else {
+                repo.alias_key.clone()
+            };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            n += force_alias(&tx, name, name).map_err(|e| format!("keep project separate: {e}"))?;
+            if key != *name {
+                n += force_alias(&tx, &key, &key)
+                    .map_err(|e| format!("keep project separate: {e}"))?;
+            }
+            // Only a folder that *is* a repository's main checkout may claim that
+            // repository's identity: a pinned worktree (or a pinned subfolder) shares
+            // it with the project it was split from, and must not capture the next
+            // checkout of the same repository. Its self-mapping is what keeps it apart.
+            if repo.root.as_deref() == Some(key.as_str()) {
+                record_identity_force(&tx, &repo, &key, &["remote", "inode"])
+                    .map_err(|e| format!("record project identity: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit unmerge: {e}"))?;
+        Ok(n)
+    }
+
+    /// Hand each folder back to automatic resolution: drop the recorded decision
+    /// and let the ladder (identity, ignore rules, repository root) decide again.
+    pub fn regroup_projects(&self, names: &[String]) -> Result<usize, String> {
+        let conn = self.writer();
+        let mut n = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for name in names.iter().filter(|n| !n.is_empty() && **n != "unknown") {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            conn.execute("DELETE FROM project_alias WHERE alias = ?1", params![name])
+                .map_err(|e| format!("clear project mapping: {e}"))?;
+            let key = project_id::normalize_project_path(name);
+            if key != *name {
+                conn.execute("DELETE FROM project_alias WHERE alias = ?1", params![key])
+                    .map_err(|e| format!("clear project mapping: {e}"))?;
+            }
+            n += fold_project_alias(&conn, name)
+                .map_err(|e| format!("resolve project root: {e}"))?;
+        }
+        Ok(n)
+    }
+}
+
+/// Milliseconds since the epoch; audit rows and identity freshness only.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The mapping recorded for `name`, if any.
+fn alias_lookup(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT canonical FROM project_alias WHERE alias = ?1",
+        params![name],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+}
+
+/// The project a recorded folder counts under: its mapped target if one exists,
+/// else the folder itself. Queried by the spelling a harness wrote as well as by
+/// the normalised key rows are stored under, so a caller holding either finds it.
+fn project_canonical(conn: &Connection, name: &str) -> String {
+    let name = name.trim();
+    if let Ok(Some(canonical)) = alias_lookup(conn, name) {
+        return canonical;
+    }
+    let key = project_id::normalize_project_path(name);
+    if key != name {
+        if let Ok(Some(canonical)) = alias_lookup(conn, &key) {
+            return canonical;
+        }
+    }
+    name.to_string()
+}
+
+/// Write `alias -> canonical` unless the row already exists. Self-mappings are
+/// skipped: a project that counts under itself needs no row, and one would show
+/// up in the UI as "kept separate".
+fn write_alias(conn: &Connection, alias: &str, canonical: &str) -> rusqlite::Result<usize> {
+    if alias.is_empty() || canonical.is_empty() || alias == canonical {
+        return Ok(0);
+    }
+    conn.execute(
+        "INSERT INTO project_alias(alias, canonical) VALUES(?1, ?2) ON CONFLICT(alias) DO NOTHING",
+        params![alias, canonical],
+    )
+}
+
+/// Write `alias -> canonical` even if a different mapping exists — used by pins and
+/// by ignore rules, which are explicit instructions rather than guesses.
+fn force_alias(conn: &Connection, alias: &str, canonical: &str) -> rusqlite::Result<usize> {
+    if alias.is_empty() || canonical.is_empty() {
+        return Ok(0);
+    }
+    conn.execute(
+        "INSERT INTO project_alias(alias, canonical) VALUES(?1, ?2)
+         ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical
+         WHERE project_alias.canonical <> excluded.canonical",
+        params![alias, canonical],
+    )
+}
+
+/// Write the same mapping for every spelling of one folder.
+fn write_keys(conn: &Connection, keys: &[String], canonical: &str) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for key in keys {
+        n += write_alias(conn, key, canonical)?;
+    }
+    Ok(n)
+}
+
+/// Force the same mapping for every spelling of one folder.
+fn force_keys(conn: &Connection, keys: &[String], canonical: &str) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for key in keys {
+        n += force_alias(conn, key, canonical)?;
+    }
+    Ok(n)
+}
+
+/// Fold `folder` into its project.
+///
+/// The ladder, in order: a recorded decision, the repository's stable identity
+/// (the same remote or the same `.git` on disk, however the folder moved), an
+/// ignore rule, the nearest repository root, and finally the folder itself.
+/// Runs on the caller's connection so ingest can fold inside its own transaction.
+fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize> {
+    let repo = project_id::inspect(folder);
+    // Rows are keyed by what `usage_event.project` actually stores, so the join
+    // matches; the normalised spelling is written alongside it when it differs.
+    let mut keys: Vec<String> = vec![folder.to_string()];
+    if !repo.alias_key.is_empty() && repo.alias_key != folder {
+        keys.push(repo.alias_key.clone());
+    }
+
+    // 1. A decision once recorded (by hand or by an earlier pass) is never
+    //    recomputed. Look it up by the exact string the harness wrote, then by the
+    //    normalised key, self-healing rows written before normalisation.
+    let recorded = alias_lookup(conn, folder)?.or({
+        if repo.alias_key != folder {
+            alias_lookup(conn, &repo.alias_key)?
+        } else {
+            None
+        }
+    });
+    if let Some(canonical) = recorded {
+        write_keys(conn, &keys, &canonical)?;
+        record_identity(conn, &repo, &canonical)?;
+        return Ok(0);
+    }
+
+    let key = repo.alias_key.clone();
+
+    // 2. Stable identity. When the project's old home is gone and the repository is
+    //    here now, the project follows the live path so its history, color and stack
+    //    move with it; a still-existing home wins, so parallel checkouts stay put
+    //    instead of flipping back and forth.
+    if let Some((reason, canonical)) = identity_match(conn, &repo)? {
+        if let Some(root) = repo.root.as_deref() {
+            if root != canonical && Path::new(root).is_dir() && !Path::new(&canonical).is_dir() {
+                let n = repoint_project(conn, folder, &canonical, root, &reason)?;
+                let n = n + write_keys(conn, &keys, root)?;
+                record_identity(conn, &repo, root)?;
+                return Ok(n);
+            }
+        }
+        if key == canonical && folder == canonical {
+            record_identity(conn, &repo, &canonical)?;
+            return Ok(0);
+        }
+        let n = write_keys(conn, &keys, &canonical)?;
+        if n > 0 {
+            record_auto_link(conn, folder, None, &canonical, &reason)?;
+        }
+        record_identity(conn, &repo, &canonical)?;
+        return Ok(n);
+    }
+
+    // 3. Folders the ignore list covers count as Unknown: the usage is kept, it just
+    //    is not a project. Matched against the resolved target, so a scratch
+    //    repository inside a temp tree is caught by the temp tree's rule.
+    let target = repo.root.as_deref().unwrap_or(&key);
+    if project_ignored(conn, target)? {
+        return force_keys(conn, &keys, "unknown");
+    }
+
+    // 4. Inside a repository: count under its root, which is already the main
+    //    checkout when the folder is a linked worktree.
+    if let Some(root) = repo.root.as_deref() {
+        let canonical = match alias_lookup(conn, root)? {
+            Some(canonical) => canonical,
+            None => root.to_string(),
+        };
+        record_identity(conn, &repo, &canonical)?;
+        if root == key && folder == key {
+            return Ok(0);
+        }
+        return write_keys(conn, &keys, &canonical);
+    }
+
+    // 5. Nothing above it: the folder is its own project.
+    Ok(0)
+}
+
+/// Identity of `repo` from the `project_identity` table, strongest signal first.
+fn identity_match(conn: &Connection, repo: &Repo) -> rusqlite::Result<Option<(String, String)>> {
+    for (kind, value) in repo.identities() {
+        let found = conn
+            .query_row(
+                "SELECT canonical FROM project_identity WHERE kind=?1 AND value=?2",
+                params![kind, value],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(canonical) = found {
+            let reason = if repo.worktree { "worktree" } else { kind };
+            return Ok(Some((reason.to_string(), canonical)));
+        }
+    }
+    Ok(None)
+}
+
+/// Remember that `canonical` is this repository, so a later move can be recognised.
+/// A conflict is only settled in favour of a live location over a dead one: two live
+/// checkouts of one remote stay grouped under the project that already owns it.
+fn record_identity(conn: &Connection, repo: &Repo, canonical: &str) -> rusqlite::Result<()> {
+    let identities = repo.identities();
+    if identities.is_empty() || canonical.is_empty() || canonical == "unknown" {
+        return Ok(());
+    }
+    for (kind, value) in identities {
+        let existing = conn
+            .query_row(
+                "SELECT canonical FROM project_identity WHERE kind=?1 AND value=?2",
+                params![kind, value],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO project_identity(kind, value, canonical, seen_ts) VALUES(?1,?2,?3,?4)",
+                    params![kind, value, canonical, now_ms()],
+                )?;
+            }
+            Some(current) if current == canonical => {
+                // Freshness, not a heartbeat: every ingest pass folds the same
+                // folders, and rewriting these rows each time buys nothing.
+                conn.execute(
+                    "UPDATE project_identity SET seen_ts=?1 WHERE kind=?2 AND value=?3 AND seen_ts < ?1 - 3600000",
+                    params![now_ms(), kind, value],
+                )?;
+            }
+            Some(current) => {
+                if !Path::new(&current).is_dir() && Path::new(canonical).is_dir() {
+                    conn.execute(
+                        "UPDATE project_identity SET canonical=?1, seen_ts=?2 WHERE kind=?3 AND value=?4",
+                        params![canonical, now_ms(), kind, value],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write identities regardless of what they pointed at — an explicit "this folder
+/// is its own project" has to win over an earlier automatic link.
+fn record_identity_force(
+    conn: &Connection,
+    repo: &Repo,
+    canonical: &str,
+    kinds: &[&str],
+) -> rusqlite::Result<()> {
+    for (kind, value) in repo.identities() {
+        if !kinds.contains(&kind) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO project_identity(kind, value, canonical, seen_ts) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(kind, value) DO UPDATE SET canonical=excluded.canonical, seen_ts=excluded.seen_ts",
+            params![kind, value, canonical, now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+/// `project_alias`, `project_color` and `project_stack` rows a repoint is about to
+/// change, kept as JSON so undo can put them back exactly.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct ProjectSnapshot {
+    #[serde(default)]
+    aliases: Vec<(String, String)>,
+    #[serde(default)]
+    colors: Vec<(String, String)>,
+    #[serde(default)]
+    stacks: Vec<(String, String, i64)>,
+}
+
+fn snapshot_projects(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<String> {
+    let mut snap = ProjectSnapshot::default();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT alias, canonical FROM project_alias
+             WHERE canonical IN (?1, ?2) OR alias IN (?1, ?2) ORDER BY alias",
+        )?;
+        snap.aliases = stmt
+            .query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT project, color FROM project_color WHERE project IN (?1, ?2) ORDER BY project",
+        )?;
+        snap.colors = stmt
+            .query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT project, tag, ord FROM project_stack WHERE project IN (?1, ?2) ORDER BY project, ord",
+        )?;
+        snap.stacks = stmt
+            .query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()))
+}
+
+/// Move a project from a path that no longer exists to the one that does now.
+/// Every folder folded into the old canonical follows, pinned colors and stacks
+/// are re-keyed, the repositories that named it now name the new path, and the
+/// whole change is snapshotted so it can be undone.
+fn repoint_project(
+    conn: &Connection,
+    folder: &str,
+    from: &str,
+    to: &str,
+    reason: &str,
+) -> rusqlite::Result<usize> {
+    // Log first: the undo snapshot has to hold the rows as they were *before* this.
+    record_auto_link(conn, folder, Some(from), to, reason)?;
+    let mut n = conn.execute(
+        "UPDATE project_alias SET canonical=?1 WHERE canonical=?2 AND alias<>?1",
+        params![to, from],
+    )?;
+    // The old path keeps resolving, so a Project page open on it still works.
+    write_alias(conn, from, to)?;
+    conn.execute(
+        "UPDATE project_identity SET canonical=?1, seen_ts=?2 WHERE canonical=?3",
+        params![to, now_ms(), from],
+    )?;
+    remap_project_colors(conn)?;
+    remap_project_stacks(conn)?;
+    n += 1;
+    Ok(n)
+}
+
+/// Append an entry to the automatic-link log, pruning to the newest 200.
+fn record_auto_link(
+    conn: &Connection,
+    folder: &str,
+    from: Option<&str>,
+    to: &str,
+    reason: &str,
+) -> rusqlite::Result<()> {
+    let snapshot = match from {
+        Some(from) => snapshot_projects(conn, from, to)?,
+        None => "{}".to_string(),
+    };
+    conn.execute(
+        "INSERT INTO project_auto_link(ts, folder, from_canonical, to_canonical, reason, snapshot, undone)
+         VALUES(?1,?2,?3,?4,?5,?6,0)",
+        params![now_ms(), folder, from, to, reason, snapshot],
+    )?;
+    conn.execute(
+        "DELETE FROM project_auto_link WHERE id NOT IN
+         (SELECT id FROM project_auto_link ORDER BY id DESC LIMIT 200)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Rules that keep temp dirs, harness sandboxes and app data folders out of
+/// Projects. Seeded once; the user can remove or add rules afterwards.
+const DEFAULT_PROJECT_IGNORES: &[&str] = &[
+    "~",
+    "/private/tmp/",
+    "/tmp/",
+    "~/Library/Application Support/",
+    "~/.zcode/workspace/",
+    "~/Documents/Codex/",
+];
+
+/// Built-in ignores added after the first seed, with the generation that
+/// introduced each. The seed above runs once, so rules that arrive later need
+/// their own step — and are replayed by generation, never as a whole list: a
+/// built-in the user deleted must not come back when a later release adds another.
+const PROJECT_IGNORE_ADDITIONS: &[(i64, &str)] = &[
+    // DeepSeek Harness keeps its own workspaces here; chats with no folder
+    // chosen land in the default workspace under it.
+    (2, "~/Documents/deepseek-harness/"),
+];
+
+fn seed_project_ignores(conn: &Connection) -> rusqlite::Result<()> {
+    let seeded: Option<i64> = conn
+        .query_row(
+            "SELECT watermark FROM ingest_state WHERE source='project_ignore' AND path=''",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if seeded.unwrap_or(0) == 0 {
+        for rule in DEFAULT_PROJECT_IGNORES {
+            insert_builtin_ignore(conn, rule)?;
+        }
+        conn.execute(
+            "INSERT INTO ingest_state(source, path, watermark, updated_at) VALUES('project_ignore','',1,strftime('%s','now'))
+             ON CONFLICT(source, path) DO UPDATE SET watermark=1, updated_at=excluded.updated_at",
+            [],
+        )?;
+    }
+    let applied: i64 = conn
+        .query_row(
+            "SELECT watermark FROM ingest_state WHERE source='project_ignore_version' AND path=''",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let latest = PROJECT_IGNORE_ADDITIONS.iter().map(|(v, _)| *v).max().unwrap_or(0);
+    if applied < latest {
+        for (generation, rule) in PROJECT_IGNORE_ADDITIONS {
+            if *generation > applied {
+                insert_builtin_ignore(conn, rule)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO ingest_state(source, path, watermark, updated_at) VALUES('project_ignore_version','',?1,strftime('%s','now'))
+             ON CONFLICT(source, path) DO UPDATE SET watermark=excluded.watermark, updated_at=excluded.updated_at",
+            params![latest],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_builtin_ignore(conn: &Connection, rule: &str) -> rusqlite::Result<()> {
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO project_ignore(prefix, builtin) VALUES(?1, 1)",
+        params![rule],
+    )?;
+    if inserted > 0 {
+        apply_ignore_rule(conn, rule)?;
+    }
+    Ok(())
+}
+
+/// Every spelling of a folder that an ignore rule has to touch: the recorded string,
+/// its normalised key and the repository root it resolves to (an ignored project is
+/// ignored whole, so a subfolder recorded later folds into the same bucket).
+fn ignore_keys(repo: &Repo, path: &str) -> Vec<String> {
+    let mut keys = vec![path.to_string()];
+    if !repo.alias_key.is_empty() && repo.alias_key != *path {
+        keys.push(repo.alias_key.clone());
+    }
+    if let Some(root) = repo.root.as_deref() {
+        if !keys.iter().any(|k| k == root) {
+            keys.push(root.to_string());
+        }
+    }
+    keys
+}
+
+/// Rewrite already-recorded folders a rule covers to the shared 'unknown' bucket.
+fn apply_ignore_rule(conn: &Connection, rule: &str) -> rusqlite::Result<usize> {
+    let home = project_id::home_dir();
+    let rules = vec![rule.to_string()];
+    let paths: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''",
+        )?;
+        let paths = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        paths
+    };
+    let mut n = 0;
+    for path in &paths {
+        let repo = project_id::inspect(path);
+        let target = repo.root.clone().unwrap_or_else(|| repo.alias_key.clone());
+        if !project_id::ignore_matches(&rules, &target, &home) {
+            continue;
+        }
+        n += force_keys(conn, &ignore_keys(&repo, path), "unknown")?;
+    }
+    Ok(n)
+}
+
+fn project_ignored(conn: &Connection, path: &str) -> rusqlite::Result<bool> {
+    let rules: Vec<String> = {
+        let mut stmt = conn.prepare_cached("SELECT prefix FROM project_ignore")?;
+        let rules = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        rules
+    };
+    Ok(project_id::ignore_matches(&rules, path, &project_id::home_dir()))
+}
+
+/// Re-key pinned colors through the mapping table, so a color pinned on a folder
+/// follows it into the project it counts under. `OR IGNORE` keeps one pin when
+/// two pinned folders land on the same project.
+fn remap_project_colors(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE OR IGNORE project_color
+         SET project = (SELECT canonical FROM project_alias WHERE alias = project_color.project)
+         WHERE project IN (SELECT alias FROM project_alias)",
+        [],
+    )
+}
+
+fn remap_project_stacks(conn: &Connection) -> rusqlite::Result<usize> {
+    let n = conn.execute(
+        "UPDATE OR IGNORE project_stack
+         SET project = (SELECT canonical FROM project_alias WHERE alias = project_stack.project)
+         WHERE project IN (SELECT alias FROM project_alias WHERE alias != canonical)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM project_stack
+         WHERE project IN (SELECT alias FROM project_alias WHERE alias != canonical)",
+        [],
+    )?;
+    Ok(n)
+}
+
+/// `#RRGGBB` → `#rrggbb`; anything else (short hex, names, rgba) → None.
+fn normalize_hex(color: &str) -> Option<String> {
+    let hex = color.trim().strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_ascii_lowercase()))
+}
+
+/// The project a recorded folder belongs to: the nearest enclosing repository
+/// (the main checkout for a linked worktree), else the folder itself. The ladder
+/// that decides what a folder *counts under* lives in `fold_project_alias`; this is
+/// the filesystem half of it, re-exported so callers and tests keep one name.
+#[cfg(test)]
+pub use crate::project_id::resolve_project_root;
+
+/// A checked-out read connection, returned to the pool on drop.
+pub struct PooledRead<'a> {
+    conn: Option<Connection>,
+    pool: &'a Mutex<Vec<Connection>>,
+}
+
+impl Drop for PooledRead<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < MAX_POOLED_READERS {
+                pool.push(conn);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for PooledRead<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection present until drop")
+    }
+}
+
+/// A connection to run read-only queries against. Deref's to `Connection`.
+pub enum ReadConn<'a> {
+    /// A pooled (or freshly opened) dedicated reader — file-backed stores.
+    Pooled(PooledRead<'a>),
+    /// The writer connection itself: in-memory stores have no second
+    /// connection to hand out, and a failed reader open degrades to this.
+    Writer(MutexGuard<'a, Connection>),
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            ReadConn::Pooled(c) => c,
+            ReadConn::Writer(c) => c,
+        }
+    }
+}
+
+/// One `model_alias` row: `[from, until)` of a raw name shown as `canonical`.
+#[derive(Debug, Clone)]
+struct Segment {
+    from: i64,
+    until: i64,
+    canonical: String,
+}
+
+fn read_segments(conn: &Connection, alias: &str) -> Result<Vec<Segment>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT from_ts, until_ts, canonical FROM model_alias WHERE alias = ?1 ORDER BY from_ts",
+        )
+        .map_err(|e| format!("read alias segments: {e}"))?;
+    let rows = stmt
+        .query_map(params![alias], |r| {
+            Ok(Segment { from: r.get(0)?, until: r.get(1)?, canonical: r.get(2)? })
+        })
+        .map_err(|e| format!("read alias segments: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read alias segments: {e}"))?;
+    Ok(rows)
+}
+
+/// Replace every segment of `alias` with `segs`, sorted, dropping empty ranges
+/// and joining touching neighbours that share a name. The one writer of
+/// segment layout, so the non-overlap invariant `MODEL_ALIAS_JOIN` relies on
+/// is enforced in one place.
+fn write_segments(conn: &Connection, alias: &str, mut segs: Vec<Segment>) -> Result<(), String> {
+    segs.retain(|s| s.from < s.until);
+    segs.sort_by_key(|s| s.from);
+    let mut out: Vec<Segment> = Vec::with_capacity(segs.len());
+    for s in segs {
+        if let Some(last) = out.last_mut() {
+            if s.from < last.until {
+                return Err(format!("overlapping alias segments for {alias}"));
+            }
+            if last.until == s.from && last.canonical == s.canonical {
+                last.until = s.until;
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    conn.execute("DELETE FROM model_alias WHERE alias = ?1", params![alias])
+        .map_err(|e| format!("clear alias segments: {e}"))?;
+    for s in out {
+        conn.execute(
+            "INSERT INTO model_alias(alias, canonical, from_ts, until_ts) VALUES(?1, ?2, ?3, ?4)",
+            params![alias, s.canonical, s.from, s.until],
+        )
+        .map_err(|e| format!("write alias segment: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Point every stretch of time where `alias` still displays as itself at
+/// `canonical`. With no dated segments that is all of time — the plain rename,
+/// which also replaces an earlier plain rename the way it always has.
+fn fill_alias_gaps(conn: &Connection, alias: &str, canonical: &str) -> Result<usize, String> {
+    let mut segs = read_segments(conn, alias)?;
+    if let [only] = segs.as_slice() {
+        if only.from == 0 && only.until == ALIAS_OPEN_END {
+            segs.clear();
+        }
+    }
+    let mut out = segs.clone();
+    let mut cursor = 0i64;
+    let mut filled = 0usize;
+    for s in &segs {
+        if s.from > cursor {
+            out.push(Segment { from: cursor, until: s.from, canonical: canonical.to_string() });
+            filled += 1;
+        }
+        cursor = cursor.max(s.until);
+    }
+    if cursor < ALIAS_OPEN_END {
+        out.push(Segment { from: cursor, until: ALIAS_OPEN_END, canonical: canonical.to_string() });
+        filled += 1;
+    }
+    write_segments(conn, alias, out)?;
+    Ok(filled)
+}
+
+/// A name about to become a display target must not stay renamed itself for
+/// all time (the old alias -> alias chain). Dated segments are the user's
+/// cutovers and stay: the join is single-level, so they cannot chain.
+fn clear_plain_self_alias(conn: &Connection, name: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM model_alias WHERE alias = ?1 AND from_ts = 0 AND until_ts = ?2",
+        params![name, ALIAS_OPEN_END],
+    )
+    .map_err(|e| format!("clear canonical self-alias: {e}"))?;
+    Ok(())
+}
+
+/// Databases from before dated aliases keyed `model_alias` on `alias` alone.
+/// The primary key changes, so `ALTER TABLE` cannot do it: rebuild the table,
+/// turning every existing rename into one all-time segment. Idempotent.
+fn migrate_model_alias_segments(conn: &Connection) -> rusqlite::Result<()> {
+    let migrated = conn
+        .prepare("SELECT name FROM pragma_table_info('model_alias') WHERE name='from_ts'")?
+        .exists([])?;
+    if migrated {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "BEGIN;
+         CREATE TABLE model_alias_new (
+             alias TEXT NOT NULL,
+             canonical TEXT NOT NULL,
+             from_ts INTEGER NOT NULL DEFAULT 0,
+             until_ts INTEGER NOT NULL DEFAULT {ALIAS_OPEN_END},
+             PRIMARY KEY(alias, from_ts)
+         );
+         INSERT INTO model_alias_new(alias, canonical, from_ts, until_ts)
+             SELECT alias, canonical, 0, {ALIAS_OPEN_END} FROM model_alias;
+         DROP TABLE model_alias;
+         ALTER TABLE model_alias_new RENAME TO model_alias;
+         COMMIT;"
+    ))
+}
+
+/// Open an additional read connection to TokenTrail's own store. WAL mode is a
+/// persistent property of the database file, so this reader never blocks the
+/// writer and vice versa. Plain read-write flags on purpose: a read-only
+/// connection cannot create a WAL's shared-memory index, and the `immutable=1`
+/// fallback `open_readonly` uses for harness files would ignore the WAL and
+/// read stale data.
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    tune(&conn)?;
+    Ok(conn)
+}
+
+/// Open a harness-owned SQLite database strictly read-only.
+pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    match Connection::open_with_flags(path, flags) {
+        Ok(c) => Ok(c),
+        Err(_) => {
+            Connection::open_with_flags(format!("file:{}?immutable=1", path.display()), flags)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> Store {
+        Store::open(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    fn segs(store: &Store, alias: &str) -> Vec<(i64, i64, String)> {
+        store
+            .get_model_aliases()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.alias == alias)
+            .map(|a| (a.from_ts, a.until_ts, a.canonical))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn split_keeps_earlier_name_and_remove_rejoins() {
+        let store = test_store();
+        store.rename_model("deepseek-flash", "V4.1").unwrap();
+        store.split_model_alias("deepseek-flash", 1000, "V4.2").unwrap();
+        assert_eq!(
+            segs(&store, "deepseek-flash"),
+            vec![(0, 1000, "V4.1".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
+        );
+        // A second split inside the open segment leaves the first cutover alone.
+        store.split_model_alias("deepseek-flash", 2000, "V4.3").unwrap();
+        assert_eq!(
+            segs(&store, "deepseek-flash"),
+            vec![
+                (0, 1000, "V4.1".into()),
+                (1000, 2000, "V4.2".into()),
+                (2000, ALIAS_OPEN_END, "V4.3".into())
+            ]
+        );
+        // Splitting at an existing boundary relabels that segment.
+        store.split_model_alias("deepseek-flash", 2000, "V4.2").unwrap();
+        assert_eq!(
+            segs(&store, "deepseek-flash"),
+            vec![(0, 1000, "V4.1".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
+        );
+        store.remove_model_alias_segment("deepseek-flash", 1000).unwrap();
+        assert_eq!(segs(&store, "deepseek-flash"), vec![(0, ALIAS_OPEN_END, "V4.1".into())]);
+        assert!(store.remove_model_alias_segment("deepseek-flash", 1000).is_err());
+    }
+
+    #[test]
+    fn split_without_rename_leaves_earlier_history_raw() {
+        let store = test_store();
+        store.split_model_alias("deepseek-flash", 1000, "V4.2").unwrap();
+        assert_eq!(segs(&store, "deepseek-flash"), vec![(1000, ALIAS_OPEN_END, "V4.2".into())]);
+        // Renaming what still shows as the raw name fills only that gap.
+        store.rename_model("deepseek-flash", "V4.1").unwrap();
+        assert_eq!(
+            segs(&store, "deepseek-flash"),
+            vec![(0, 1000, "V4.1".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
+        );
+        // Removing the first segment hands its range back to the raw name.
+        store.remove_model_alias_segment("deepseek-flash", 0).unwrap();
+        assert_eq!(segs(&store, "deepseek-flash"), vec![(1000, ALIAS_OPEN_END, "V4.2".into())]);
+        // Splitting back to the raw name truncates without a new row.
+        store.split_model_alias("deepseek-flash", 1500, "deepseek-flash").unwrap();
+        assert_eq!(segs(&store, "deepseek-flash"), vec![(1000, 1500, "V4.2".into())]);
+    }
+
+    #[test]
+    fn renaming_display_name_touches_only_its_segments() {
+        let store = test_store();
+        store.rename_model("deepseek-flash", "V4.1").unwrap();
+        store.split_model_alias("deepseek-flash", 1000, "V4.2").unwrap();
+        store.rename_model("V4.1", "DeepSeek V4.1 Flash").unwrap();
+        assert_eq!(
+            segs(&store, "deepseek-flash"),
+            vec![(0, 1000, "DeepSeek V4.1 Flash".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
+        );
+        // Merging into the floating raw name keeps its dated segments.
+        store
+            .merge_models(&["deepseek-flash".into(), "deepseek-v4.2-flash".into()], "deepseek-flash")
+            .unwrap();
+        assert_eq!(segs(&store, "deepseek-flash").len(), 2);
+        assert_eq!(
+            segs(&store, "deepseek-v4.2-flash"),
+            vec![(0, ALIAS_OPEN_END, "deepseek-flash".into())]
+        );
+    }
+
+    #[test]
+    fn open_migrates_single_key_model_alias() {
+        let dir = tmp_dir("alias-migrate");
+        let path = dir.join("usage.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE model_alias (alias TEXT PRIMARY KEY, canonical TEXT NOT NULL);
+                 INSERT INTO model_alias VALUES ('glm-5.3', 'GLM-5.3');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(segs(&store, "glm-5.3"), vec![(0, ALIAS_OPEN_END, "GLM-5.3".into())]);
+        store.split_model_alias("glm-5.3", 5, "GLM-5.4").unwrap();
+        drop(store);
+        // Reopening is a no-op for an already migrated table.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(segs(&store, "glm-5.3").len(), 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_round_trip() {
+        let store = test_store();
+        store
+            .merge_models(&["GLM-5.3".into(), "glm-5.3".into()], "GLM-5.3")
+            .unwrap();
+        let aliases = store.get_model_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(
+            aliases[0],
+            ModelAlias {
+                alias: "glm-5.3".into(),
+                canonical: "GLM-5.3".into(),
+                from_ts: 0,
+                until_ts: ALIAS_OPEN_END,
+            }
+        );
+
+        store.remove_aliases_for("GLM-5.3").unwrap();
+        assert!(store.get_model_aliases().unwrap().is_empty());
+    }
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        // Under `target/`, not the OS temp dir: default ignore rules cover the temp
+        // tree, and a project fixture must be a project.
+        let dir = crate::collectors::test_root().join(format!("tt-repo-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn ev(id: &str, project: Option<&str>) -> UsageEvent {
+        UsageEvent {
+            source: Source::Zcode,
+            source_event_id: id.to_string(),
+            ts: 1_700_000_000_000,
+            session_id: None,
+            project: project.map(String::from),
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-5".to_string()),
+            input_tokens: 1,
+            output_tokens: 1,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        }
+    }
+
+    #[test]
+    fn resolve_project_root_folds_subfolders_to_nearest_git_root() {
+        let repo = tmp_dir("root");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let deep = repo.join("node_modules/pkg/dist/core");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(
+            resolve_project_root(&deep.to_string_lossy()),
+            repo.to_string_lossy()
+        );
+
+        // a nested repository stays its own project
+        let inner = repo.join("vendor/inner");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        assert_eq!(
+            resolve_project_root(&inner.join("src").to_string_lossy()),
+            inner.to_string_lossy()
+        );
+
+        // deleted deep folders still land on the repository above them
+        assert_eq!(
+            resolve_project_root(&repo.join("gone/long/ago").to_string_lossy()),
+            repo.to_string_lossy()
+        );
+
+        // outside any repository: unchanged
+        let loose = tmp_dir("loose");
+        let scripts = loose.join("notes/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        assert_eq!(
+            resolve_project_root(&scripts.to_string_lossy()),
+            scripts.to_string_lossy()
+        );
+
+        // synthetic non-path names are never rewritten
+        assert_eq!(
+            resolve_project_root("WackChatter · Lyra"),
+            "WackChatter · Lyra"
+        );
+    }
+
+    #[test]
+    fn project_folders_fold_and_decisions_stay_sticky() {
+        let store = test_store();
+        let repo = tmp_dir("sticky");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sub = repo.join("worker/src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_s = sub.to_string_lossy().to_string();
+        let repo_s = repo.to_string_lossy().to_string();
+
+        store.insert_events(&[ev("1", Some(&sub_s))]).unwrap();
+        // ingest folds the subfolder into its repository immediately
+        assert_eq!(store.project_canonical(&sub_s), repo_s);
+
+        // a decision made by hand is never recomputed away
+        store.unmerge_projects(&[sub_s.clone()]).unwrap();
+        store.ensure_project_aliases().unwrap();
+        store.insert_events(&[ev("2", Some(&sub_s))]).unwrap();
+        assert_eq!(store.project_canonical(&sub_s), sub_s);
+
+        // handing it back to automatic folding restores the repository grouping
+        store.regroup_projects(&[sub_s.clone()]).unwrap();
+        assert_eq!(store.project_canonical(&sub_s), repo_s);
+    }
+
+    #[test]
+    fn merged_projects_stay_flat() {
+        let store = test_store();
+        store
+            .merge_projects(&["/a".into(), "/b".into()], "/a")
+            .unwrap();
+        assert_eq!(store.project_canonical("/b"), "/a");
+
+        // absorbing a project carries its folded folders along, no chains
+        store
+            .merge_projects(&["/a".into(), "/c".into()], "/c")
+            .unwrap();
+        assert_eq!(store.project_canonical("/a"), "/c");
+        assert_eq!(store.project_canonical("/b"), "/c");
+
+        // the unknown bucket is not a project and cannot be merged
+        assert!(store
+            .merge_projects(&["/c".into(), "unknown".into()], "/c")
+            .is_err());
+
+        store.unmerge_projects(&["/b".into()]).unwrap();
+        assert_eq!(store.project_canonical("/b"), "/b");
+    }
+
+    #[test]
+    fn project_colors_follow_merged_folders() {
+        let store = test_store();
+        store.set_project_color("/repo/sub", "#FF0000").unwrap();
+        store
+            .merge_projects(&["/repo/sub".into(), "/repo".into()], "/repo")
+            .unwrap();
+        assert_eq!(
+            store.get_project_colors().unwrap(),
+            vec![ProjectColor {
+                project: "/repo".into(),
+                color: "#ff0000".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn merge_repoints_existing_aliases() {
+        let store = test_store();
+        // A and B become group "B", then that group is merged under "C":
+        // A -> B must follow the group and become A -> C (no chains).
+        store.merge_models(&["A".into(), "B".into()], "B").unwrap();
+        store.merge_models(&["B".into(), "C".into()], "C").unwrap();
+        let mut map: std::collections::HashMap<String, String> = store
+            .get_model_aliases()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.alias, a.canonical))
+            .collect();
+        assert_eq!(map.remove("A"), Some("C".into()));
+        assert_eq!(map.remove("B"), Some("C".into()));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn merge_validates_input() {
+        let store = test_store();
+        // need at least two names
+        assert!(store.merge_models(&["A".into()], "A").is_err());
+        // canonical must be one of the names
+        assert!(store.merge_models(&["A".into(), "B".into()], "C").is_err());
+    }
+
+    #[test]
+    fn merge_is_idempotent() {
+        let store = test_store();
+        store.merge_models(&["A".into(), "B".into()], "A").unwrap();
+        store.merge_models(&["A".into(), "B".into()], "A").unwrap();
+        let aliases = store.get_model_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].alias, "B");
+    }
+
+    #[test]
+    fn remove_single_alias() {
+        let store = test_store();
+        store
+            .merge_models(&["A".into(), "B".into(), "C".into()], "A")
+            .unwrap();
+        store.remove_model_alias("B").unwrap();
+        let aliases = store.get_model_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].alias, "C");
+        assert_eq!(aliases[0].canonical, "A");
+    }
+
+    #[test]
+    fn hide_round_trip() {
+        let store = test_store();
+        assert!(store.get_hidden_models().unwrap().is_empty());
+
+        store.hide_models(&["codex-auto-review".into()]).unwrap();
+        assert_eq!(
+            store.get_hidden_models().unwrap(),
+            vec!["codex-auto-review"]
+        );
+
+        // Re-hiding is a no-op, and multiple names are kept sorted.
+        store
+            .hide_models(&["codex-auto-review".into(), "gpt-5".into()])
+            .unwrap();
+        assert_eq!(
+            store.get_hidden_models().unwrap(),
+            vec!["codex-auto-review", "gpt-5"]
+        );
+
+        store.unhide_model("codex-auto-review").unwrap();
+        assert_eq!(store.get_hidden_models().unwrap(), vec!["gpt-5"]);
+    }
+
+    #[test]
+    fn project_color_round_trip() {
+        let store = test_store();
+        assert!(store.get_project_colors().unwrap().is_empty());
+
+        store.set_project_color("/code/beta", "#FF4D00").unwrap();
+        store.set_project_color("/code/alpha", "#00c2c2").unwrap();
+        // stored lowercase, listed by project
+        assert_eq!(
+            store.get_project_colors().unwrap(),
+            vec![
+                ProjectColor {
+                    project: "/code/alpha".into(),
+                    color: "#00c2c2".into()
+                },
+                ProjectColor {
+                    project: "/code/beta".into(),
+                    color: "#ff4d00".into()
+                },
+            ]
+        );
+
+        // setting again overwrites rather than adding a second row
+        store.set_project_color("/code/beta", "#7c5cff").unwrap();
+        let colors = store.get_project_colors().unwrap();
+        assert_eq!(colors.len(), 2);
+        assert_eq!(colors[1].color, "#7c5cff");
+
+        store.clear_project_color("/code/alpha").unwrap();
+        assert_eq!(
+            store.get_project_colors().unwrap(),
+            vec![ProjectColor {
+                project: "/code/beta".into(),
+                color: "#7c5cff".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn project_color_validates_input() {
+        let store = test_store();
+        for bad in [
+            "",
+            "ff4d00",
+            "#f40",
+            "#ff4d0",
+            "#ff4d00aa",
+            "#gg4d00",
+            "red",
+            "rgba(0,0,0,1)",
+        ] {
+            assert!(
+                store.set_project_color("/code/a", bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        assert!(store.set_project_color("unknown", "#ff4d00").is_err());
+        assert!(store.set_project_color("  ", "#ff4d00").is_err());
+        assert!(store.get_project_colors().unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_stack_round_trip() {
+        let store = test_store();
+        assert!(store.get_project_stacks().unwrap().is_empty());
+
+        store
+            .set_project_stack(
+                "/code/beta",
+                &[
+                    "Tauri".into(),
+                    "SvelteKit".into(),
+                    "tauri".into(),
+                    "  ".into(),
+                    "Rust".into(),
+                ],
+            )
+            .unwrap();
+        store
+            .set_project_stack("/code/alpha", &["Electron".into(), "React".into()])
+            .unwrap();
+
+        assert_eq!(
+            store.get_project_stacks().unwrap(),
+            vec![
+                ProjectStack {
+                    project: "/code/alpha".into(),
+                    stack: vec!["Electron".into(), "React".into()],
+                },
+                ProjectStack {
+                    project: "/code/beta".into(),
+                    stack: vec!["Tauri".into(), "SvelteKit".into(), "Rust".into()],
+                },
+            ]
+        );
+
+        // Updating replaces the list in the new order
+        store
+            .set_project_stack("/code/beta", &["Rust".into(), "SQLite".into()])
+            .unwrap();
+        assert_eq!(
+            store.get_project_stacks().unwrap()[1].stack,
+            vec!["Rust".to_string(), "SQLite".to_string()]
+        );
+
+        // Empty list clears the project's stack
+        store.set_project_stack("/code/alpha", &[]).unwrap();
+        assert_eq!(
+            store.get_project_stacks().unwrap(),
+            vec![ProjectStack {
+                project: "/code/beta".into(),
+                stack: vec!["Rust".into(), "SQLite".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn project_stack_validates_input() {
+        let store = test_store();
+        assert!(store
+            .set_project_stack("unknown", &["Tauri".into()])
+            .is_err());
+        assert!(store.set_project_stack("   ", &["Tauri".into()]).is_err());
+        assert!(store.get_project_stacks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_stacks_follow_merged_folders() {
+        let store = test_store();
+        store
+            .set_project_stack("/repo/sub", &["Rust".into(), "Tauri".into()])
+            .unwrap();
+        store
+            .set_project_stack("/repo", &["SvelteKit".into(), "Rust".into()])
+            .unwrap();
+        store
+            .merge_projects(&["/repo/sub".into(), "/repo".into()], "/repo")
+            .unwrap();
+        assert_eq!(
+            store.get_project_stacks().unwrap(),
+            vec![ProjectStack {
+                project: "/repo".into(),
+                stack: vec!["SvelteKit".into(), "Rust".into(), "Tauri".into()],
+            }]
+        );
+    }
+
+    /// Collectors re-read overlapping windows every pass. An identical re-read must
+    /// count zero and leave `generation` alone, or every 30-second sync would make
+    /// the open page re-run all its queries for nothing.
+    #[test]
+    fn identical_reingest_is_not_a_change() {
+        let store = test_store();
+        let g0 = store.generation();
+        assert_eq!(store.insert_events(&[ev("a", None), ev("b", None)]).unwrap(), 2);
+        let g1 = store.generation();
+        assert_ne!(g1, g0, "new events are a change");
+
+        assert_eq!(store.insert_events(&[ev("a", None), ev("b", None)]).unwrap(), 0);
+        assert_eq!(store.generation(), g1, "identical re-read is not a change");
+
+        // A late-finalized count (ZCode) is a change, and only that row counts.
+        let mut grown = ev("a", None);
+        grown.output_tokens = 40;
+        assert_eq!(store.insert_events(&[grown, ev("b", None)]).unwrap(), 1);
+        let g2 = store.generation();
+        assert_ne!(g2, g1);
+
+        // NULL -> value and value -> NULL are changes too (IS NOT, not <>).
+        let mut timed = ev("b", None);
+        timed.duration_ms = Some(1200);
+        assert_eq!(store.insert_events(&[timed]).unwrap(), 1);
+        assert_eq!(store.insert_events(&[ev("b", None)]).unwrap(), 1);
+        assert_ne!(store.generation(), g2);
+        let duration: Option<i64> = store
+            .read_conn()
+            .query_row("SELECT duration_ms FROM usage_event WHERE source_event_id='b'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(duration, None);
+    }
+
+    /// WackChatter's bookkeeping is a change even when the event's numbers are not:
+    /// the ledger outranking a transcript copy alters provenance, not the row.
+    #[test]
+    fn wackchatter_provenance_upgrade_is_a_change_but_not_processed() {
+        let store = test_store();
+        let mut e = ev("gen-1", None);
+        e.source = Source::WackChatter;
+        let transcript = WackContext { rank: 1, library_id: Some("lib".into()), ..Default::default() };
+        assert_eq!(store.insert_wackchatter(std::slice::from_ref(&e), &[transcript]).unwrap(), 1);
+
+        let g = store.generation();
+        let again = WackContext { rank: 1, library_id: Some("lib".into()), ..Default::default() };
+        assert_eq!(store.insert_wackchatter(std::slice::from_ref(&e), &[again]).unwrap(), 0);
+        assert_eq!(store.generation(), g, "same event, same rank: nothing changed");
+
+        let ledger = WackContext { rank: 2, library_id: Some("lib".into()), ..Default::default() };
+        assert_eq!(store.insert_wackchatter(std::slice::from_ref(&e), &[ledger]).unwrap(), 0);
+        assert_ne!(store.generation(), g, "rank upgrade changes provenance");
+        let rank: i64 = store
+            .read_conn()
+            .query_row("SELECT rank FROM wackchatter_provenance WHERE event_id='gen-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rank, 2);
+    }
+
+
+    /// Seed pre-fix shaped rows straight into a fresh file-backed store, drop
+    /// the version watermark, reopen: the migration must normalize buckets,
+    /// reprice and be invisible to a second open.
+    fn seed_prefix_store(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tt-mig-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let _ = conn.execute("ALTER TABLE usage_event ADD COLUMN cache_write_1h_tokens INTEGER", []);
+            conn.execute_batch(
+                "INSERT INTO usage_event (source, source_event_id, ts, input_tokens, output_tokens, reasoning_tokens,
+                        cache_read_tokens, cache_write_tokens, model, cost_usd) VALUES
+                 -- codex pre-fix: input 50 carried cached 10 + write 5 inside it
+                 ('codex','c1',1000,50,20,NULL,10,5,'gpt-5',NULL),
+                 -- zcode pre-fix: input 800 carried creation 300 + read 400
+                 ('zcode','z1',1000,800,200,NULL,400,300,'deepseek-v4-flash',NULL),
+                 -- opencode pre-fix: output 50 excluded reasoning 20
+                 ('opencode','o1',1000,100,50,20,0,0,'claude-sonnet-4.5',NULL),
+                 -- claude rows pre-fix: correct already, must not move
+                 ('claude_code','cl1',1000,10,100,NULL,300,200,'claude-sonnet-4.5',NULL)",
+            ).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn accounting_migration_normalizes_reprices_and_is_once_only() {
+        let path = seed_prefix_store("norm");
+        let store = Store::open(&path).unwrap();
+        let rows: Vec<(String, i64, i64, i64, i64)> = store
+            .read_conn()
+            .prepare("SELECT source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_event ORDER BY source")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("claude_code".to_string(), 10, 100, 300, 200), // untouched
+                ("codex".to_string(), 35, 20, 10, 5),           // 50 - 10 - 5
+                ("opencode".to_string(), 100, 70, 0, 0),        // output + reasoning
+                ("zcode".to_string(), 100, 200, 400, 300),      // 800 - 400 - 300
+            ]
+        );
+        // repriced: codex row cost is non-null and reflects the shrunk input
+        let cost: f64 = store
+            .read_conn()
+            .query_row("SELECT cost_usd FROM usage_event WHERE source_event_id='c1'", [], |r| r.get(0))
+            .unwrap();
+        // gpt-5: 35*1.25 + 20*10 + 10*0.125 + 5*1.25 per million
+        let expected = (35.0 * 1.25 + 20.0 * 10.0 + 10.0 * 0.125 + 5.0 * 1.25) / 1e6;
+        assert!((cost - expected).abs() < 1e-12, "{cost} vs {expected}");
+        // the rollup agrees with the events after the rebuild
+        let (rolled, events): (i64, i64) = store
+            .read_conn()
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(n),0) FROM usage_rollup), (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rolled, events);
+        // cursors for re-readable sources were cleared
+        let claude_rows: i64 = store
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM ingest_state WHERE source='claude_code'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(claude_rows, 0);
+        // second open is a no-op: arithmetic would corrupt if it ran again
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let input: i64 = store
+            .read_conn()
+            .query_row("SELECT input_tokens FROM usage_event WHERE source_event_id='c1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(input, 35);
+        let output: i64 = store
+            .read_conn()
+            .query_row("SELECT output_tokens FROM usage_event WHERE source_event_id='o1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(output, 70);
+        // TT2 leaves no full-size `.bak` beside the database: the transaction
+        // protects the data, and an imported TT1 database keeps TT1's own file.
+        assert!(!path.with_extension("db.pre-accounting-v1.bak").exists());
+    }
+
+    #[test]
+    fn re_ingest_after_migration_upserts_in_place() {
+        // A collector that re-reads the same normalized history must not move
+        // row count or cost: identity was built from raw provider values.
+        let path = seed_prefix_store("upsert");
+        let store = Store::open(&path).unwrap();
+        let before: i64 = store.read_conn().query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap();
+        let e = UsageEvent {
+            source: Source::Codex,
+            source_event_id: "c1".into(),
+            ts: 1000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-5".into()),
+            input_tokens: 35, // normalized, as the fixed collector writes it
+            output_tokens: 20,
+            reasoning_tokens: None,
+            cache_read_tokens: 10,
+            cache_write_tokens: 5,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        assert_eq!(store.insert_events(&[e]).unwrap(), 0); // identical: no-op
+        let after: i64 = store.read_conn().query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// Verification hook for a copy of a real database: TT_MIGRATION_CHECK_DB
+    /// pointing at a usage.db copy makes this test open it (running the
+    /// migration for real) and assert the invariants the migration promises.
+    /// Unset, it passes trivially.
+    #[test]
+    fn migration_invariants_on_real_database_copy() {
+        let Ok(path) = std::env::var("TT_MIGRATION_CHECK_DB") else { return };
+        // Sums before opening: the input side of codex/zcode/gemini must shrink
+        // (cached input stops counting twice — that shrinkage is the fix), and
+        // output must grow by exactly the reasoning folded into it.
+        let before = {
+            let conn = Connection::open_with_flags(
+                Path::new(&path),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(CASE WHEN source IN ('opencode','antigravity','gemini')
+                                          THEN COALESCE(reasoning_tokens,0) ELSE 0 END),0)
+                 FROM usage_event WHERE source IN ('codex','zcode','gemini','opencode','antigravity')",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .unwrap()
+        };
+        let store = Store::open(Path::new(&path)).unwrap();
+        let conn = store.read_conn();
+        let after: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(CASE WHEN source IN ('opencode','antigravity','gemini')
+                                          THEN COALESCE(reasoning_tokens,0) ELSE 0 END),0)
+                 FROM usage_event WHERE source IN ('codex','zcode','gemini','opencode','antigravity')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(after.0 < before.0, "cached input was not removed from input");
+        // output grew by exactly the reasoning that was folded in
+        assert_eq!(after.1, before.1 + before.2, "output fold mismatch");
+        let (rolled, events): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(n),0) FROM usage_rollup), (SELECT COUNT(*) FROM usage_event WHERE ts >= 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rolled, events);
+        let version: i64 = conn
+            .query_row("SELECT watermark FROM ingest_state WHERE source='accounting_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, ACCOUNTING_VERSION);
+        // estimated rows are still unpriced
+        let priced_estimates: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_event WHERE estimated=1 AND cost_usd IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(priced_estimates, 0);
+    }
+
+    #[test]
+    fn reprice_all_recomputes_stored_costs() {
+        let store = test_store();
+        let e = UsageEvent {
+            source: Source::Zcode,
+            source_event_id: "r1".into(),
+            ts: 0,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("claude-sonnet-4.5".into()),
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        store.insert_events(&[e]).unwrap();
+        // Insert priced it at $18 (1M in + 1M out at $3/$15).
+        let before: f64 = store
+            .read_conn()
+            .query_row("SELECT cost_usd FROM usage_event", [], |r| r.get(0))
+            .unwrap();
+        assert!((before - 18.0).abs() < 1e-9);
+
+        // Sabotage the stored cost, then reprice_all restores it.
+        store
+            .read_conn()
+            .execute("UPDATE usage_event SET cost_usd = 1.0", [])
+            .unwrap();
+        assert_eq!(store.reprice_all().unwrap(), 1);
+        let after: f64 = store
+            .read_conn()
+            .query_row("SELECT cost_usd FROM usage_event", [], |r| r.get(0))
+            .unwrap();
+        assert!((after - 18.0).abs() < 1e-9);
+    }
+
+    /// The reader pool and the writer are separate connections, so reads must
+    /// run while batches commit — never failing with SQLITE_BUSY or starving.
+    #[test]
+    fn reads_run_concurrently_with_writes() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let store = Arc::new(Store::open(&tmp_dir("concurrent").join("usage.db")).unwrap());
+        let batch: Vec<UsageEvent> = (0..200).map(|i| ev(&format!("w{i}"), None)).collect();
+
+        let reader_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            for chunk in batch.chunks(50) {
+                reader_store.insert_events(chunk).unwrap();
+            }
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut reads = 0;
+        while !writer.is_finished() {
+            let conn = store.read_conn();
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0))
+                .unwrap();
+            let _ = n;
+            reads += 1;
+            assert!(Instant::now() < deadline, "reads starved while writes ran");
+        }
+        writer.join().unwrap();
+        assert!(reads > 0, "no read completed during the writes");
+
+        let conn = store.read_conn();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n as usize, 200);
+    }
+
+    #[test]
+    fn rename_round_trip() {
+        let store = test_store();
+        // Rename raw model to custom name
+        store
+            .rename_model("deepseek-v4-flash:0731", "DeepSeek V4 Flash")
+            .unwrap();
+        let aliases = store.get_model_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].alias, "deepseek-v4-flash:0731");
+        assert_eq!(aliases[0].canonical, "DeepSeek V4 Flash");
+
+        // Renaming to a new display name updates the alias
+        store
+            .rename_model("deepseek-v4-flash:0731", "DeepSeek Flash")
+            .unwrap();
+        let aliases = store.get_model_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].canonical, "DeepSeek Flash");
+
+        // Renaming back to itself (raw name) removes the alias
+        store
+            .rename_model("deepseek-v4-flash:0731", "deepseek-v4-flash:0731")
+            .unwrap();
+        assert!(store.get_model_aliases().unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_raw_models_returns_distinct_models() {
+        let store = test_store();
+        let e1 = UsageEvent {
+            source: Source::Zcode,
+            source_event_id: "r1".into(),
+            ts: 1000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-4o".into()),
+            input_tokens: 100,
+            output_tokens: 100,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        let e2 = UsageEvent {
+            source: Source::Zcode,
+            source_event_id: "r2".into(),
+            ts: 2000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-4o-2024-08-06".into()),
+            input_tokens: 100,
+            output_tokens: 100,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        let e3 = UsageEvent {
+            source: Source::Zcode,
+            source_event_id: "r3".into(),
+            ts: 3000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some("gpt-4o".into()),
+            input_tokens: 100,
+            output_tokens: 100,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        let e4 = UsageEvent {
+            source: Source::Zcode,
+            source_event_id: "r4".into(),
+            ts: 4000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: None,
+            input_tokens: 100,
+            output_tokens: 100,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        store.insert_events(&[e1, e2, e3, e4]).unwrap();
+
+        let raw = store.get_raw_models().unwrap();
+        assert_eq!(raw, vec!["gpt-4o", "gpt-4o-2024-08-06"]);
+    }
+
+    #[test]
+    fn schema_creates_expected_indexes() {
+        let store = test_store();
+        let conn = store.read_conn();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_event' ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert!(names.contains(&"idx_usage_ts".to_string()));
+        assert!(names.contains(&"idx_usage_source_ts".to_string()));
+        assert!(names.contains(&"idx_usage_session".to_string()));
+        assert!(names.contains(&"idx_usage_model".to_string()));
+        assert!(names.contains(&"idx_usage_project".to_string()));
+
+        let session_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(session_sql.to_lowercase().contains("ts desc"));
+    }
+
+    #[test]
+    fn open_migrates_legacy_indexes() {
+        let dir = tmp_dir("legacy_idx");
+        let db_path = dir.join("usage.db");
+
+        // Manually create legacy schema with 2-column idx_usage_session and without model/project indexes
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE usage_event (
+                    id INTEGER PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    source_event_id TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    session_id TEXT,
+                    project TEXT,
+                    provider TEXT,
+                    model TEXT,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER,
+                    ttft_ms INTEGER,
+                    is_subagent INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL,
+                    UNIQUE(source, source_event_id)
+                );
+                CREATE INDEX idx_usage_ts ON usage_event(ts);
+                CREATE INDEX idx_usage_source_ts ON usage_event(source, ts);
+                CREATE INDEX idx_usage_session ON usage_event(source, session_id);",
+            )
+            .unwrap();
+        }
+
+        // Open with Store::open, which should run migrations
+        let store = Store::open(&db_path).unwrap();
+        let conn = store.read_conn();
+
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='usage_event' ORDER BY name")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert!(names.contains(&"idx_usage_model".to_string()));
+        assert!(names.contains(&"idx_usage_project".to_string()));
+        assert!(names.contains(&"idx_usage_session".to_string()));
+
+        let session_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_usage_session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(session_sql.to_lowercase().contains("ts desc"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_repo(name: &str, remote: Option<&str>) -> std::path::PathBuf {
+        let dir = tmp_dir(name);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let config = match remote {
+            Some(url) => format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {url}\n"),
+            None => "[core]\n\trepositoryformatversion = 0\n".to_string(),
+        };
+        std::fs::write(dir.join(".git/config"), config).unwrap();
+        dir
+    }
+
+    fn moved_path(name: &str) -> std::path::PathBuf {
+        let dir = crate::collectors::test_root().join(format!("tt-moved-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_moved_repository_follows_to_its_new_path() {
+        let store = test_store();
+        let repo = fake_repo("move", None);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let sub = repo.join("src").to_string_lossy().to_string();
+        let old = repo.to_string_lossy().to_string();
+
+        store.insert_events(&[ev("1", Some(&sub))]).unwrap();
+        assert_eq!(store.project_canonical(&sub), old);
+        store.set_project_color(&old, "#FF0000").unwrap();
+
+        // `mv` on one volume keeps the `.git` inode, which is the identity we kept.
+        let new_dir = moved_path("repo");
+        std::fs::rename(&repo, &new_dir).unwrap();
+        let new_dir = std::fs::canonicalize(&new_dir).unwrap();
+        let new = new_dir.to_string_lossy().to_string();
+        let new_sub = new_dir.join("src").to_string_lossy().to_string();
+
+        store.insert_events(&[ev("2", Some(&new_sub))]).unwrap();
+
+        // The project follows the live path, and its color comes with it.
+        assert_eq!(store.project_canonical(&new_sub), new);
+        assert_eq!(store.project_canonical(&old), new);
+        assert_eq!(
+            store.get_project_colors().unwrap(),
+            vec![ProjectColor { project: new.clone(), color: "#ff0000".into() }]
+        );
+        let links = store.get_project_auto_links(10).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].from_canonical.as_deref(), Some(old.as_str()));
+        assert_eq!(links[0].to_canonical, new);
+    }
+
+    #[test]
+    fn a_checkout_of_a_known_repository_joins_it_until_it_moves() {
+        let store = test_store();
+        let first = fake_repo("clone-a", Some("https://github.com/Intelios/Probe.git"));
+        let first_s = first.to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&first_s))]).unwrap();
+
+        // a second live checkout of the same remote is the same project
+        let second = fake_repo("clone-b", Some("git@github.com:Intelios/Probe.git"));
+        let second_s = second.to_string_lossy().to_string();
+        store.insert_events(&[ev("2", Some(&second_s))]).unwrap();
+        assert_eq!(store.project_canonical(&second_s), first_s);
+
+        // once the original is gone, a new checkout takes over the project's name
+        std::fs::remove_dir_all(&first).unwrap();
+        let third = fake_repo("clone-c", Some("ssh://git@github.com/Intelios/Probe"));
+        let third_s = third.to_string_lossy().to_string();
+        store.insert_events(&[ev("3", Some(&third_s))]).unwrap();
+        assert_eq!(store.project_canonical(&third_s), third_s);
+        assert_eq!(store.project_canonical(&first_s), third_s);
+        assert_eq!(store.project_canonical(&second_s), third_s);
+    }
+
+    #[test]
+    fn worktrees_fold_into_the_main_checkout_without_a_merge() {
+        let store = test_store();
+        let main = fake_repo("wt-main", Some("https://github.com/Intelios/Probe.git"));
+        let main_s = main.to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&main_s))]).unwrap();
+
+        let worktree = tmp_dir("wt-task");
+        let gitdir = main.join(".git/worktrees/task");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let worktree_s = worktree.to_string_lossy().to_string();
+
+        store.insert_events(&[ev("2", Some(&worktree_s))]).unwrap();
+        assert_eq!(store.project_canonical(&worktree_s), main_s);
+
+        // keeping one worktree separate pins that folder, and only that folder: the
+        // next worktree of the same repository still folds into the main checkout.
+        store
+            .unmerge_projects(std::slice::from_ref(&worktree_s))
+            .unwrap();
+        assert_eq!(store.project_canonical(&worktree_s), worktree_s);
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&worktree_s), worktree_s);
+
+        let other = tmp_dir("wt-other");
+        let other_gitdir = main.join(".git/worktrees/other");
+        std::fs::create_dir_all(&other_gitdir).unwrap();
+        std::fs::write(other_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            other.join(".git"),
+            format!("gitdir: {}\n", other_gitdir.display()),
+        )
+        .unwrap();
+        let other_s = other.to_string_lossy().to_string();
+        store.insert_events(&[ev("3", Some(&other_s))]).unwrap();
+        assert_eq!(store.project_canonical(&other_s), main_s);
+    }
+
+    #[test]
+    fn undo_restores_the_previous_grouping_and_pins_the_folder() {
+        let store = test_store();
+        let repo = fake_repo("undo", None);
+        let old = repo.to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&old))]).unwrap();
+        store.set_project_color(&old, "#00ff00").unwrap();
+
+        let new_dir = moved_path("undo");
+        std::fs::rename(&repo, &new_dir).unwrap();
+        let new_dir = std::fs::canonicalize(&new_dir).unwrap();
+        let new = new_dir.to_string_lossy().to_string();
+        store.insert_events(&[ev("2", Some(&new))]).unwrap();
+        assert_eq!(store.project_canonical(&old), new);
+
+        let links = store.get_project_auto_links(10).unwrap();
+        assert_eq!(store.undo_project_auto_links(links[0].id).unwrap(), 1);
+
+        // the old name is the project again, its color is back, and the folder that
+        // triggered the link is pinned so the next pass cannot re-link it.
+        assert_eq!(store.project_canonical(&old), old);
+        assert_eq!(store.project_canonical(&new), new);
+        assert_eq!(
+            store.get_project_colors().unwrap(),
+            vec![ProjectColor { project: old.clone(), color: "#00ff00".into() }]
+        );
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&new), new);
+        assert!(store.get_project_auto_links(10).unwrap()[0].undone);
+    }
+
+    #[test]
+    fn undo_splits_a_plain_identity_link_off_again() {
+        let store = test_store();
+        let first = fake_repo("undo-plain-a", Some("https://github.com/Intelios/Probe.git"));
+        let first_s = first.to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&first_s))]).unwrap();
+
+        let second = fake_repo("undo-plain-b", Some("https://github.com/Intelios/Probe.git"));
+        let second_s = second.to_string_lossy().to_string();
+        store.insert_events(&[ev("2", Some(&second_s))]).unwrap();
+        assert_eq!(store.project_canonical(&second_s), first_s);
+
+        let links = store.get_project_auto_links(10).unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].from_canonical.is_none());
+        store.undo_project_auto_links(links[0].id).unwrap();
+
+        // the checkout is its own project again, and stays that way on the next pass
+        assert_eq!(store.project_canonical(&second_s), second_s);
+        assert_eq!(store.project_canonical(&first_s), first_s);
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&second_s), second_s);
+    }
+
+    #[test]
+    fn ignore_rules_hide_folders_without_deleting_usage() {
+        let store = test_store();
+        let scr = fake_repo("scratch", None);
+        std::fs::create_dir_all(scr.join("logs")).unwrap();
+        let scr_s = scr.to_string_lossy().to_string();
+        let sub = scr.join("logs").to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&sub))]).unwrap();
+        assert_eq!(store.project_canonical(&sub), scr_s);
+
+        store.add_project_ignore(&format!("{scr_s}/")).unwrap();
+        assert_eq!(store.project_canonical(&sub), "unknown");
+        assert_eq!(store.project_canonical(&scr_s), "unknown");
+
+        store.remove_project_ignore(&format!("{scr_s}/")).unwrap();
+        assert_eq!(store.project_canonical(&sub), scr_s);
+    }
+
+    #[test]
+    fn deepseek_harness_own_folders_count_as_unknown() {
+        let store = test_store();
+        let default_workspace =
+            project_id::home_dir().join("Documents/deepseek-harness/default-workspace");
+        let folder_s = default_workspace.to_string_lossy().to_string();
+        store
+            .insert_events(&[ev("1", Some(&folder_s))])
+            .unwrap();
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&folder_s), "unknown");
+        // A folder the user chose is still a project of its own.
+        let chosen = project_id::home_dir().join("code/notes");
+        let chosen_s = chosen.to_string_lossy().to_string();
+        store.insert_events(&[ev("2", Some(&chosen_s))]).unwrap();
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&chosen_s), chosen_s);
+    }
+
+    #[test]
+    fn builtin_ignore_additions_reach_existing_installs_but_never_resurrect_deleted_rules() {
+        const DEEPSEEK: &str = "~/Documents/deepseek-harness/";
+        let dir = tmp_dir("ignore-upgrade");
+        let path = dir.join("usage.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store.ensure_project_aliases().unwrap();
+            assert!(store
+                .get_project_ignores()
+                .unwrap()
+                .iter()
+                .any(|r| r.prefix == DEEPSEEK && r.builtin));
+            store.remove_project_ignore(DEEPSEEK).unwrap();
+            store.remove_project_ignore("~/Documents/Codex/").unwrap();
+        }
+        // Put the database back in the state an install from before the rule had.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "DELETE FROM ingest_state WHERE source='project_ignore_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        store.ensure_project_aliases().unwrap();
+        let rules = store.get_project_ignores().unwrap();
+        assert!(
+            rules.iter().any(|r| r.prefix == DEEPSEEK && r.builtin),
+            "the added rule reaches an existing install"
+        );
+        assert!(
+            !rules.iter().any(|r| r.prefix == "~/Documents/Codex/"),
+            "a built-in the user deleted stays deleted"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_accepts_a_folded_folder_as_a_name() {
+        let store = test_store();
+        let repo = fake_repo("merge-alias", None);
+        let repo_s = repo.to_string_lossy().to_string();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let sub = repo.join("src").to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&sub))]).unwrap();
+
+        // a folded folder names its project: merging it merges the project it belongs to
+        let other = fake_repo("merge-other", None);
+        let other_s = other.to_string_lossy().to_string();
+        store.insert_events(&[ev("2", Some(&other_s))]).unwrap();
+        store.merge_projects(&[sub.clone(), other_s.clone()], &other_s).unwrap();
+        assert_eq!(store.project_canonical(&sub), other_s);
+        assert_eq!(store.project_canonical(&repo_s), other_s);
+        // one distinct project left: nothing to merge
+        assert!(store.merge_projects(&[sub, repo_s], "/elsewhere").is_err());
+    }
+
+    /// The stored rollup against one laid out afresh from the events.
+    fn assert_rollup_exact(store: &Store) {
+        use rusqlite::types::Value;
+        let conn = store.read_conn();
+        let read = |sql: &str| -> Vec<Vec<Value>> {
+            let mut st = conn.prepare(sql).unwrap();
+            let n = st.column_count();
+            st.query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i)).collect::<Result<Vec<_>, _>>())
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let stored = read("SELECT * FROM usage_rollup ORDER BY bucket");
+        let fresh = read(&format!(
+            "SELECT {key}, u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated,
+                    u.is_subagent, u.cost_usd IS NOT NULL, COUNT(*), SUM(u.input_tokens), SUM(u.output_tokens),
+                    SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(COALESCE(u.reasoning_tokens, 0)),
+                    TOTAL(u.cost_usd), MIN(u.ts), MAX(u.ts)
+             FROM usage_event u WHERE u.ts >= 0
+             GROUP BY u.ts / 3600000, u.source, u.model, u.project, u.session_id, u.estimated, u.is_subagent,
+                      u.cost_usd IS NOT NULL
+             ORDER BY 1",
+            key = rollup_key("u")
+        ));
+        assert_eq!(stored.len(), fresh.len(), "buckets: {stored:?} vs {fresh:?}");
+        for (s, f) in stored.iter().zip(&fresh) {
+            for (a, b) in s.iter().zip(f) {
+                match (a, b) {
+                    (Value::Real(a), Value::Real(b)) => assert!((a - b).abs() < 1e-9, "{s:?} vs {f:?}"),
+                    _ => assert_eq!(a, b, "{s:?} vs {f:?}"),
+                }
+            }
+        }
+    }
+
+    /// The triggers keep `usage_rollup` exact through every way an event can
+    /// change — new rows, a late count, a cost appearing or going, a move to
+    /// another hour, model, project or bucket, a delete — and through a reprice;
+    /// a rollup that drifted or belongs to another layout is laid out again.
+    #[test]
+    fn rollup_follows_every_write() {
+        let store = test_store();
+        let hour = 3_600_000;
+        let h0 = 1_700_000_000_000 / hour * hour;
+        let at = |id: &str, ts: i64, session: Option<&str>, model: Option<&str>| UsageEvent {
+            ts,
+            session_id: session.map(String::from),
+            model: model.map(String::from),
+            ..ev(id, Some("/p"))
+        };
+        store
+            .insert_events(&[
+                at("a", h0 + 10, Some("s1"), Some("gpt-5")),
+                at("b", h0 + 20, Some("s1"), Some("gpt-5")),
+                at("c", h0 + hour - 1, Some("s1"), Some("gpt-5")),
+                at("d", h0 + hour, Some("s1"), Some("gpt-5")),
+                at("e", h0 + 30, None, None),
+                // Before 1970: left to `usage_event`, never in hour 0.
+                at("f", -5, Some("s1"), Some("gpt-5")),
+            ])
+            .unwrap();
+        assert_rollup_exact(&store);
+        let buckets = |store: &Store| -> i64 {
+            store.read_conn().query_row("SELECT COUNT(*) FROM usage_rollup", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(buckets(&store), 3);
+
+        // A late-finalized count through ingest: the recount trigger.
+        let mut grown = at("b", h0 + 20, Some("s1"), Some("gpt-5"));
+        grown.output_tokens = 500;
+        assert_eq!(store.insert_events(&[grown]).unwrap(), 1);
+        assert_rollup_exact(&store);
+
+        for sql in [
+            // The bucket's first event leaves it: its span is read again.
+            "UPDATE usage_event SET ts = ts + 7200000 WHERE source_event_id = 'a'",
+            // And its last one goes.
+            "DELETE FROM usage_event WHERE source_event_id = 'c'",
+            "UPDATE usage_event SET model = 'gpt-5-mini' WHERE source_event_id = 'b'",
+            "UPDATE usage_event SET project = NULL WHERE source_event_id = 'd'",
+            "UPDATE usage_event SET cost_usd = 0.25 WHERE source_event_id IN ('d', 'e')",
+            "UPDATE usage_event SET cost_usd = NULL WHERE source_event_id = 'e'",
+            "UPDATE usage_event SET input_tokens = input_tokens + 3, cost_usd = 0.5 WHERE source_event_id = 'd'",
+            "UPDATE usage_event SET reasoning_tokens = 40 WHERE source_event_id = 'd'",
+            "UPDATE usage_event SET reasoning_tokens = NULL, output_tokens = 9 WHERE source_event_id = 'd'",
+            "UPDATE usage_event SET is_subagent = 1 WHERE source_event_id = 'b'",
+            // Into the rollup from before 1970 and back out.
+            "UPDATE usage_event SET ts = 5 WHERE source_event_id = 'f'",
+            "UPDATE usage_event SET ts = -5 WHERE source_event_id = 'f'",
+            "UPDATE usage_event SET estimated = 1 WHERE source_event_id = 'e'",
+            "DELETE FROM usage_event WHERE source_event_id = 'e'",
+        ] {
+            store.read_conn().execute(sql, []).unwrap();
+            assert_rollup_exact(&store);
+        }
+
+        // A reprice lays the table out again and leaves the triggers working.
+        store.reprice_all().unwrap();
+        assert_rollup_exact(&store);
+        store.insert_events(&[at("g", h0 + 5 * hour, Some("s2"), Some("gpt-5"))]).unwrap();
+        assert_rollup_exact(&store);
+
+        // Drift is caught on open; so is a rollup of another layout.
+        store.writer().execute("UPDATE usage_rollup SET n = n + 1", []).unwrap();
+        ensure_rollup(&store.writer()).unwrap();
+        assert_rollup_exact(&store);
+        drop_rollup_triggers(&store.writer()).unwrap();
+        store.writer().execute("DELETE FROM usage_rollup", []).unwrap();
+        ensure_rollup(&store.writer()).unwrap();
+        assert_rollup_exact(&store);
+        store.insert_events(&[at("h", h0 + 6 * hour, Some("s2"), Some("gpt-5"))]).unwrap();
+        assert_rollup_exact(&store);
+    }
+}

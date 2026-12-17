@@ -1,6 +1,6 @@
-# TokenTrail — Workspace Instructions
+# TokenTrail 2 — Workspace Instructions
 
-TokenTrail is a Tauri desktop app that aggregates AI usage across local tools (ZCode, Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Devin CLI, DeepSeek Harness, Vibe, WackChatter) and shows it in a SvelteKit + ECharts dashboard.
+TokenTrail is a desktop app that aggregates AI usage across local tools (ZCode, Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Devin CLI, DeepSeek Harness, Vibe, WackChatter, WackCode). **TokenTrail 2** (this branch, `tokentrail2`) is a ground-up native rebuild: pure Rust, with a GPU-rendered UI in [Rune](https://github.com/anomalyco/rune) in the **void** design. TokenTrail 1 (Tauri + SvelteKit) lives on `tokentrail-1-legacy`; `master` stays on TT1 until TT2 ships.
 
 Vibe note: `vibe.rs` reads Mistral Vibe 3's `~/.vibe/logs/session/unified/<session-id>/journal/*.jsonl` and metadata read-only. Every reply occurs twice (`action_result` and `core_input`); only `core_input` → `completion_succeeded` is a call, with stable `(session_id, action_id)` identity and the input's deterministic epoch-ms clock. Input includes cache reads/writes, output includes reasoning: subtract caches from input and never add reasoning to output. Runtime snapshots supply historical cwd/model pins; `session_relocated` records change them inside a segment. Subagents have their own session and parent id. Re-read changed sessions as units to preserve cross-segment context. Vibe retains only two journal segments, so calls pruned before collection cannot be reconstructed honestly; legacy summary-only logs and cumulative projection totals are deliberately not counted as requests.
 
@@ -16,73 +16,79 @@ DeepSeek Harness note: its collector reads `~/.dsh/sessions/<encoded-cwd>/<sessi
 
 ## Repository layout
 
-- `src/` — SvelteKit frontend (TypeScript, Svelte 5 runes, `echarts`).
-- `src-tauri/` — Rust backend.
-  - `src-tauri/src/collectors/` — one file per harness that reads harness-owned files/SQLite read-only and normalizes rows into `UsageEvent`s.
-  - `src-tauri/src/store.rs` — TokenTrail's own SQLite (`usage.db`) in `app_data_dir`.
-  - `src-tauri/src/project_id.rs` — path/identity inspection for projects: `file://`/`%XX` normalisation, git remote parsing, linked worktree vs submodule vs plain repo, `.git` inode identity and ignore-rule matching.
-  - `src-tauri/src/aggregate.rs` — queries that power the UI.
-  - `src-tauri/src/commands.rs` — Tauri command handlers.
-  - `src-tauri/src/pricing.rs` — bundled list-price lookup table from `pricing/pricing.json`.
-  - `src-tauri/src/models.rs` — `UsageEvent`, `Source` enum, shared types.
-  - `src-tauri/fixtures/` — sample JSONL files used by tests.
-- `static/` — favicon and logos.
+- `crates/core/` — `tokentrail-core` (`tt_core`): the data layer, lifted from TT1's `src-tauri/src` with no UI and no async runtime. Every function blocks; callers run them off the UI thread.
+  - `collectors/` — one file per harness that reads harness-owned files/SQLite read-only and normalizes rows into `UsageEvent`s.
+  - `store.rs` — TokenTrail's own SQLite: one writer plus at most two pooled readers, WAL, bounded page cache and WAL size.
+  - `tt1_import.rs` — finding TT1's `usage.db`, the first-launch copy (SQLite online backup API) and the idempotent `merge_from_tt1`.
+  - `pages/` — one query per screen returning a `PartialEq` snapshot (`pages/overview.rs` → `OverviewPage`).
+  - `aggregate.rs` — TT1's query library (rollup readers, alias/hidden/project resolution, standings); pages build on it.
+  - `project_id.rs` — path/identity inspection for projects: `file://`/`%XX` normalisation, git remote parsing, linked worktree vs submodule vs plain repo, `.git` inode identity and ignore-rule matching.
+  - `pricing.rs` + `pricing/pricing.json` — bundled list prices; `families.rs` — model → maker family.
+  - `wackchatter.rs` — WackChatter Stats (libraries, characters, portraits, handoff identity check).
+  - `export.rs` — full-history CSV/JSON export.
+  - `models.rs` — `UsageEvent`, `Source` enum, shared types. `fixtures/` — sample harness files for tests.
+- `crates/app/` — `tokentrail`, the Rune binary.
+  - `main.rs` — `AppSpec`, fonts, headless scenes; `service.rs` — the sync thread; `state.rs` — `State` and `poll`.
+  - `theme.rs` — void tokens, type scale, glows, brand colours; `format.rs` — number/date formatting.
+  - `shell.rs` — header, nav; `pages/` — one view per screen; `widgets/` — glow chart, bars, ring, week grid.
+  - `fixture.rs` — deterministic data for headless snapshots, plus the `live` scene that reads the dev database.
+  - `assets/fonts/` — Geist and Geist Mono (SIL OFL 1.1, `OFL.txt`); `assets/icons/` — app icons.
+- `design/void/` — the approved void mockups (`*.dc.html`, served with `python3 -I -m http.server` from that folder). Pages are ported from these.
+- `docs/` — the WackChatter, WackCode and Vibe integration contracts.
 
-## Build / dev / check commands
-
-Use `bun` for the frontend:
-
-```bash
-bun install
-bun run dev        # Vite dev server on localhost:1420
-bun run build      # static SPA into build/
-bun run check      # svelte-check + svelte-kit sync
-```
-
-Use `cargo` for the Tauri backend:
+## Build / run / check
 
 ```bash
-cd src-tauri
-cargo build
-cargo test
-cargo clippy
+cargo test -p tokentrail-core          # the data layer (TT1's whole suite plus TT2's)
+cargo test -p tokentrail               # headless UI tests (Rune Runtime)
+cargo run -p tokentrail                # the app, on tokentrail2-dev.db
+cargo run -p tokentrail -- --merge-tt1 # merge TT1's history again on this launch
+cargo clippy --workspace
 ```
 
-The Tauri CLI is driven via `bun run tauri -- <cmd>`:
+Headless snapshots (debug builds; these never start the sync service):
 
 ```bash
-bun run tauri dev    # build frontend + launch desktop app
-bun run tauri build  # production build
+cargo run -p tokentrail -- --list-scenes
+cargo run -p tokentrail -- --snap /tmp/overview.png --scene overview --settle --size 1240x820
+cargo run -p tokentrail -- --snap /tmp/live.png --scene live --settle   # real data, read-only
 ```
+
+`rust-toolchain.toml` pins the toolchain to Rune's (`1.99.1`); bump both together. Rune is pre-release and pinned to one `dev` rev in the workspace `Cargo.toml` (`rune` and `rune-kit` must share URL and rev). To bump: read `git show <rev>:Cargo.toml` upstream, update both lines, `cargo update -p rune`, build, run every test and re-check the headless snapshots.
+
+## Data and files
+
+- TT2's database is `<data dir>/TokenTrail/tokentrail2.db` (`tokentrail2-dev.db` in debug builds; `TOKENTRAIL_DB` overrides the path). TT1's `usage.db` sits beside it and is **never written**: opened read-only, it is both the import source and a standing backup.
+- First launch with no TT2 database copies TT1's whole database (events, cursors, aliases, hidden models, project rows, WackChatter provenance) and runs TT2's migrations on the copy. `merge_from_tt1` afterwards only adds events TT2 lacks: it never overwrites a TT2 row and never copies TT1's read cursors.
+- No loose backups: TT1 left a full-size `.bak` before its accounting migration; TT2's migrations rely on transactions instead.
+- The WAL is checkpointed (`TRUNCATE`) after every sync pass that wrote, and `journal_size_limit` caps what a big transaction leaves behind.
 
 ## Architecture rules
 
-- **Frontend is a static SPA.** `adapter-static` with `fallback: "index.html"`; `src/routes/+layout.ts` sets `ssr = false`. Do not introduce server-side rendering or server routes.
-- **Frontend never reads harness files directly.** All data comes from Tauri commands exposed through `src/lib/api.ts`. Add new commands in `commands.rs` and immediately expose them in `api.ts`.
+- **The UI thread never touches SQLite.** `service.rs` owns every write on its own thread: open/import, TT1's startup repairs (`reprice_all`, `ensure_project_aliases`, merge), then `collectors::sync_all` every 30 s. Page snapshots are computed by `rune::Latest` on Rune's worker pool over a shared `Arc<Store>`.
+- **A refresh never reloads the page.** `poll` asks for the snapshot keyed by `(range, generation)` with `request_if_changed`, and `state::land` swaps it in only when it differs (`PartialEq`). An identical snapshot keeps the same `Arc`, commits nothing and draws nothing. The previous snapshot stays on screen until the new one lands; there is no loading state after the first. Hover and tooltip state live apart from the data and survive refreshes. Latest-wins means an answer for an older range or generation can never land over a newer one. Keep all of this for every new page: add its snapshot to `pages/`, its query to `State`, and its landing to `poll`.
+- **`Shared::generation` only moves when stored data changed.** It follows `Store::generation()`, which the upsert's `WHERE … IS NOT …` guard keeps still on identical re-reads. Collectors re-read overlapping windows on purpose, so keep that guard on any new write path.
+- **Zero work at rest.** `poll` returns true only when something visible changed; the idle window draws nothing (0 % CPU between syncs). Don't add timers or animations that keep frames running.
 - **Backend never writes to harness files/databases.** All collectors open external databases read-only (`store::open_readonly`) and read log files with `read_tail`. TokenTrail's own database is the only writable store.
 - **Event identity is (source, source_event_id).** New collectors must provide stable IDs so re-ingestion is idempotent; the store upserts on conflict.
 - **An estimated count is not a measured one.** `usage_event.estimated` marks tokens the reporting app worked out itself because the provider reported none. Only WackChatter ever sets it. Never merge the two in a figure that reads as measured, and never derive a cost from an estimated row.
-- **Model strings are normalized before pricing lookup.** Use the same logic in both Rust (`pricing::normalize_model`) and TypeScript (`format.ts` source names). Do not duplicate pricing math on the frontend.
 - **Thread / subagent handling matters.** Claude Code flags `subagents/` paths and `isSidechain`; Codex uses `thread_source == "subagent"`. Keep subagent detection with the collector that knows the harness schema.
+- **Model strings are normalized before pricing lookup** (`pricing::normalize_model`); families come from `families::family_for`. The UI never prices anything.
+
+## UI: the void design
+
+- OLED black ground, no hard lines anywhere: edges fade (`mask_linear`), bars are gradients, tooltips are frosted (`backdrop_blur`), glows are `drop_shadow` (`theme::glow`). Lowercase nav; the active word lights up with a glowing bar springing in under it (`shell::nav_word`, which keeps its padding constant so neighbours never move).
+- Geist for UI and numerals, Geist Mono for figures, via `AppSpec::fonts`; the type scale lives in `theme.rs`.
+- Brand-locked maker colours at full strength: `theme::source_color` for harnesses, `theme::family_stops` for model families (Gemini's sweep; ink brands like Grok inverted for black). Never invent per-model pastel shades.
+- Every element that persists across refreshes has a stable `.key()`, so Rune retargets springs instead of remounting. Numbers roll with `rune_kit::RollingText`; Reduce Motion is handled by Rune.
+- User preferences from design reviews: label cost "est." only, no note bands or explanatory footers, no pill chips/badges (small drawn glyphs instead), no period-over-period arrows, ranges default to "all", no input/output column, lists must scroll/sort/search at real scale, stats spread across the full width, screens about one window tall.
+- Check UI changes with headless snapshots against `design/void/` before running the app.
 
 ## Coding conventions
 
-- TypeScript: strict, `type: "module"`, Svelte 5 runes (`$state`, `$derived`, `$effect`, `$props`).
-- Rust: `?`/`.map_err(|e| format!("...: {e}"))` for command errors; `Result<..., String>` to Tauri.
+- Rust: `?`/`.map_err(|e| format!("...: {e}"))` for errors that reach the UI as `String`.
 - Rust formatting is in i64/i64 optionals; reasoning tokens are never included in "total tokens" — see `aggregate.rs` constant `TOKENS`.
 - **Token buckets are normalized at the collector boundary (accounting v1).** `input_tokens` is non-cached input only (never includes cache read or write, however the harness shapes its usage); `output_tokens` always includes output-billable reasoning/thinking, with `reasoning_tokens` the informational subset inside it; `cache_write_tokens` is the whole cache write, with `cache_write_1h_tokens` the 1-hour-TTL subset inside it (nullable — NULL means the split was never recorded, and pricing then treats the write as 5-minute). Collectors that read inclusive-input harnesses (Codex, ZCode, Gemini) subtract at ingest; a one-time `accounting_version` migration in `store.rs` normalized pre-fix history the same way. Event identity is always built from raw provider values, never normalized counts, so re-ingestion after a normalization change upserts in place.
-- Frontend styling uses the **Marathon · Bone** design system defined in `src/app.css`: bone ground (`--bone`), 2px near-black rules (`--ink`), zero border-radius, block accent fills (`--org`, `--cyn`, `--acd`, `--mag`, `--vio`, `--blu`). Typography: Anton for display numerals, Inter Tight for UI text, IBM Plex Mono for data (bundled via `@fontsource/*`, imported in `+layout.svelte`). Shared color palette / tokens are in CSS variables; do not introduce new CSS-in-JS libraries.
-- ECharts options build on the shared fragments in `src/lib/chartTheme.ts` (tooltip, axis, animation, stacked-band and donut helpers). Count-up numerals use `src/lib/AnimatedNumber.svelte`, inline sparklines `src/lib/Spark.svelte`. Entrance motion is CSS-only (`.up`, `.gw` keyframes in `app.css`) and must respect `prefers-reduced-motion`.
-- Imports use SvelteKit aliases: `$lib/...` for shared code. No custom path aliases beyond that.
-
-## Communication between layers
-
-- **Commands never run on the main thread.** A plain `#[tauri::command] fn` runs on the main thread, which paints the window, so a query there freezes scrolling and animation and serialises every other invoke behind it. Anything that touches the store, the sync lock or the filesystem is an `async fn` that runs its body through `blocking()` in `commands.rs` (Tauri's blocking pool). Only trivial reads like `get_sync_passes` stay synchronous.
-- Rust emits `sync-done` after each background sync with a `SyncDone { changed, stats }` payload. `changed` comes from `Store::generation()`, which only moves when ingest really changed something: the `usage_event` upsert has a `WHERE … IS NOT …` guard so an identical re-read is a no-op and counts zero in `processed`. Collectors re-read overlapping windows on purpose, so keep that guard on any new write path.
-- `+layout.svelte` listens via `@tauri-apps/api/event` and dispatches `window.dispatchEvent(new CustomEvent('tt-sync'))` only when `changed` is true. The first pass can finish before the listener exists, so after subscribing the layout asks `get_sync_passes` (incremented before the emit) and refreshes once if it missed one.
-- Every route that needs live data listens for `tt-sync` and calls `load()` again. Load once on mount from either a `$effect` or `onMount`, never both.
-- Commands run in parallel, so responses can arrive out of order. Every `load()` takes a ticket (`const seq = ++loadSeq`) and writes state only while `seq === loadSeq`; otherwise a slow request for the previous model, range or pre-merge state overwrites the current one.
-- Do not add a global Svelte store unless you are adding cross-route state; the event-based refresh is the current pattern.
 
 ## Data / schema gotchas
 
@@ -96,13 +102,13 @@ bun run tauri build  # production build
 - **A project follows its live path, but only on evidence.** When identity matches a canonical whose folder no longer exists and the observed repository root does, `repoint_project` moves the canonical to the live root (history, colour, stack and `project_identity` rows follow, the old path keeps an alias so `/projects/<old>` still resolves). A missing path alone never re-links anything — an unplugged drive is not a moved project.
 - **Stickiness is absolute.** A folder with a recorded row is never re-decided: that is what keeps "Keep separate" and manual merges intact, and it is why a dead canonical only repoints when a *new* folder carries the identity. `merge_projects` accepts folder aliases as names (each is resolved through `project_canonical` first). `unmerge_projects` pins the folder with a self-mapping and only lets a folder that *is* a repository's main checkout claim that repository's remote identity, so a pinned worktree does not capture the next worktree of the same repo.
 - **Automatic links are logged and undoable.** `project_auto_link` stores the reason (`remote` / `inode` / `worktree`) and a JSON snapshot of the affected `project_alias` / `project_color` / `project_stack` rows; `undo_project_auto_links` restores that snapshot, pins the folder and marks the entries undone (newest first, pruned to 200). Guesswork never lands here — `aggregate::project_suggestions` offers three kinds and Settings applies them only on click: `same_name` (a moved folder), `inside` (a dead folder under a live project) and `subfolder` (a live folder inside a live project that never folded because that project is not a repository). A live project that contains several other live projects is treated as a container and never offered as an `inside` target.
-- **Ignored paths count as Unknown, never disappear.** `project_ignore` is seeded once (watermark `project_ignore_seeded`) with `~`, temp dirs, `~/Library/Application Support/`, the ZCode and Codex sandboxes; a rule ending in `/` covers a subtree, one without covers exactly that path. Adding or removing a rule rewrites the recorded folders it covers; totals, `export_data` and the `unknown` bucket are untouched. `aggregate.rs` excludes the canonical `unknown` from achievements and Wrapped's top project.
+- **Ignored paths count as Unknown, never disappear.** `project_ignore` is seeded once (watermark `project_ignore_seeded`) with `~`, temp dirs, `~/Library/Application Support/`, the ZCode and Codex sandboxes; a rule ending in `/` covers a subtree, one without covers exactly that path. Adding or removing a rule rewrites the recorded folders it covers; totals, `export::export_rows` and the `unknown` bucket are untouched. `aggregate.rs` excludes the canonical `unknown` from achievements and Wrapped's top project.
 - **Floating names have dated prices.** A `pricing.json` family can carry `history: [{ "until": "YYYY-MM-DD", "rates": {…} }]`, and `cost_for` takes the event's `ts`. When a floating name's price changes, move the old `rates` into `history` with `until` set to the release date instead of overwriting them; the fingerprint change then reprices history correctly. Price dates are bundled provider facts and separate from the user's display-name cutovers.
-- User-hidden models live in the `hidden_model` table (display names); every aggregate query in `aggregate.rs` excludes them via the `NOT_HIDDEN` fragment. Hiding never touches event data; `export_data` is unfiltered. `NOT_HIDDEN` runs once per event, so it puts an uncorrelated `IN` list in front of its per-time correlated check; keep that shape.
+- User-hidden models live in the `hidden_model` table (display names); every aggregate query in `aggregate.rs` excludes them via the `NOT_HIDDEN` fragment. Hiding never touches event data; `export::export_rows` is unfiltered. `NOT_HIDDEN` runs once per event, so it puts an uncorrelated `IN` list in front of its per-time correlated check; keep that shape.
 - **Queries about one model, family or project narrow before they filter.** Each has an exact display-name test (`SHOWS_AS_1`/`SHOWS_AS_2`, `family_shows_as`, `PROJECT = ?n`) and a narrowing that may only skip rows that cannot match (`model_rows`, `family_rows`, `project_rows`: a raw-name or raw-folder `IN` list). Over the rollup the narrowing goes inside `usage_rows_where` and the exact test outside; over `usage_event` they sit side by side (`MODEL_IS_1`/`MODEL_IS_2`), so SQLite walks `idx_usage_model`/`idx_usage_project`. The model forms add `OR model IS NULL` because NULL models show as `unknown`. Family parameters are numbered (`holes`), never bare `?`: the narrowing repeats in every branch of `usage_rows_where`, and bare `?` binds by position in the text.
 - **`daily_standings` is memoised on the `Store`** (`store.standings`), keyed by `standings_key`: the ingest generation, row count, newest id, alias segments and hidden names. Big-6, the leaderboard, the podium, both champion badges, family member lists and the overview's active days all read it instead of scanning every event. If it ever reads another table, add that table to the key. Fetch it before `store.read_conn()`: an in-memory store's only connection is the writer behind a mutex, and taking it twice on one thread deadlocks.
-- **Aggregates read the hourly rollup, not every event.** `usage_rollup` (`store.rs`) is `usage_event` summed per UTC hour × source × raw model × raw project × session × `estimated` × `is_subagent` × priced (`cost_usd IS NOT NULL`), with a reasoning-token sum beside the four token columns — a few thousand rows where there are hundreds of thousands of events. Triggers on `usage_event` keep it exact through every write path, so ingest code never touches it; `ensure_rollup` lays it out again when no triggers of the current `ROLLUP_VERSION` exist or its event count disagrees, and `reprice_all` drops the triggers and rebuilds instead of firing one per row. It is derived, so it lives outside `SCHEMA`: change the table or a trigger and bump `ROLLUP_VERSION`. Queries read it as `FROM {usage_rows(Some("?1"))} u` (`None` for all time; `usage_rows_where` with a narrowing for one model, family or project) in place of `usage_event u … u.ts >= ?1`. A row stands for `u.n` events, so `COUNT(*)` is `SUM(u.n)`, `MIN(ts)`/`MAX(ts)` are `MIN(u.min_ts)`/`MAX(u.max_ts)`, and a per-event count (`THEN 1`) is `THEN u.n`. Its `ts` is its first event's: enough for UTC `date()`/`strftime('%H')`, the alias join and `NOT_HIDDEN`, and buckets that straddle a mid-hour alias cutover, the window's partial first hour and pre-1970 rows come from `usage_event` (`usage_rows_read_as_events`, `narrowed_rows_read_as_events` and `rollup_follows_every_write` pin it). Achievement milestones need the call that crossed a tier, so `milestone_achievements` sums by hour and reads only the crossing hour's events in order. Anything that needs another column — purpose, mode, outcome, timing, provider (the WackCode page, the comparison's speed figures, call timelines) — stays on `usage_event`; a new column a query needs goes into the rollup's key or sums, not around it. Days and hours are UTC on purpose; a local-time grouping would split hour buckets in half-hour time zones.
-- Cost is an **API-equivalent estimate** from bundled list prices, not actual subscription spend. Mention this whenever UI text touches cost.
+- **Aggregates read the hourly rollup, not every event.** `usage_rollup` (`store.rs`) is `usage_event` summed per UTC hour × source × raw model × raw project × session × `estimated` × `is_subagent` × priced (`cost_usd IS NOT NULL`), with a reasoning-token sum beside the four token columns — a few thousand rows where there are hundreds of thousands of events. Triggers on `usage_event` keep it exact through every write path, so ingest code never touches it; `ensure_rollup` lays it out again when no triggers of the current `ROLLUP_VERSION` exist or its event count disagrees, and `reprice_all` drops the triggers and rebuilds instead of firing one per row. It is derived, so it lives outside `SCHEMA`: change the table or a trigger and bump `ROLLUP_VERSION`. Queries read it as `FROM {usage_rows(Some("?1"))} u` (`None` for all time; `usage_rows_where` with a narrowing for one model, family or project) in place of `usage_event u … u.ts >= ?1`. A row stands for `u.n` events, so `COUNT(*)` is `SUM(u.n)`, `MIN(ts)`/`MAX(ts)` are `MIN(u.min_ts)`/`MAX(u.max_ts)`, and a per-event count (`THEN 1`) is `THEN u.n`. Its `ts` is its first event's: enough for UTC `date()`/`strftime('%H')`, the alias join and `NOT_HIDDEN`, and buckets that straddle a mid-hour alias cutover, the window's partial first hour and pre-1970 rows come from `usage_event` (`usage_rows_read_as_events`, `narrowed_rows_read_as_events` and `rollup_follows_every_write` pin it). Achievement milestones need the call that crossed a tier, so `milestone_achievements` sums by hour and reads only the crossing hour's events in order. Anything that needs another column — purpose, mode, outcome, timing, provider (the WackCode page, the comparison's speed figures, call timelines) — stays on `usage_event`; a new column a query needs goes into the rollup's key or sums, not around it. Days and hours are UTC on purpose; a local-time grouping would split hour buckets in half-hour time zones. The one exception is the overview's "when you work" grid (`pages/overview.rs`), which shifts each whole rollup hour to local wall-clock time with `jiff` (DST-correct per bucket; half-hour zones land on the hour).
+- Cost is an **API-equivalent estimate** from bundled list prices, not actual subscription spend. In the UI, label it "est." and nothing longer: no disclaimers or note bands.
 - `pricing.json` lists exact models and prefix-ordered families. If you add a new model family, add an entry with a longer-specific prefix *before* catch-all prefixes.
 - **Read cursors are per source *and* per thing-being-read.** `wackchatter.rs` keys its watermark on the library's `.wackchatter` marker `created`, because a machine can hold more than one WackChatter library and the pointer names whichever booted last. A cursor shared across them hides the older library's history permanently — nothing in a skipped library is ever modified later than a cursor that has already passed it. Any future collector whose target can be swapped underneath it has the same trap.
 - **A cursor must advance by the column its query filters on.** `wackchatter.rs` filters `chats.modified` and so advances on `chats.modified`, not on the event timestamp it just parsed. They are different clocks — `gen_finished` is when the provider stopped writing, `modified` is when the chat was next saved — and they only look interchangeable while they happen to be seconds apart.
@@ -110,35 +116,30 @@ bun run tauri build  # production build
 - Schema changes need **both** an edit to the `SCHEMA` string in `store.rs` and an idempotent `ALTER TABLE` in `Store::open` — `CREATE TABLE IF NOT EXISTS` leaves an existing database untouched. `estimated` is the worked example.
 - Costs are stored per event at ingest time (`store.rs`), so changing `pricing.json` alone never updates history. Startup compares `pricing::pricing_fingerprint()` against the `pricing_fingerprint` watermark and runs `store::reprice_all()` when the embedded table changed. Thinking tokens are billed at the output rate for Antigravity only; other collectors' reported output already includes thinking.
 
-## Tauri configuration
-
-- `src-tauri/tauri.conf.json`: devUrl `http://localhost:1420`, frontendDist `../build`.
-- Default capability is `core:default` + `opener:default`; any new plugin permission must be added there.
-- The app window default size is 1240×820 with a 940×640 minimum.
-
 ## Tests
 
-- Rust tests live in `#[cfg(test)]` blocks inside each collector/aggregate/pricing file.
-- Run focused tests per module: `cargo test codex`, `cargo test zcode`, etc.
-- Frontend has no test runner configured yet; verify with `bun run check` and manual `bun run dev` + `bun run tauri dev`.
+- Rust tests live in `#[cfg(test)]` blocks beside the code. Focused runs: `cargo test -p tokentrail-core codex`, `… tt1_import`, `… pages`.
+- UI behaviour is tested headlessly with `rune::Runtime` in `crates/app/src/main.rs` (pointer, frames, `state::land`).
+- CI (`.github/workflows/ci.yml`) runs both suites and builds the app on macOS and Windows for pushes to `tokentrail2`.
 
 ## Files to read before changing sensitive areas
 
-- New harness source → read an existing collector (`claude_code.rs` is the most complete JSONL example; `wackchatter.rs` if the source needs both a log and a database) and `models.rs`. Adding a source means touching `models.rs` (enum + all three arms), `collectors/mod.rs` (the `runs` vec **and** `source_status`), `src/lib/format.ts` (`SOURCE_COLORS` / `SOURCE_LABEL`), `src/routes/+page.svelte` (`SOURCE_ORDER`) and the `?mock` fixture in `src/app.html`.
-- New aggregate metric → read `aggregate.rs` and mirror types in both `commands.rs` and `src/lib/api.ts`.
-- New UI route/page → read `src/routes/+layout.svelte` and `src/app.css` first.
-- Pricing model support → read `src-tauri/src/pricing.rs` and `src-tauri/pricing/pricing.json`.
+- New harness source → read an existing collector (`claude_code.rs` is the most complete JSONL example; `wackchatter.rs` if the source needs both a log and a database) and `models.rs`. Adding a source means touching `models.rs` (enum + all three arms), `collectors/mod.rs` (the `runs` vec **and** `source_status`), and `theme.rs` (`source_color` / `source_label`) in the app.
+- New page → read `state.rs`, `pages/overview.rs` (core and app), `shell.rs` and the page's mockup in `design/void/`.
+- New aggregate → read `aggregate.rs`; page snapshots go in `crates/core/src/pages/`.
+- Pricing model support → read `crates/core/src/pricing.rs` and `crates/core/pricing/pricing.json`.
 
 ## WackChatter Stats ownership
 
-TokenTrail owns the WackChatter Stats destination. `src-tauri/src/wackchatter.rs` queries
+TokenTrail owns the WackChatter Stats destination. `crates/core/src/wackchatter.rs` queries
 libraries read-only and returns typed statistics, never transcript bodies. Library
 inventories are all-time and unfiltered; usage analytics honor aliases/hidden models.
 Character Stats separate direct chats from per-speaker group participation. Portraits
-are decoded/re-encoded to strip embedded card metadata before IPC.
+are decoded/re-encoded to strip embedded card metadata before they reach the UI.
 
 `wackchatter_provenance` protects measured/ledger data from weaker transcript imports;
 `wackchatter_membership` separates generation identity from library/chat membership.
 Keep both sides of the contract in `docs/wackchatter-integration.md` in sync with
 WackChatter. Local handoffs must validate library identity and cannot create chats.
-Calendar and protocol regression tests run with `bun test tests`.
+TT1's calendar and navigation regression tests were TypeScript (`tests/` on the
+`tokentrail-1-legacy` branch); port them to Rust with the WackChatter page.

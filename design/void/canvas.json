@@ -1,0 +1,306 @@
+{
+  "artboards": [
+    {
+      "file": "Main.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1070,
+      "title": "01 · void — your idea (OLED, lowercase, no lines)",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    {
+      "file": "Console.dc.html",
+      "x": 1360,
+      "y": 0,
+      "w": 1280,
+      "h": 1300,
+      "title": "02 · console — dense, keyboard-first tool",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    {
+      "file": "Trail.dc.html",
+      "x": 0,
+      "y": 1420,
+      "w": 1280,
+      "h": 1590,
+      "title": "03 · trail — timeline & daily journal",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    {
+      "file": "Ink.dc.html",
+      "x": 1360,
+      "y": 1420,
+      "w": 1280,
+      "h": 1000,
+      "title": "04 · ink — Marathon after dark",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    {
+      "file": "ModelsIndex.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 820,
+      "title": "A · index — ranked list + detail side by side",
+      "expand": "fill",
+      "page": "models",
+      "is_interactive": true
+    },
+    {
+      "file": "ModelsField.dc.html",
+      "x": 1360,
+      "y": 0,
+      "w": 1280,
+      "h": 860,
+      "title": "B · field — every model as a light, price against use",
+      "expand": "fill",
+      "page": "models",
+      "is_interactive": true
+    },
+    {
+      "file": "ModelsFocus.dc.html",
+      "x": 2720,
+      "y": 0,
+      "w": 1280,
+      "h": 840,
+      "title": "C · focus — one model, full screen, switch along the top",
+      "expand": "fill",
+      "page": "models",
+      "is_interactive": true
+    },
+    {
+      "file": "ModelsPort.dc.html",
+      "x": 0,
+      "y": 980,
+      "w": 1280,
+      "h": 1110,
+      "title": "D · your models page in void",
+      "expand": "fill",
+      "page": "models",
+      "is_interactive": true
+    },
+    {
+      "file": "ModelCard.dc.html",
+      "x": 1360,
+      "y": 980,
+      "w": 1280,
+      "h": 1440,
+      "title": "E · model card (pick the model in Tweaks)",
+      "expand": "fill",
+      "page": "models",
+      "is_interactive": true
+    },
+    {
+      "file": "Trends.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1600,
+      "title": "trends — big 6 seats, share over time, by month",
+      "expand": "fill",
+      "page": "trends",
+      "is_interactive": true
+    },
+    {
+      "file": "Projects.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1290,
+      "title": "projects — your TT1 page in void",
+      "expand": "fill",
+      "page": "projects",
+      "is_interactive": true
+    },
+    {
+      "file": "ProjectCard.dc.html",
+      "x": 1360,
+      "y": 0,
+      "w": 1280,
+      "h": 1660,
+      "title": "project card (pick the project in Tweaks)",
+      "expand": "fill",
+      "page": "projects",
+      "is_interactive": true
+    },
+    {
+      "file": "Activity.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1270,
+      "title": "activity — peak days + personal records",
+      "expand": "fill",
+      "page": "activity",
+      "is_interactive": true
+    },
+    {
+      "file": "WackCode.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1640,
+      "title": "wackcode — your TT1 page in void",
+      "expand": "fill",
+      "page": "wackcode",
+      "is_interactive": true
+    },
+    {
+      "file": "WackChatter.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 2120,
+      "title": "wackchatter — library and usage as one page",
+      "expand": "fill",
+      "page": "wackchatter",
+      "is_interactive": true
+    },
+    {
+      "file": "Families.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1280,
+      "h": 1430,
+      "title": "families — share by family and each family's line of models",
+      "expand": "fill",
+      "page": "families",
+      "is_interactive": true
+    },
+    {
+      "file": "FamilyCard.dc.html",
+      "x": 1360,
+      "y": 0,
+      "w": 1280,
+      "h": 1760,
+      "title": "family card (pick the family in Tweaks)",
+      "expand": "fill",
+      "page": "families",
+      "is_interactive": true
+    }
+  ],
+  "annotations": [
+    {
+      "id": "title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 2640,
+      "text": "TokenTrail 2 — four UI directions",
+      "kind": "title1"
+    },
+    {
+      "id": "models_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 4000,
+      "text": "void · models",
+      "kind": "title1",
+      "page": "models"
+    },
+    {
+      "id": "trends_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 1280,
+      "text": "void · trends",
+      "kind": "title1",
+      "page": "trends"
+    },
+    {
+      "id": "projects_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 2640,
+      "text": "void · projects",
+      "kind": "title1",
+      "page": "projects"
+    },
+    {
+      "id": "activity_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 1280,
+      "text": "void · activity",
+      "kind": "title1",
+      "page": "activity"
+    },
+    {
+      "id": "wackcode_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 1280,
+      "text": "void · wackcode",
+      "kind": "title1",
+      "page": "wackcode"
+    },
+    {
+      "id": "wackchatter_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 1280,
+      "text": "void · wackchatter",
+      "kind": "title1",
+      "page": "wackchatter"
+    },
+    {
+      "id": "families_title",
+      "x": 0,
+      "y": -300,
+      "w": 240,
+      "maxW": 2640,
+      "text": "void · families",
+      "kind": "title1",
+      "page": "families"
+    }
+  ],
+  "launch": {
+    "view": "canvas",
+    "page": "families"
+  },
+  "pages": [
+    {
+      "id": "overview",
+      "name": "overview directions"
+    },
+    {
+      "id": "models",
+      "name": "void · models"
+    },
+    {
+      "id": "families",
+      "name": "void · families"
+    },
+    {
+      "id": "trends",
+      "name": "void · trends"
+    },
+    {
+      "id": "projects",
+      "name": "void · projects"
+    },
+    {
+      "id": "activity",
+      "name": "void · activity"
+    },
+    {
+      "id": "wackcode",
+      "name": "void · wackcode"
+    },
+    {
+      "id": "wackchatter",
+      "name": "void · wackchatter"
+    }
+  ]
+}

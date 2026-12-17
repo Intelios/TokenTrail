@@ -1,0 +1,18 @@
+//! TokenTrail's data layer, shared by every front end: collectors that read
+//! harness files read-only, TokenTrail's own SQLite store, bundled list
+//! prices, project identity, and the queries the UI draws from.
+//!
+//! Nothing here knows about a UI or an async runtime. Every function blocks;
+//! callers run them off the UI thread.
+
+pub mod aggregate;
+pub mod collectors;
+pub mod export;
+pub mod families;
+pub mod models;
+pub mod pages;
+pub mod pricing;
+pub mod project_id;
+pub mod store;
+pub mod tt1_import;
+pub mod wackchatter;

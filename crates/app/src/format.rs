@@ -1,0 +1,133 @@
+//! Number and date formatting, as TT1's `format.ts` wrote them.
+
+pub fn tokens(n: i64) -> String {
+    let (v, u) = tokens_split(n);
+    format!("{v}{u}")
+}
+
+/// Token count with its magnitude unit apart, for a hero numeral ("2.1", "B").
+pub fn tokens_split(n: i64) -> (String, &'static str) {
+    let f = n as f64;
+    let one = |x: f64, big: bool| if big { format!("{x:.0}") } else { format!("{x:.1}") };
+    if f >= 1e9 {
+        (one(f / 1e9, f >= 1e10), "B")
+    } else if f >= 1e6 {
+        (one(f / 1e6, f >= 1e7), "M")
+    } else if f >= 1e3 {
+        (one(f / 1e3, f >= 1e4), "K")
+    } else {
+        (n.to_string(), "")
+    }
+}
+
+/// Two significant decimals where the headline rounds to one, for tooltips.
+pub fn tokens_exact(n: i64) -> String {
+    let f = n as f64;
+    if f >= 1e9 {
+        format!("{:.*}B", if f >= 1e10 { 1 } else { 2 }, f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.*}M", if f >= 1e7 { 1 } else { 2 }, f / 1e6)
+    } else if f >= 1e3 {
+        format!("{:.*}K", if f >= 1e4 { 1 } else { 2 }, f / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn cost(c: Option<f64>) -> String {
+    match c {
+        None => "—".into(),
+        Some(c) if !c.is_finite() => "—".into(),
+        Some(c) if c >= 1000.0 => format!("${}", grouped(c.round() as i64)),
+        Some(c) if c >= 0.01 => format!("${c:.2}"),
+        Some(c) => format!("${c:.4}"),
+    }
+}
+
+pub fn grouped(n: i64) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+pub fn percent(f: f64) -> String {
+    format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0))
+}
+
+const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// "tue 16 dec" from a `YYYY-MM-DD` date.
+pub fn day_label(date: &str) -> String {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) => format!(
+            "{} {} {}",
+            DAYS[d.weekday().to_monday_zero_offset() as usize],
+            d.day(),
+            MONTHS[d.month() as usize - 1]
+        ),
+        Err(_) => date.to_string(),
+    }
+}
+
+/// "dec 16" for an axis tick.
+pub fn axis_label(date: &str, with_year: bool) -> String {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) if with_year => format!("{} {}", MONTHS[d.month() as usize - 1], d.year()),
+        Ok(d) => format!("{} {}", MONTHS[d.month() as usize - 1], d.day()),
+        Err(_) => date.to_string(),
+    }
+}
+
+pub fn weekday_short(i: usize) -> &'static str {
+    DAYS[i % 7]
+}
+
+/// "14:02", local time.
+pub fn clock(ms: i64) -> String {
+    match jiff::Timestamp::from_millisecond(ms) {
+        Ok(t) => t.to_zoned(jiff::tz::TimeZone::system()).strftime("%H:%M").to_string(),
+        Err(_) => "--:--".into(),
+    }
+}
+
+/// "weekday evenings, 21:00–23:00".
+pub fn busiest(weekend: bool, start_hour: u8, hours: u8) -> String {
+    let part = match start_hour {
+        5..=11 => "mornings",
+        12..=16 => "afternoons",
+        17..=21 => "evenings",
+        _ => "nights",
+    };
+    let end = (start_hour as u32 + hours as u32 - 1) % 24;
+    format!(
+        "{} {part}, {start_hour:02}:00–{end:02}:00",
+        if weekend { "weekend" } else { "weekday" }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_like_tt1() {
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(1_234), "1.2K");
+        assert_eq!(tokens(12_345), "12K");
+        assert_eq!(tokens(2_150_000_000), "2.1B");
+        assert_eq!(tokens_split(46_000_000_000), ("46".into(), "B"));
+        assert_eq!(cost(Some(1234.4)), "$1,234");
+        assert_eq!(cost(Some(12.345)), "$12.35");
+        assert_eq!(cost(None), "—");
+        assert_eq!(grouped(254_388), "254,388");
+        assert_eq!(day_label("2026-12-15"), "tue 15 dec");
+        assert_eq!(busiest(false, 21, 3), "weekday evenings, 21:00–23:00");
+    }
+}

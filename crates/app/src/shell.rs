@@ -1,0 +1,131 @@
+//! The frame every page sits in: the brand mark, the lowercase nav whose
+//! active word lights up over a glowing bar, and the sync indicator.
+
+use std::f32::consts::PI;
+
+use rune::{Color, Cursor, Cx, El, Spring, TextStyle, col, el, row, text};
+
+use crate::format;
+use crate::service::Status;
+use crate::state::{Page, State};
+use crate::theme::{self, GUTTER};
+
+/// The nav bar's travel: quick, no overshoot.
+pub const NAV_SPRING: Spring = Spring::new(0.45, 0.0);
+
+pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .fill(theme::bg())
+        .child(header(s, cx))
+        .child(body)
+}
+
+fn header(s: &State, _cx: &mut Cx<State>) -> El {
+    let brand = row()
+        .items_center()
+        .gap(10.0)
+        .pt(6.0)
+        .pb(16.0)
+        .child(theme::glow(dot(6.0, theme::bright()), Color::WHITE.alpha(0.7), 10.0))
+        .child(text("tokentrail").font(theme::BRAND).color(theme::bright()));
+
+    let nav = row().gap(10.0).children(Page::ALL.map(|page| {
+        nav_word(
+            format!("nav/{}", page.label()),
+            page.label(),
+            s.page == page,
+            theme::NAV,
+            move |s: &mut State| s.page = page,
+        )
+    }));
+
+    row()
+        .key("header")
+        .w_full()
+        .px(GUTTER)
+        .pt(28.0)
+        .items_end()
+        .justify_between()
+        .child(row().items_end().gap(40.0).child(brand).child(nav))
+        .child(
+            row()
+                .items_center()
+                .gap(22.0)
+                .pt(6.0)
+                .pb(16.0)
+                .child(sync_indicator(s))
+                .child(text("settings").font(theme::CAPTION).color(theme::mute())),
+        )
+}
+
+fn sync_indicator(s: &State) -> El {
+    let (label, color) = match &s.status {
+        Status::Opening => ("opening".to_string(), theme::mute()),
+        Status::Importing => ("bringing over your history".to_string(), theme::live()),
+        Status::Failed(_) => ("sync paused".to_string(), Color::srgb(0xff5c5c)),
+        Status::Ready if s.synced_at == 0 => ("syncing".to_string(), theme::live()),
+        Status::Ready => (format!("synced {}", format::clock(s.synced_at)), theme::live()),
+    };
+    row()
+        .key("sync")
+        .items_center()
+        .gap(8.0)
+        .child(theme::glow(dot(5.0, color), color, 8.0))
+        .child(text(label).font(theme::CAPTION).color(theme::mute()))
+}
+
+pub fn dot(d: f32, color: Color) -> El {
+    el().size(d, d).radius(d / 2.0).fill(color)
+}
+
+/// One switchable word: the void nav's item, also used for the range picker.
+/// The active word is white with a soft halo and a glowing bar springs in
+/// under it; the others sit grey.
+pub fn nav_word(
+    key: String,
+    label: &str,
+    on: bool,
+    font: TextStyle,
+    pick: impl Fn(&mut State) + 'static,
+) -> El {
+    let word = text(label.to_string())
+        .font(font)
+        .color(if on { theme::bright() } else { theme::mute() });
+    let word = if on { word.text_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.6)) } else { word };
+    let small = font.size < 14.0;
+    // The bar overhangs the word a little; the padding that makes room for it
+    // is there on every word, so lighting one up never moves its neighbours.
+    let pad = if small { 4.0 } else { 8.0 };
+    let bar = el()
+        .key(format!("{key}/bar"))
+        .w_full()
+        .h(2.0)
+        .radius(2.0)
+        .linear_gradient(
+            PI / 2.0,
+            [
+                (0.0, Color::TRANSPARENT),
+                (0.3, Color::WHITE),
+                (0.7, Color::WHITE),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .drop_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.55))
+        .opacity(if on { 1.0 } else { 0.0 })
+        .scale(if on { 1.0 } else { 0.2 });
+    col()
+        .key(key)
+        .px(pad)
+        .pt(if small { 4.0 } else { 6.0 })
+        .gap(if small { 8.0 } else { 14.0 })
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .motion(NAV_SPRING)
+        .role("tab")
+        .label(label.to_string())
+        .on_press(pick)
+        .child(word)
+        .child(bar)
+}

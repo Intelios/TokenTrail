@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void · models — your current page, ported</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+a{color:#9a9a9a}a:hover{color:#fff}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+.feed{scrollbar-width:none}.feed::-webkit-scrollbar{display:none}
+.fr{display:grid;grid-template-columns:30px minmax(0,1fr) auto 50px;gap:14px;align-items:center;width:100%;padding:7px 12px;margin:0 -12px;border:0;border-radius:10px;background:none;font:400 13px/1.3 Geist,sans-serif;color:#8a8a8a;text-align:left}
+button.fr{cursor:pointer;width:calc(100% + 24px)}
+.fr:hover{background:rgba(255,255,255,.035)}
+.cap{display:inline-flex;align-items:center;gap:6px;padding:4px 9px 4px 7px;border-radius:999px;font:500 11px/1 Geist,sans-serif;white-space:nowrap}
+.cap i{width:6px;height:6px;border-radius:50%;flex:none}
+.cap b{font:400 10px/1 'Geist Mono',monospace;opacity:.75}
+.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font:400 13px/1.2 Geist,sans-serif}
+.t th,.t td{padding:10px 10px;white-space:nowrap}
+.t thead th{padding:0 10px 10px;font-weight:400;font-size:12px;color:#808080}
+.t tbody tr{cursor:pointer}
+.t tbody tr:hover td,.t tbody tr:hover th{background:rgba(255,255,255,.04)}
+.t tbody tr:hover th{border-radius:12px 0 0 12px}
+.t tbody tr:hover td:last-child{border-radius:0 12px 12px 0}
+.t tbody tr:hover .mn{color:#fff;text-shadow:0 0 12px rgba(255,255,255,.5)}
+.rk{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:7px;font:600 12px/1 'Geist Mono',monospace}
+.live{animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{from{opacity:1}50%{opacity:.35}to{opacity:1}}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar{transition:none}.live{animation:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:radial-gradient(70% 560px at 8% 0%,{{wash}},transparent 72%),#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0;flex-wrap:wrap">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px;flex-wrap:wrap">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9"><button class="vn" data-on="{{n.on}}" onClick="{{n.pick}}">{{n.label}}<span class="bar"></span></button></sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:22px;padding:6px 0 16px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>synced 14:02</span>
+      <a href="#" style="text-decoration:none">settings</a>
+    </div>
+  </header>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:28px 48px;flex-wrap:wrap;padding:40px 56px 0">
+    <div>
+      <h1 style="margin:0;font:200 52px/1 Geist,sans-serif;letter-spacing:-0.045em;color:#fff;text-shadow:0 0 40px rgba(255,255,255,.14)">models</h1>
+      <div style="margin-top:10px;font-size:13px;color:#9a9a9a">{{sub}}</div>
+    </div>
+    <div style="display:flex;gap:20px 48px;flex-wrap:wrap">
+      <div style="max-width:200px">
+        <div style="font-size:12px;color:#8a8a8a">top model</div>
+        <div style="display:flex;align-items:center;gap:7px;margin-top:8px;font:400 22px/1.1 Geist,sans-serif;letter-spacing:-0.02em;color:{{lead.txt}};text-shadow:0 0 18px {{lead.c}};white-space:nowrap">
+          <svg width="15" height="13" viewBox="0 0 16 13" aria-hidden="true" style="flex:none;filter:drop-shadow(0 0 5px {{lead.c}})"><path d="M1 12h14l1-8.5-4.5 3L8 1 4.5 6.5 0 3.5z" fill="{{lead.c}}"></path></svg>{{lead.name}}
+        </div>
+        <div style="margin-top:6px;font-size:12px;color:#8a8a8a">{{lead.h}}</div>
+      </div>
+      <div style="max-width:190px">
+        <div style="font-size:12px;color:#8a8a8a">costliest</div>
+        <div style="margin-top:8px;font:400 22px/1.1 Geist,sans-serif;letter-spacing:-0.02em;color:{{dear.txt}};white-space:nowrap">{{dear.name}}</div>
+        <div style="margin-top:6px;font-size:12px;color:#8a8a8a">{{dear.h}}</div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:#8a8a8a">est. cost</div>
+        <div style="margin-top:8px;font:300 22px/1.1 Geist,sans-serif;color:#fff">{{costT}}</div>
+        <div style="margin-top:6px;font-size:12px;color:#8a8a8a">{{tokT}} tokens</div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:#8a8a8a">avg tokens / day</div>
+        <div style="margin-top:8px;font:300 22px/1.1 Geist,sans-serif;color:#fff">{{avg}}</div>
+        <div style="margin-top:6px;font-size:12px;color:#8a8a8a">{{act}} active days</div>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+      <div role="group" aria-label="Range" style="display:flex;gap:18px"><sc-for list="{{ranges}}" as="r" hint-placeholder-count="4"><button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button></sc-for></div>
+      <div role="group" aria-label="Measure" style="display:flex;gap:18px"><sc-for list="{{metrics}}" as="r" hint-placeholder-count="3"><button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button></sc-for></div>
+    </div>
+  </section>
+
+  <section style="display:flex;gap:40px 72px;flex-wrap:wrap;padding:42px 56px 0">
+    <div style="flex:1 1 460px;min-width:0">
+      <h2 style="margin:0 0 16px;font-size:13px;font-weight:400;color:#8a8a8a">{{shareTitle}}</h2>
+      <div style="display:flex;flex-direction:column;gap:13px">
+        <sc-for list="{{top6}}" as="m" hint-placeholder-count="6">
+          <div style="display:flex;align-items:center;gap:12px">
+            <span class="rk" style="flex:none;background:{{m.fill}};color:{{m.ink}};box-shadow:0 0 14px -2px {{m.c}}">{{m.rank}}</span>
+            <span style="flex:none;width:148px;display:flex;align-items:center;gap:6px;font-size:14px;color:#ececec;white-space:nowrap">{{m.name}}<sc-if value="{{m.crown}}" hint-placeholder-val="{{ false }}"><svg width="12" height="10" viewBox="0 0 16 13" aria-label="leader" role="img" style="filter:drop-shadow(0 0 4px {{m.c}})"><path d="M1 12h14l1-8.5-4.5 3L8 1 4.5 6.5 0 3.5z" fill="{{m.c}}"></path></svg></sc-if></span>
+            <span style="flex:1;height:10px;border-radius:5px;background:rgba(255,255,255,.04)"><span style="display:block;height:10px;border-radius:5px;width:{{m.w}}%;background:{{m.fill}};box-shadow:0 0 16px -1px {{m.c}}"></span></span>
+            <span style="flex:none;width:56px;text-align:right;font:400 13px/1 'Geist Mono',monospace;color:#ececec">{{m.val}}</span>
+            <span style="flex:none;width:30px;text-align:right;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a">{{m.pct}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+    <div style="flex:1.2 1 520px;min-width:0">
+      <h2 style="display:flex;align-items:center;gap:10px;margin:0 0 8px;font-size:13px;font-weight:400;color:#8a8a8a"><span aria-hidden="true" class="live" style="width:6px;height:6px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 10px 1px #7cf0b4"></span><span style="color:#ececec">leaderboard</span>· {{rangeLabel}}</h2>
+      <div class="feed" style="height:222px;overflow-y:auto;-webkit-mask-image:linear-gradient(180deg,#000 76%,transparent);mask-image:linear-gradient(180deg,#000 76%,transparent)">
+        <sc-if value="{{noEvents}}" hint-placeholder-val="{{ false }}"><p style="margin:12px 0;font-size:13px;color:#8a8a8a">no leaderboard moves in this period</p></sc-if>
+        <sc-for list="{{feed}}" as="e" hint-placeholder-count="7">
+          <sc-if value="{{e.group}}" hint-placeholder-val="{{ false }}">
+            <button class="fr" aria-expanded="{{e.exp}}" onClick="{{e.toggle}}">
+              <span aria-hidden="true" style="display:flex;filter:drop-shadow(0 0 4px {{e.acol}})">
+                <sc-if value="{{e.isOver}}" hint-placeholder-val="{{ true }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M3 12 Q13 -1 21 6" fill="none" stroke="{{e.acol}}" stroke-width="1.4" stroke-dasharray="2 2.5" stroke-linecap="round" opacity=".75"></path><circle cx="13" cy="11" r="3" fill="{{e.bcol}}" opacity=".7"></circle><circle cx="22" cy="6.5" r="3.6" fill="{{e.acol}}"></circle></svg></sc-if>
+                <sc-if value="{{e.isUp}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 8 H27" stroke="rgba(255,255,255,.3)" stroke-dasharray="2 2"></path><path d="M14 15 V7" stroke="{{e.acol}}" stroke-width="1.4" stroke-linecap="round" opacity=".45"></path><circle cx="14" cy="4.2" r="3.4" fill="{{e.acol}}"></circle></svg></sc-if>
+                <sc-if value="{{e.isDown}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 8 H27" stroke="rgba(255,255,255,.3)" stroke-dasharray="2 2"></path><path d="M14 1 V9" stroke="{{e.acol}}" stroke-width="1.4" stroke-linecap="round" opacity=".35"></path><circle cx="14" cy="12.4" r="3" fill="{{e.acol}}" opacity=".55"></circle></svg></sc-if>
+                <sc-if value="{{e.isRec}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 13 L6 10 L10 12 L15 3.5 L19 9 L23 8 L27 10" fill="none" stroke="{{e.acol}}" stroke-width="1.4" stroke-linejoin="round" opacity=".7"></path><circle cx="15" cy="3.5" r="2.8" fill="{{e.acol}}"></circle><circle cx="15" cy="3.5" r="1.1" fill="#fff"></circle></svg></sc-if>
+                <sc-if value="{{e.isSeen}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><circle cx="14" cy="8" r="6.6" fill="none" stroke="{{e.acol}}" stroke-width="1" opacity=".45"></circle><circle cx="14" cy="8" r="3" fill="{{e.acol}}"></circle></svg></sc-if>
+              </span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span style="color:{{e.ac}}">{{e.a}}</span> passed {{e.count}} models <span style="color:#8a8a8a">{{e.chev}}</span></span>
+              <span style="font:400 12px/1 'Geist Mono',monospace;color:#8fe8bc">{{e.stat}}</span>
+              <span style="text-align:right;font:400 12px/1 'Geist Mono',monospace;color:#808080">{{e.date}}</span>
+            </button>
+            <sc-if value="{{e.open}}" hint-placeholder-val="{{ false }}">
+              <div style="display:flex;flex-direction:column;gap:6px;margin:2px 0 8px 44px">
+                <sc-for list="{{e.subs}}" as="s" hint-placeholder-count="2"><div style="display:flex;gap:10px;font-size:12px;color:#8a8a8a">passed <span style="color:{{s.bc}}">{{s.b}}</span><span style="font-family:'Geist Mono',monospace;color:#8fe8bc">{{s.stat}}</span></div></sc-for>
+              </div>
+            </sc-if>
+          </sc-if>
+          <sc-if value="{{e.single}}" hint-placeholder-val="{{ true }}">
+            <div class="fr">
+              <span aria-hidden="true" style="display:flex;filter:drop-shadow(0 0 4px {{e.acol}})">
+                <sc-if value="{{e.isOver}}" hint-placeholder-val="{{ true }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M3 12 Q13 -1 21 6" fill="none" stroke="{{e.acol}}" stroke-width="1.4" stroke-dasharray="2 2.5" stroke-linecap="round" opacity=".75"></path><circle cx="13" cy="11" r="3" fill="{{e.bcol}}" opacity=".7"></circle><circle cx="22" cy="6.5" r="3.6" fill="{{e.acol}}"></circle></svg></sc-if>
+                <sc-if value="{{e.isUp}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 8 H27" stroke="rgba(255,255,255,.3)" stroke-dasharray="2 2"></path><path d="M14 15 V7" stroke="{{e.acol}}" stroke-width="1.4" stroke-linecap="round" opacity=".45"></path><circle cx="14" cy="4.2" r="3.4" fill="{{e.acol}}"></circle></svg></sc-if>
+                <sc-if value="{{e.isDown}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 8 H27" stroke="rgba(255,255,255,.3)" stroke-dasharray="2 2"></path><path d="M14 1 V9" stroke="{{e.acol}}" stroke-width="1.4" stroke-linecap="round" opacity=".35"></path><circle cx="14" cy="12.4" r="3" fill="{{e.acol}}" opacity=".55"></circle></svg></sc-if>
+                <sc-if value="{{e.isRec}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><path d="M1 13 L6 10 L10 12 L15 3.5 L19 9 L23 8 L27 10" fill="none" stroke="{{e.acol}}" stroke-width="1.4" stroke-linejoin="round" opacity=".7"></path><circle cx="15" cy="3.5" r="2.8" fill="{{e.acol}}"></circle><circle cx="15" cy="3.5" r="1.1" fill="#fff"></circle></svg></sc-if>
+                <sc-if value="{{e.isSeen}}" hint-placeholder-val="{{ false }}"><svg width="28" height="16" viewBox="0 0 28 16"><circle cx="14" cy="8" r="6.6" fill="none" stroke="{{e.acol}}" stroke-width="1" opacity=".45"></circle><circle cx="14" cy="8" r="3" fill="{{e.acol}}"></circle></svg></sc-if>
+              </span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span style="color:{{e.ac}}">{{e.a}}</span> {{e.verb}} <span style="color:{{e.bc}}">{{e.b}}</span></span>
+              <span style="font:400 12px/1 'Geist Mono',monospace;color:{{e.sc}}">{{e.stat}}</span>
+              <span style="text-align:right;font:400 12px/1 'Geist Mono',monospace;color:#808080">{{e.date}}</span>
+            </div>
+          </sc-if>
+        </sc-for>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="All models" style="padding:40px 56px 52px">
+    <div style="overflow-x:auto">
+      <table class="t">
+        <thead><tr>
+          <th scope="col" style="width:5%;text-align:left">#</th>
+          <th scope="col" style="width:21%;text-align:left">model</th>
+          <th scope="col" style="width:25%;text-align:left">harnesses</th>
+          <th scope="col" style="width:13%;text-align:right"><span style="color:{{hd.tok}}">tokens</span></th>
+          <th scope="col" style="width:8%;text-align:right"><span style="color:{{hd.calls}}">calls</span></th>
+          <th scope="col" style="width:8%;text-align:right">avg / day</th>
+          <th scope="col" style="width:11%;text-align:left">90d trend</th>
+          <th scope="col" style="width:9%;text-align:right"><span style="color:{{hd.cost}}">est. cost</span></th>
+        </tr></thead>
+        <tbody>
+          <sc-for list="{{rows}}" as="m" hint-placeholder-count="12">
+            <tr>
+              <th scope="row" style="text-align:left"><span class="rk" style="background:{{m.fill}};color:{{m.ink}};box-shadow:0 0 14px -2px {{m.c}}">{{m.rank}}</span></th>
+              <td style="max-width:0;overflow:hidden;text-overflow:ellipsis"><span class="mn" style="font-size:14px;color:#ececec;transition:color .2s">{{m.name}}</span></td>
+              <td><div style="display:flex;flex-wrap:wrap;gap:4px 6px"><sc-for list="{{m.hs}}" as="h" hint-placeholder-count="2"><span class="cap" style="background:{{h.tint}}"><i style="background:{{h.fill}};box-shadow:0 0 8px {{h.c}}"></i><span style="display:inline;{{h.ts}}">{{h.label}}</span><b style="color:{{h.txt}}">{{h.pct}}</b></span></sc-for></div></td>
+              <td style="text-align:right"><span style="font:{{m.tk.f}};color:{{m.tk.c}}">{{m.tok}}</span></td>
+              <td style="text-align:right"><span style="font:{{m.cl.f}};color:{{m.cl.c}}">{{m.calls}}</span></td>
+              <td style="text-align:right;font:400 12px/1.2 'Geist Mono',monospace;color:#8a8a8a">{{m.avg}}</td>
+              <td><svg viewBox="0 0 100 22" preserveAspectRatio="none" aria-hidden="true" style="display:block;width:100%;height:20px;overflow:visible"><path d="{{m.sp}}" fill="none" stroke="{{m.c}}" stroke-width="1.6" vector-effect="non-scaling-stroke" style="filter:drop-shadow(0 0 3px {{m.c}})"></path></svg></td>
+              <td style="text-align:right"><span style="font:{{m.co.f}};color:{{m.co.c}}">{{m.cost}}</span></td>
+            </tr>
+          </sc-for>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1110}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'models', metric: 'tokens', range: 'all', open: {} }; }
+  data() {
+    if (this._d) return this._d;
+    let seed = 31337;
+    const r = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const N = 120, end = Date.UTC(2026, 11, 17);
+    const defs = [
+      ['claude opus 5.5', '#e8896a', 'anthropic', 0.30, 0.34, 31, 0, 0, [0.07, 0.79, 0.06, 0.08, 0.38], [['claude code', 0.82], ['opencode', 0.18]], [['tokentrail', 0.34], ['wackchatter', 0.27], ['wackcode', 0.21], ['rune-playground', 0.11], ['dotfiles', 0.07]], '4 mar'],
+      ['gpt 6.3 astra', '#34d6a6', 'openai', 0.19, 0.19, 44, 78, 0, [0.12, 0.70, 0, 0.18, 0.55], [['codex', 1]], [['wackcode', 0.41], ['tokentrail', 0.33], ['site', 0.16], ['dotfiles', 0.1]], '5 nov'],
+      ['claude fable 5.2', '#f2b58c', 'anthropic', 0.13, 0.12, 52, 20, 0, [0.08, 0.77, 0.07, 0.08, 0.30], [['claude code', 1]], [['wackchatter', 0.46], ['tokentrail', 0.31], ['zed-extensions', 0.23]], '7 sep'],
+      ['claude sonnet 5.5', '#d9a090', 'anthropic', 0.10, 0.14, 39, 0, 0, [0.09, 0.74, 0.07, 0.10, 0.25], [['claude code', 0.7], ['zcode', 0.3]], [['tokentrail', 0.38], ['site', 0.25], ['wackcode', 0.22], ['notes', 0.15]], '12 jan'],
+      ['gemini 4 argon', '#62a8ff', 'google', 0.07, 0.11, 61, 0, 0, [0.2, 0.62, 0, 0.18, 0.5], [['gemini cli', 1]], [['rune-playground', 0.52], ['tokentrail', 0.3], ['notes', 0.18]], '19 aug'],
+      ['deepseek v4 pro', '#8597ff', 'deepseek', 0.055, 0.04, 47, 0, 0, [0.18, 0.66, 0, 0.16, 0.4], [['opencode', 0.88], ['deepseek harness', 0.12]], [['dotfiles', 0.44], ['wackchatter', 0.36], ['site', 0.2]], '2 jul'],
+      ['glm 5.3 flash', '#a08bff', 'z.ai', 0.045, 0.02, 70, 30, 0, [0.22, 0.6, 0, 0.18, 0.2], [['zcode', 1]], [['wackcode', 0.6], ['notes', 0.4]], '17 sep'],
+      ['gpt 6.2 sol', '#7fe0c0', 'openai', 0.16, 0.15, 40, 0, 80, [0.13, 0.68, 0, 0.19, 0.5], [['codex', 1]], [['wackcode', 0.55], ['tokentrail', 0.45]], '28 may'],
+      ['kimi k3.1 pro', '#ff8fc8', 'moonshot', 0.03, 0.06, 55, 52, 0, [0.16, 0.66, 0, 0.18, 0.45], [['opencode', 1]], [['site', 0.7], ['notes', 0.3]], '20 oct'],
+      ['claude haiku 5.5', '#c9a48f', 'anthropic', 0.03, 0.03, 18, 0, 0, [0.15, 0.7, 0.05, 0.1, 0], [['claude code', 1]], [['tokentrail', 0.5], ['wackchatter', 0.5]], '12 jan'],
+      ['gemini 3.8 flash', '#8fc2ff', 'google', 0.05, 0.02, 66, 0, 64, [0.25, 0.58, 0, 0.17, 0.3], [['gemini cli', 0.6], ['antigravity', 0.4]], [['rune-playground', 0.6], ['site', 0.4]], '3 apr'],
+      ['grok 4.7', '#d4d4d4', 'xai', 0.018, 0.16, 35, 72, 0, [0.2, 0.6, 0, 0.2, 0.5], [['opencode', 1]], [['notes', 1]], '29 oct']
+    ];
+    const ms = defs.map(([name, color, maker, share, rate, tpc, start, fade, mix, via, proj, first], i) => {
+      const ph = r() * 6, daily = [];
+      for (let d = 0; d < N; d++) {
+        const t = end - (N - 1 - d) * 864e5, dow = new Date(t).getUTCDay();
+        const wk = (dow === 0 || dow === 6) ? 0.45 : 1, g = 0.6 + 0.4 * d / (N - 1);
+        let life = d < start ? 0 : Math.min(1, (d - start + 1) / 8);
+        if (fade && d > fade) life *= Math.exp(-(d - fade) / 9);
+        daily.push(55 * share * g * wk * life * (0.6 + 0.8 * r()) * (1 + 0.25 * Math.sin(d / 7 + ph)));
+      }
+      return { name, color, maker, share, rate, tpc, mix, via, proj, first, daily, i };
+    });
+    const rank = ms.map(() => []);
+    for (let d = 0; d < N; d++) {
+      const w = ms.map((m, i) => ({ i, v: m.daily.slice(Math.max(0, d - 6), d + 1).reduce((a, b) => a + b, 0) })).sort((a, b) => b.v - a.v);
+      w.forEach((x, k) => { rank[x.i][d] = x.v > 0 ? k + 1 : 99; });
+    }
+    ms.forEach((m, i) => {
+      m.rank = rank[i];
+      let best = 0, run = 0, pk = 0;
+      m.daily.forEach((v, d) => { run = v > 0.2 ? run + 1 : 0; best = Math.max(best, run); if (v > m.daily[pk]) pk = d; });
+      m.streak = best; m.peak = pk;
+      let lu = N - 1; while (lu > 0 && m.daily[lu] < 0.3) lu--; m.lastIdx = lu;
+    });
+    return (this._d = { ms, N, end });
+  }
+
+  feedFor(n) {
+    const { ms, N } = this.data(), out = [], best = ms.map(() => 0), seen = ms.map(() => -1);
+    const w7 = (i, d) => ms[i].daily.slice(Math.max(0, d - 6), d + 1).reduce((a, b) => a + b, 0);
+    for (let d = 1; d < N; d++) {
+      const inR = d >= N - n;
+      ms.forEach((m, i) => {
+        if (seen[i] < 0 && m.daily[d] > 0) { seen[i] = d; if (inR) out.push({ d, kind: 'first_seen', a: i, tok: m.daily[d] }); }
+        if (m.daily[d] > best[i] * 1.08 && best[i] > 0 && d - seen[i] > 20 && m.rank[d] <= 6 && inR) out.push({ d, kind: 'record', a: i, tok: m.daily[d] });
+        best[i] = Math.max(best[i], m.daily[d]);
+      });
+      if (!inR) continue;
+      const pr = ms.map((m) => m.rank[d - 1]), cr = ms.map((m) => m.rank[d]);
+      const up = ms.map((m, i) => i).filter((i) => pr[i] > 6 && cr[i] <= 6), down = ms.map((m, i) => i).filter((i) => pr[i] <= 6 && cr[i] > 6);
+      up.forEach((i) => out.push({ d, kind: 'promotion', a: i, b: down[0], rank: cr[i], tok: w7(i, d) }));
+      down.forEach((i) => { let t = 0; for (let k = d - 1; k >= 0 && ms[i].rank[k] <= 6; k--) t++; out.push({ d, kind: 'demotion', a: i, b: up[0], ten: t }); });
+      ms.forEach((A, a) => ms.forEach((B, b) => { if (a !== b && pr[a] > pr[b] && cr[a] < cr[b] && cr[a] <= 6 && !up.includes(a)) out.push({ d, kind: 'overtake', a, b, rank: cr[a], tok: w7(a, d) - w7(b, d) }); }));
+    }
+    return out.reverse();
+  }
+  renderVals() {
+    const { ms, N, end } = this.data();
+    const { tab, metric, range, open } = this.state;
+    const M = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const dl = (d) => { const x = new Date(end - (N - 1 - d) * 864e5); return x.getUTCDate() + ' ' + M[x.getUTCMonth()]; };
+    const fmt = (m) => m >= 1000 ? (m / 1000).toFixed(2) + 'b' : m >= 100 ? m.toFixed(0) + 'm' : m >= 1 ? m.toFixed(1) + 'm' : m > 0 ? (m * 1000).toFixed(0) + 'k' : '0';
+    const money = (x) => x >= 100 ? '$' + Math.round(x).toLocaleString('en-US') : '$' + x.toFixed(2);
+    const GEM = 'linear-gradient(90deg,#4796E3,#9177C7,#CA6673)';
+    const FAM = {
+      claude: { c: '#D97757', fill: '#D97757', ink: '#000', txt: '#e5896a' }, gpt: { c: '#10A37F', fill: '#10A37F', ink: '#000', txt: '#2ec49b' },
+      gemini: { c: '#7d8ad6', fill: GEM, ink: '#000', txt: '#8fa6f0' }, deepseek: { c: '#4D6BFE', fill: '#4D6BFE', ink: '#000', txt: '#7d93ff' },
+      kimi: { c: '#007CFF', fill: '#007CFF', ink: '#000', txt: '#4aa0ff' }, glm: { c: '#6e6a5e', fill: '#6e6a5e', ink: '#fff', txt: '#aaa597' },
+      grok: { c: '#e8e8e8', fill: '#e8e8e8', ink: '#000', txt: '#e8e8e8' }
+    };
+    const fam = (name) => FAM[name.split(' ')[0]] || FAM.grok;
+    const HAR = {
+      'claude code': ['#D97757', '#e8906f'], codex: ['#10A37F', '#2fc79d'], opencode: ['#ff1f6f', '#ff5c93'], 'gemini cli': ['#4796E3', '#6aaaf0'],
+      zcode: ['#7c5cff', '#a08bff'], 'deepseek harness': ['#4D6BFE', '#7d93ff'], antigravity: ['grad', '#b39be0']
+    };
+    const cap = ([label, f]) => {
+      const [c, txt] = HAR[label];
+      if (c === 'grad') return { label, pct: Math.round(f * 100) + '%', c: '#9177C7', fill: GEM, txt, tint: 'linear-gradient(90deg,#4796E32e,#9177C72e,#CA66732e)', ts: 'background:linear-gradient(90deg,#7fb6f2,#b8a2e6,#ec9aa3);-webkit-background-clip:text;background-clip:text;color:transparent' };
+      return { label, pct: Math.round(f * 100) + '%', c, fill: c, txt, tint: c + '26', ts: 'color:' + txt };
+    };
+    const n = range === '7d' ? 7 : range === '90d' ? 90 : range === 'all' ? N : 30;
+    const rangeLabel = range === 'all' ? 'all time' : n + ' days';
+    const sumOf = (m, a, b) => m.daily.slice(Math.max(0, a), b).reduce((x, y) => x + y, 0);
+    const mk = (m, tok) => ({ m, tok, cost: tok * m.rate, calls: Math.round(tok * 1e6 / (m.tpc * 1000)) });
+    const val = (x) => metric === 'cost' ? x.cost : metric === 'calls' ? x.calls : x.tok;
+    const show = (v) => metric === 'cost' ? money(v) : metric === 'calls' ? v.toLocaleString('en-US') : fmt(v);
+    const st = ms.map((m) => { const x = mk(m, sumOf(m, N - n, N)); x.act = m.daily.slice(N - n).filter((v) => v > 0.2).length; return x; }).filter((x) => x.tok > 0.05);
+    const sorted = st.slice().sort((a, b) => val(b) - val(a));
+    const totalV = sorted.reduce((a, x) => a + val(x), 0) || 1, top = val(sorted[0]) || 1;
+    const tokT = st.reduce((a, x) => a + x.tok, 0), costT = st.reduce((a, x) => a + x.cost, 0), callsT = st.reduce((a, x) => a + x.calls, 0);
+    const act = Math.max(...st.map((x) => x.act), 1);
+    const lead = sorted[0], dear = st.slice().sort((a, b) => b.cost - a.cost)[0];
+    const mlabel = metric === 'cost' ? 'est. cost' : metric;
+    const evs = this.feedFor(n), feed = [], used = new Set();
+    evs.forEach((e, idx) => {
+      if (used.has(idx)) return;
+      if (e.kind === 'overtake') {
+        const same = evs.map((x, j) => [x, j]).filter(([x, j]) => !used.has(j) && x.kind === 'overtake' && x.d === e.d && x.a === e.a);
+        if (same.length > 1) {
+          same.forEach(([, j]) => used.add(j));
+          const id = e.d + '-' + e.a, isOpen = !!open[id];
+          feed.push({ group: true, single: false, isOver: true, isUp: false, isDown: false, isRec: false, isSeen: false, acol: fam(ms[e.a].name).c, bcol: '#8a8a8a', a: ms[e.a].name, ac: fam(ms[e.a].name).txt, count: same.length, chev: isOpen ? '▾' : '▸', exp: isOpen ? 'true' : 'false', open: isOpen, stat: '+' + fmt(Math.max(...same.map(([x]) => x.tok))), date: dl(e.d), toggle: () => this.setState({ open: { ...open, [id]: !isOpen } }), subs: same.map(([x]) => ({ b: ms[x.b].name, bc: fam(ms[x.b].name).txt, stat: '+' + fmt(x.tok) })) });
+          return;
+        }
+      }
+      used.add(idx);
+      const A = ms[e.a], B = e.b != null ? ms[e.b] : null;
+      const verb = e.kind === 'overtake' ? 'passed' : e.kind === 'promotion' ? 'takes big 6 seat #' + e.rank + (B ? ' from' : '') : e.kind === 'demotion' ? (B ? 'loses its big 6 seat to' : 'drops out of the big 6') : e.kind === 'record' ? 'new daily peak' : 'first sighting';
+      const stat = e.kind === 'overtake' ? '+' + fmt(e.tok) : e.kind === 'demotion' ? 'after ' + e.ten + 'd' : e.kind === 'record' ? fmt(e.tok) + '/d' : fmt(e.tok);
+      feed.push({ group: false, single: true, isOver: e.kind === 'overtake', isUp: e.kind === 'promotion', isDown: e.kind === 'demotion', isRec: e.kind === 'record', isSeen: e.kind === 'first_seen', acol: fam(A.name).c, bcol: B ? fam(B.name).c : '#8a8a8a', a: A.name, ac: fam(A.name).txt, verb, b: (e.kind === 'overtake' || e.kind === 'promotion' || e.kind === 'demotion') && B ? B.name + (e.kind === 'overtake' ? ' for #' + e.rank : '') : '', bc: B ? fam(B.name).txt : '#9a9a9a', stat, sc: e.kind === 'overtake' ? '#8fe8bc' : '#9a9a9a', date: dl(e.d) });
+    });
+    const row = (x, i) => {
+      const m = x.m, f = fam(m.name), wk = [];
+      for (let w = 0; w < 13; w++) wk.push(m.daily.slice(N - 91 + w * 7, N - 84 + w * 7).reduce((a, b) => a + b, 0));
+      const mx = Math.max(...wk, 0.001);
+      const em = (k) => metric === k ? { on: true, f: "500 15px/1.2 'Geist Mono',monospace", c: '#fff' } : { on: false, f: "400 12px/1.2 'Geist Mono',monospace", c: '#8a8a8a' };
+      return { rank: i + 1, name: m.name, c: f.c, fill: f.fill, ink: f.ink, hs: m.via.map(cap), tk: em('tokens'), cl: em('calls'), co: em('cost'), w: Math.max(2, val(x) / top * 100).toFixed(1), calls: x.calls.toLocaleString('en-US'), tok: fmt(x.tok), avg: x.act ? fmt(x.tok / x.act) : '—', cost: money(x.cost), sp: wk.map((v, j) => (j ? 'L' : 'M') + (j * 100 / 12).toFixed(1) + ',' + (20 - v / mx * 18).toFixed(1)).join(' ') };
+    };
+    const rows = sorted.map(row);
+    const lf = fam(lead.m.name), df = fam(dear.m.name);
+    return {
+      wash: lf.c + '30',
+      nav: ['overview', 'models', 'compare', 'families', 'trends', 'projects', 'activity', 'wackcode', 'wackchatter'].map((l) => ({ label: l, on: l === tab ? '1' : '0', pick: () => this.setState({ tab: l }) })),
+      ranges: ['7d', '30d', '90d', 'all'].map((l) => ({ label: l, on: l === range ? '1' : '0', pick: () => this.setState({ range: l, open: {} }) })),
+      metrics: ['tokens', 'cost', 'calls'].map((l) => ({ label: l, on: l === metric ? '1' : '0', pick: () => this.setState({ metric: l }) })),
+      sub: st.length + ' models · ' + callsT.toLocaleString('en-US') + ' calls · ' + rangeLabel,
+      lead: { name: lead.m.name, c: lf.c, txt: lf.txt, h: (val(lead) / totalV * 100).toFixed(1) + '% of ' + mlabel },
+      dear: { name: dear.m.name, txt: df.txt, h: money(dear.cost) + ' est.' },
+      costT: money(costT), tokT: fmt(tokT), avg: fmt(tokT / act), act,
+      shareTitle: (metric === 'cost' ? 'cost' : metric === 'calls' ? 'call' : 'token') + ' share — top 6',
+      top6: rows.slice(0, 6).map((r, i) => ({ ...r, crown: i === 0, val: show(val(sorted[i])), pct: Math.round(val(sorted[i]) / totalV * 100) + '%', w: Math.max(2, val(sorted[i]) / top * 100).toFixed(1) })),
+      rangeLabel, feed, noEvents: feed.length === 0,
+      rows,
+      hd: { tok: metric === 'tokens' ? '#ececec' : '#808080', calls: metric === 'calls' ? '#ececec' : '#808080', cost: metric === 'cost' ? '#ececec' : '#808080' }
+    };
+  }
+}
+</script>
+</body>
+</html>

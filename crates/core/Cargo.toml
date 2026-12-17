@@ -1,0 +1,26 @@
+[package]
+name = "tokentrail-core"
+description = "TokenTrail's data layer: collectors, store, pricing, project identity and queries."
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition = "2021"
+
+[lib]
+name = "tt_core"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
+time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
+jiff = "0.2"
+glob = "0.3.4"
+ruzstd = "0.9"
+dirs = "6"
+# WackChatter portraits: decoded and re-encoded to strip card metadata.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+# WackChatter handoff: one blocking loopback GET, no async runtime.
+ureq = { version = "3", default-features = false, features = ["json"] }
+url = "2"
