@@ -14,7 +14,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Anim, Color, Edge, El, Transition, col, el, text};
+use rune::{Align, Anim, Color, Edge, El, Path, Transition, col, el, text};
 use tt_core::pages::Column;
 
 use crate::format;
@@ -370,6 +370,33 @@ pub fn x_axis(key: &str, geo: &Geometry, dates: &[String]) -> El {
         );
     }
     axis
+}
+
+/// A smooth line through `pts` (Catmull-Rom, as the mockups draw their
+/// curves), its control points kept above `floor` so it never dips under
+/// the baseline.
+pub fn smooth(pts: &[[f32; 2]], floor: f32) -> Path {
+    let Some(first) = pts.first() else { return Path::new() };
+    smooth_onto(Path::new().move_to(*first), pts, floor)
+}
+
+/// [`smooth`] carried on from `path`, which already stands at `pts[0]`.
+pub fn smooth_onto(mut path: Path, pts: &[[f32; 2]], floor: f32) -> Path {
+    let Some(first) = pts.first() else { return path };
+    if pts.len() == 1 {
+        return path.line_to([first[0] + 0.01, first[1]]);
+    }
+    for i in 0..pts.len() - 1 {
+        let p0 = pts[i.saturating_sub(1)];
+        let (p1, p2) = (pts[i], pts[i + 1]);
+        let p3 = pts[(i + 2).min(pts.len() - 1)];
+        path = path.cubic_to(
+            [p1[0] + (p2[0] - p0[0]) / 6.0, (p1[1] + (p2[1] - p0[1]) / 6.0).min(floor)],
+            [p2[0] - (p3[0] - p1[0]) / 6.0, (p2[1] - (p3[1] - p1[1]) / 6.0).min(floor)],
+            p2,
+        );
+    }
+    path
 }
 
 #[cfg(test)]

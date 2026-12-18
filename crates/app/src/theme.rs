@@ -62,6 +62,10 @@ pub const ROW_NAME: TextStyle = TextStyle::new(13.5, 500.0).lh(16.0);
 pub const TAG: TextStyle = TextStyle::new(11.0, 400.0);
 /// A headline stat whose value is a name (the top project), beside figures.
 pub const STAT_NAME: TextStyle = TextStyle::new(28.0, 300.0).lh(28.0).tracking(-0.3);
+/// A seat's rank beside its lane on Trends.
+pub const SEAT_RANK: TextStyle = TextStyle::new(20.0, 200.0).lh(20.0);
+/// A model's name inside its seat run.
+pub const SEAT_NAME: TextStyle = TextStyle::new(12.0, 600.0);
 pub const MONO_XXS: TextStyle = TextStyle::new(10.0, 400.0).mono();
 /// A soft green for gains (an overtake's lead).
 pub fn gain() -> Color { Color::srgb(0x8fe8bc) }

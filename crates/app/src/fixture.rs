@@ -6,6 +6,7 @@ use tt_core::families::family_for;
 use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
+use tt_core::pages::trends::{trends_page, History, TrendsPage};
 use tt_core::pages::{peak_day, project_names, CardDay, ProjectPaint};
 use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
 use tt_core::pages::overview::{overview_page, Busiest, DayPoint, ModelShare, OverviewPage, Range, SourceShare};
@@ -51,6 +52,11 @@ pub fn live_projects(range: Range) -> Option<(ProjectsPage, Option<ProjectCard>)
         .or_else(|| page.rows.iter().find(|r| r.project != "unknown").map(|r| r.project.clone()));
     let card = project.and_then(|p| project_card(&store, &p, range).ok().flatten());
     Some((page, card))
+}
+
+/// The dev database's Trends page.
+pub fn live_trends(range: Range) -> Option<TrendsPage> {
+    trends_page(&live_store()?, range).ok()
 }
 
 pub fn overview(range: Range) -> OverviewPage {
@@ -687,4 +693,89 @@ pub fn project_card_for(project: &str, range: Range) -> ProjectCard {
             ("wasm".into(), 3),
         ],
     }
+}
+
+/// Days of history the Trends fixture holds (the mockup's fourteen months).
+const HISTORY_DAYS: i64 = 420;
+
+/// The Trends mockup's models: name, first day, the day it starts fading
+/// (0: still in use), how busy, est. $ per million, and its harnesses.
+type TrendModel = (&'static str, i64, i64, f64, f64, &'static [(&'static str, f64)]);
+const TREND_MODELS: [TrendModel; 20] = [
+    ("gpt-6-sol", 0, 60, 0.9, 0.15, &[("codex", 1.0)]),
+    ("claude-sonnet-5", 0, 140, 1.0, 0.14, &[("claude_code", 0.8), ("wackchatter", 0.2)]),
+    ("gemini-3.7-flash", 0, 110, 0.35, 0.02, &[("gemini", 1.0)]),
+    ("kimi-k2.7-code", 10, 170, 0.3, 0.05, &[("opencode", 1.0)]),
+    ("gpt-6.1-sol", 55, 190, 1.0, 0.15, &[("codex", 0.85), ("devin", 0.15)]),
+    ("claude-fable-5-1", 70, 260, 0.8, 0.12, &[("claude_code", 0.6), ("wackchatter", 0.4)]),
+    ("deepseek-v4-flash", 90, 230, 0.3, 0.02, &[("opencode", 0.5), ("deepseek_harness", 0.5)]),
+    ("gemini-3.8-flash", 105, 300, 0.4, 0.02, &[("gemini", 0.6), ("antigravity", 0.4)]),
+    ("claude-opus-5-5", 135, 0, 1.6, 0.34, &[("claude_code", 0.75), ("opencode", 0.1), ("wackcode", 0.15)]),
+    ("claude-sonnet-5-5", 150, 0, 0.6, 0.14, &[("claude_code", 0.7), ("zcode", 0.3)]),
+    ("kimi-k3", 170, 330, 0.3, 0.06, &[("opencode", 1.0)]),
+    ("gpt-6.2-sol", 185, 345, 1.0, 0.15, &[("codex", 0.9), ("wackcode", 0.1)]),
+    ("claude-haiku-5-5", 200, 0, 0.15, 0.03, &[("claude_code", 0.5), ("wackchatter", 0.5)]),
+    ("deepseek-v4-pro", 230, 0, 0.35, 0.04, &[("opencode", 0.6), ("deepseek_harness", 0.4)]),
+    ("claude-fable-5-2", 255, 0, 0.8, 0.12, &[("claude_code", 0.5), ("wackchatter", 0.5)]),
+    ("gemini-4-argon", 290, 0, 0.45, 0.11, &[("gemini", 0.5), ("antigravity", 0.5)]),
+    ("glm-5.3-flash", 300, 0, 0.2, 0.02, &[("zcode", 1.0)]),
+    ("kimi-k3.1-pro", 330, 0, 0.2, 0.06, &[("opencode", 1.0)]),
+    ("gpt-6.3-astra", 335, 0, 1.3, 0.19, &[("codex", 0.85), ("wackcode", 0.15)]),
+    ("grok-4.7", 370, 0, 0.12, 0.16, &[("opencode", 1.0)]),
+];
+
+/// The Trends mockup's history, drawn the way its generator draws it (the
+/// same stream, so the seats change hands as they do there): models fade in
+/// over ten days, fade out from their last day, grow with the whole and
+/// halve at weekends.
+pub fn trend_history() -> History {
+    let mut rng = Lcg(4242);
+    let mut names: Vec<String> = TREND_MODELS.iter().map(|m| m.0.to_string()).collect();
+    names.sort();
+    let mut models: std::collections::BTreeMap<String, Vec<(usize, i64)>> = Default::default();
+    let mut harnesses: std::collections::BTreeMap<String, Vec<(String, i64, f64)>> = Default::default();
+    let n = HISTORY_DAYS;
+    for &(name, start, fade, level, rate, via) in &TREND_MODELS {
+        let phase = rng.next() * 6.0;
+        let id = names.iter().position(|x| x == name).unwrap();
+        for d in 0..n {
+            let date = fixture_date((n - 1 - d) as usize);
+            let weekday = date.parse::<jiff::civil::Date>().unwrap().weekday().to_sunday_zero_offset();
+            let week = if weekday == 0 || weekday == 6 { 0.5 } else { 1.0 };
+            let growth = 0.35 + 0.65 * d as f64 / (n - 1) as f64;
+            let mut life = if d < start { 0.0 } else { ((d - start + 1) as f64 / 10.0).min(1.0) };
+            if fade > 0 && d > fade {
+                life *= (-((d - fade) as f64) / 14.0).exp();
+            }
+            if life < 0.01 {
+                life = 0.0;
+            }
+            let v = 14.0 * level * growth * week * life * (0.55 + 0.9 * rng.next()) * (1.0 + 0.3 * (d as f64 / 9.0 + phase).sin());
+            let tokens = (v * 1e6) as i64;
+            if tokens <= 0 {
+                continue;
+            }
+            models.entry(date.clone()).or_default().push((id, tokens));
+            let day = harnesses.entry(date).or_default();
+            for &(source, part) in via {
+                let t = (tokens as f64 * part) as i64;
+                let usd = v * part * rate;
+                match day.iter_mut().find(|x| x.0 == source) {
+                    Some(x) => {
+                        x.1 += t;
+                        x.2 += usd;
+                    }
+                    None => day.push((source.to_string(), t, usd)),
+                }
+            }
+        }
+    }
+    for rows in models.values_mut() {
+        rows.sort();
+    }
+    History { names, models, harnesses }
+}
+
+pub fn trends(range: Range) -> TrendsPage {
+    TrendsPage::build(&trend_history(), &fixture_date(0), range)
 }

@@ -86,7 +86,7 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
 
     let layer = |key: &str, shape: Shape| canvas(shape.view_box(VW, H)).key(format!("daily/{key}")).absolute(0.0, 0.0).w_full().h(H);
     if layers.rolling {
-        let line = smooth(&(0..geo.cols.len()).map(|k| [geo.center(k), y(rolls[geo.last_day(k)])]).collect::<Vec<_>>());
+        let line = columns::smooth(&(0..geo.cols.len()).map(|k| [geo.center(k), y(rolls[geo.last_day(k)])]).collect::<Vec<_>>(), H);
         plot = plot.child(theme::glow(
             layer("rolling", Shape::new().stroke_path(&line, 2.0, LineCap::Round, Color::WHITE.alpha(0.9))),
             Color::WHITE.alpha(0.7),
@@ -224,24 +224,4 @@ fn tooltip(card: &Series, geo: &Geometry, k: usize) -> El {
         }
     };
     columns::place(tip, geo, k, w)
-}
-
-/// A smooth line through `pts` (Catmull-Rom, as the mockup draws its average).
-fn smooth(pts: &[[f32; 2]]) -> Path {
-    let Some(first) = pts.first() else { return Path::new() };
-    let mut path = Path::new().move_to(*first);
-    if pts.len() == 1 {
-        return path.line_to([first[0] + 0.01, first[1]]);
-    }
-    for i in 0..pts.len() - 1 {
-        let p0 = pts[i.saturating_sub(1)];
-        let (p1, p2) = (pts[i], pts[i + 1]);
-        let p3 = pts[(i + 2).min(pts.len() - 1)];
-        path = path.cubic_to(
-            [p1[0] + (p2[0] - p0[0]) / 6.0, (p1[1] + (p2[1] - p0[1]) / 6.0).min(H)],
-            [p2[0] - (p3[0] - p1[0]) / 6.0, (p2[1] - (p3[1] - p1[1]) / 6.0).min(H)],
-            p2,
-        );
-    }
-    path
 }

@@ -33,12 +33,12 @@ pub fn rise(el: El, k: usize) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
     let mut root = col().w_full().h_full().fill(theme::bg()).child(header(s, cx)).child(body);
-    // A model or project page glows faintly from the top-left corner in its
+    // A model, project or trends page glows faintly from the top-left corner in its
     // colour (the leader's, on a list), springing to a new one as it changes.
     // It lies over everything, screened: black takes the tint, white stays
     // white, and whatever scrolls or pins under it is tinted alike, so no
     // band ever shows an edge against it.
-    if let Some(c) = crate::pages::models::wash(s).or_else(|| crate::pages::projects::wash(s)) {
+    if let Some(c) = crate::pages::models::wash(s).or_else(|| crate::pages::projects::wash(s)).or_else(|| crate::pages::trends::wash(s)) {
         root = root.child(
             el().key("wash")
                 .absolute(0.0, 0.0)

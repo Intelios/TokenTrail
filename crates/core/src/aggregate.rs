@@ -3567,7 +3567,7 @@ pub fn estimated_share(store: &Store) -> DbResult<Vec<EstimatedShare>> {
 }
 
 /// Date -> that day's (model id, tokens) rows.
-type DailyStandings = BTreeMap<String, Vec<(usize, i64)>>;
+pub type DailyStandings = BTreeMap<String, Vec<(usize, i64)>>;
 
 /// Every visible model's tokens per UTC day; see `daily_standings`.
 struct Standings {
@@ -4125,8 +4125,25 @@ pub struct Big6Timeline {
 /// days always sum back to its membership days.
 pub fn big6_timeline(store: &Store) -> DbResult<Big6Timeline> {
     let standings = daily_standings(store)?;
-    let (names, days_map) = (&standings.names, &standings.days);
+    let day = format_description!("[year]-[month]-[day]");
+    let today = time::OffsetDateTime::now_utc()
+        .date()
+        .format(&day)
+        .unwrap_or_default();
+    Ok(big6_seats(&standings.names, &standings.days, &today))
+}
 
+/// Every visible model's display name (sorted: a model's id is its index, the
+/// standings' tie-break) and its tokens per UTC day, all time: the memoised
+/// standings, copied out for a page that replays or slices them.
+pub fn model_history(store: &Store) -> DbResult<(Vec<String>, DailyStandings)> {
+    let standings = daily_standings(store)?;
+    Ok((standings.names.clone(), standings.days.clone()))
+}
+
+/// [`big6_timeline`]'s replay over given standings: `names` sorted, each
+/// day's rows by id, `today` the UTC date open runs are counted to.
+pub fn big6_seats(names: &[String], days_map: &DailyStandings, today: &str) -> Big6Timeline {
     let mut cumulative: Vec<i64> = vec![0; names.len()];
     let mut order: BTreeSet<(Reverse<i64>, usize)> = BTreeSet::new();
     // (model id, day the current run at this seat started)
@@ -4162,26 +4179,21 @@ pub fn big6_timeline(store: &Store) -> DbResult<Big6Timeline> {
         }
     }
 
-    let day = format_description!("[year]-[month]-[day]");
-    let today = time::OffsetDateTime::now_utc()
-        .date()
-        .format(&day)
-        .unwrap_or_default();
     for (rank, h) in holder.iter().enumerate() {
         if let Some((m, entered)) = h {
             seats[rank].runs.push(Big6SeatRun {
                 model: names[*m].clone(),
                 entered: entered.clone(),
                 exited: None,
-                days: days_between(entered, &today).unwrap_or(0).max(0),
+                days: days_between(entered, today).unwrap_or(0).max(0),
             });
         }
     }
 
-    Ok(Big6Timeline {
+    Big6Timeline {
         first_date: days_map.keys().next().cloned(),
         seats,
-    })
+    }
 }
 
 /// (current, longest) consecutive-day streaks over a sorted list of ISO dates.

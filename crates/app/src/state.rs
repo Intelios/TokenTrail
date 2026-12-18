@@ -12,6 +12,7 @@ use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 use tt_core::pages::project_card::{project_card, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectsPage};
+use tt_core::pages::trends::{trends_page, TrendsPage};
 
 use crate::service::{Command, Shared, Status};
 
@@ -87,6 +88,53 @@ pub enum ProjectSort {
 
 /// The ranges the Models page and its cards offer (no year view, as designed).
 pub const MODEL_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
+/// Trends looks further back than the other pages, as TT1's did.
+pub const TREND_RANGES: [Range; 4] = [Range::D30, Range::D90, Range::Y1, Range::All];
+
+/// What the share-over-time ridgeline shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RidgeMode {
+    #[default]
+    Models,
+    Harnesses,
+}
+
+/// How the ridgeline's rows are ordered: by when each first appeared, or
+/// by tokens in the range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RidgeOrder {
+    #[default]
+    Debut,
+    Tokens,
+}
+
+/// The Trends page: its range, its two switches and what is under the
+/// pointer. The snapshot holds both ridgelines, so the switches never ask
+/// for one.
+#[derive(Default)]
+pub struct TrendsUi {
+    pub range: Range,
+    pub mode: RidgeMode,
+    pub order: RidgeOrder,
+    /// The seat run under the pointer: (seat, run).
+    pub seat: Option<(usize, usize)>,
+    /// The ridgeline sample under the pointer.
+    pub ridge: Option<usize>,
+    /// The month (or week) under the pointer.
+    pub bucket: Option<usize>,
+    pub page: Option<Arc<TrendsPage>>,
+    pub error: Option<String>,
+    query: Latest<Result<TrendsPage, String>>,
+}
+
+impl TrendsUi {
+    /// Let go of whatever the pointer was over.
+    pub fn unhover(&mut self) {
+        self.seat = None;
+        self.ridge = None;
+        self.bucket = None;
+    }
+}
 
 /// What the Projects table is ordered by, biggest (or latest) first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -394,6 +442,7 @@ pub struct State {
     pub error: Option<String>,
     pub models: ModelsUi,
     pub projects: ProjectsUi,
+    pub trends: TrendsUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -421,6 +470,7 @@ impl State {
             error: None,
             models: ModelsUi::default(),
             projects: ProjectsUi::default(),
+            trends: TrendsUi::default(),
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -458,6 +508,7 @@ impl State {
                 self.projects.page.as_deref().map(|p| crate::pages::projects::figures(p, &self.projects)).unwrap_or_default()
             }
             Place::Project { .. } => self.projects.card_page().map(crate::pages::project_card::figures).unwrap_or_default(),
+            Place::Page(Page::Trends) => self.trends.page.as_deref().map(crate::pages::trends::figures).unwrap_or_default(),
             Place::Page(_) => Vec::new(),
         }
     }
@@ -475,6 +526,7 @@ impl State {
             Place::Model { .. } => self.models.card_page().is_some(),
             Place::Page(Page::Projects) => self.projects.page.is_some(),
             Place::Project { .. } => self.projects.card_page().is_some(),
+            Place::Page(Page::Trends) => self.trends.page.is_some(),
             Place::Page(_) => false,
         }
     }
@@ -529,6 +581,7 @@ impl State {
         self.models.card_query.set_waker(waker.clone());
         self.projects.query.set_waker(waker.clone());
         self.projects.card_query.set_waker(waker.clone());
+        self.trends.query.set_waker(waker.clone());
         self.shared.set_waker(waker);
     }
 
@@ -756,6 +809,41 @@ pub fn land_projects(s: &mut State, result: Result<ProjectsPage, String>) -> boo
     }
 }
 
+/// Take in a Trends snapshot. As `land`: an identical one changes nothing;
+/// what the pointer was over goes when the range changes or it is gone.
+pub fn land_trends(s: &mut State, result: Result<TrendsPage, String>) -> bool {
+    let t = &mut s.trends;
+    match result {
+        Ok(page) => {
+            if t.page.as_deref() == Some(&page) {
+                return false;
+            }
+            if t.page.as_ref().is_some_and(|old| old.range != page.range) {
+                t.unhover();
+            }
+            if t.ridge.is_some_and(|j| j >= page.ridge.samples.len()) {
+                t.ridge = None;
+            }
+            if t.bucket.is_some_and(|b| b >= page.buckets.len()) {
+                t.bucket = None;
+            }
+            if t.seat.is_some_and(|(k, r)| page.seats.get(k).is_none_or(|seat| r >= seat.runs.len())) {
+                t.seat = None;
+            }
+            t.page = Some(Arc::new(page));
+            t.error = None;
+            true
+        }
+        Err(e) => {
+            if t.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            t.error = Some(e);
+            true
+        }
+    }
+}
+
 /// Take in a project card snapshot, as `land_card`.
 pub fn land_project_card(s: &mut State, (project, range, result): (String, Range, Result<Option<ProjectCard>, String>)) -> bool {
     let p = &mut s.projects;
@@ -921,6 +1009,19 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         changed |= s.projects.settle_pending(applied);
     }
+    if let Some(result) = s.trends.query.take() {
+        let shown = s.place() == Place::Page(Page::Trends);
+        let first = s.trends.page.is_none();
+        let answers = s.trends.page.as_ref().map(|p| p.range) != Some(s.trends.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_trends(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+    }
     if let Some(result) = s.models.card_query.take() {
         let shown = s.page == Page::Models && s.models.card.as_ref().is_some_and(|ui| ui.model == result.0);
         let (first, answers) = match (s.models.card.as_ref(), s.models.snap.as_ref()) {
@@ -987,6 +1088,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     (project, range, applied, result)
                 })
             }
+            Place::Page(Page::Trends) => s.trends.query.request_if_changed(&(s.trends.range, generation), move |(range, _)| {
+                trends_page(&store, range).map_err(|e| e.to_string())
+            }),
             Place::Page(_) => {}
         }
     }

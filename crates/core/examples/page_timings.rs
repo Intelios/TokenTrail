@@ -16,6 +16,7 @@ use tt_core::pages::model_card::model_card;
 use tt_core::pages::models::models_page;
 use tt_core::pages::project_card::project_card;
 use tt_core::pages::projects::projects_page;
+use tt_core::pages::trends::trends_page;
 use tt_core::pages::overview::{overview_page, Range};
 use tt_core::store::Store;
 
@@ -46,6 +47,9 @@ fn main() {
     }
     for range in [Range::D7, Range::D30, Range::D90, Range::All] {
         time(&format!("projects_page {}", range.label()), || projects_page(&store, range).map(|_| ()));
+    }
+    for range in [Range::D30, Range::D90, Range::Y1, Range::All] {
+        time(&format!("trends_page {}", range.label()), || trends_page(&store, range).map(|_| ()));
     }
     if let Some(p) = &project {
         for range in [Range::D7, Range::D30, Range::D90, Range::All] {

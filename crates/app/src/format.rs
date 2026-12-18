@@ -111,6 +111,24 @@ pub fn short_date(date: &str) -> String {
     }
 }
 
+/// "4 mar 2025" from a `YYYY-MM-DD` date.
+pub fn long_date(date: &str) -> String {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) => format!("{} {} {}", d.day(), MONTHS[d.month() as usize - 1], d.year()),
+        Err(_) => date.to_string(),
+    }
+}
+
+/// "march 2025" from a `YYYY-MM-DD` date.
+pub fn month_year(date: &str) -> String {
+    const FULL: [&str; 12] =
+        ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) => format!("{} {}", FULL[d.month() as usize - 1], d.year()),
+        Err(_) => date.to_string(),
+    }
+}
+
 /// "mar" from a `YYYY-MM-DD` date.
 pub fn month(date: &str) -> &'static str {
     date.parse::<jiff::civil::Date>().map(|d| MONTHS[d.month() as usize - 1]).unwrap_or("")

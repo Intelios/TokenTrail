@@ -67,6 +67,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Model { .. } => pages::model_card::view(s, cx),
         Place::Page(Page::Projects) => pages::projects::view(s, cx),
         Place::Project { .. } => pages::project_card::view(s, cx),
+        Place::Page(Page::Trends) => pages::trends::view(s, cx),
         Place::Page(other) => unbuilt(other),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
@@ -216,6 +217,41 @@ const SCENES: &[Scene] = &[
             s.projects.snap = Some(state::ProjectSnap { project: card.project.clone(), range: Range::All, card: Some(Arc::new(card)) });
         }
     }),
+    ("trends", |s| trends_scene(s, Range::All)),
+    // Overview, with Trends ready to arrive: script a press on "nav/trends".
+    ("trends-arrive", |s| {
+        synced(s);
+        s.overview = Some(Arc::new(fixture::overview(Range::All)));
+        s.trends.page = Some(Arc::new(fixture::trends(Range::All)));
+    }),
+    ("trends-90d", |s| trends_scene(s, Range::D90)),
+    ("trends-30d", |s| trends_scene(s, Range::D30)),
+    ("trends-harnesses", |s| {
+        trends_scene(s, Range::All);
+        s.trends.mode = state::RidgeMode::Harnesses;
+    }),
+    ("trends-seat-hover", |s| {
+        trends_scene(s, Range::All);
+        let runs = s.trends.page.as_ref().map_or(0, |p| p.seats[0].runs.len());
+        s.trends.seat = Some((0, runs.saturating_sub(2)));
+    }),
+    ("trends-low-seat-hover", |s| {
+        trends_scene(s, Range::All);
+        s.trends.seat = Some((4, 3));
+    }),
+    ("trends-ridge-hover", |s| {
+        trends_scene(s, Range::All);
+        s.trends.ridge = Some(100);
+    }),
+    ("trends-month-hover", |s| {
+        trends_scene(s, Range::All);
+        s.trends.bucket = Some(13);
+    }),
+    ("live-trends", |s| {
+        synced(s);
+        s.page = Page::Trends;
+        s.trends.page = fixture::live_trends(Range::All).map(Arc::new);
+    }),
     ("live-card", |s| {
         synced(s);
         s.page = Page::Models;
@@ -232,6 +268,13 @@ fn models_scene(s: &mut State, measure: Measure) {
     s.page = Page::Models;
     s.models.measure = measure;
     s.models.page = Some(Arc::new(fixture::models(Range::All)));
+}
+
+fn trends_scene(s: &mut State, range: Range) {
+    synced(s);
+    s.page = Page::Trends;
+    s.trends.range = range;
+    s.trends.page = Some(Arc::new(fixture::trends(range)));
 }
 
 fn projects_scene(s: &mut State, range: Range) {
@@ -640,6 +683,104 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         settle(rt);
+    }
+
+    fn trends_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Trends;
+        s.trends.page = Some(Arc::new(fixture::trends(Range::All)));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn hover(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// The range asks for a new snapshot; the ridgeline's switches never
+    /// do, since the snapshot holds both lines and both orders.
+    #[test]
+    fn trends_switches_stay_in_the_view_and_a_new_range_lands() {
+        let mut rt = trends_runtime();
+        let page = Arc::clone(rt.state.trends.page.as_ref().unwrap());
+        click(&mut rt, "trends/range/90d");
+        assert_eq!(rt.state.trends.range, Range::D90);
+        scroll_down(&mut rt, 4);
+        assert!(rt.find("ridge/name/claude-opus-5-5").is_some(), "model names open their cards");
+        click(&mut rt, "ridge/harnesses");
+        click(&mut rt, "ridge/tokens");
+        assert_eq!((rt.state.trends.mode, rt.state.trends.order), (state::RidgeMode::Harnesses, state::RidgeOrder::Tokens));
+        assert!(rt.find("ridge/name/claude-opus-5-5").is_none(), "harness names lead nowhere");
+        assert!(Arc::ptr_eq(&page, rt.state.trends.page.as_ref().unwrap()), "no snapshot was asked for");
+
+        rt.update(|s, _| s.trends.bucket = Some(2));
+        assert!(state::land_trends(&mut rt.state, Ok(fixture::trends(Range::D90))), "the new range lands");
+        assert_eq!(rt.state.trends.bucket, None, "and lets go of the old range's month");
+        assert!(!state::land_trends(&mut rt.state, Ok(fixture::trends(Range::D90))), "an identical one lands nothing");
+    }
+
+    /// A seat run lights its model and says when it held the seat; a press
+    /// opens the model's card, and Back comes to Trends where it was.
+    #[test]
+    fn a_seat_run_opens_its_model_and_back_returns_to_trends() {
+        let mut rt = trends_runtime();
+        scroll_down(&mut rt, 1);
+        let offset = rt.state.offset.get();
+        assert!(offset > 50.0, "the page scrolled ({offset})");
+        let runs = &rt.state.trends.page.as_ref().unwrap().seats[0].runs;
+        let (j, model) = (runs.len() - 1, runs.last().unwrap().model.clone());
+        let key = format!("seats/run/0/{j}");
+        hover(&mut rt, &key);
+        assert_eq!(rt.state.trends.seat, Some((0, j)));
+        assert!(rt.find("seats/tip").is_some(), "the run's tooltip opens");
+        click(&mut rt, &key);
+        assert_eq!(rt.state.place(), state::Place::Model { model, range: Range::All });
+        assert_eq!(rt.state.trends.seat, None);
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Trends));
+        let back = rt.scroll_offset_f64(&state::scroll_key(&rt.state)).unwrap().1;
+        assert!((back - offset as f64).abs() < 1.0, "back at {offset}, not {back}");
+    }
+
+    #[test]
+    fn the_ridgeline_and_the_months_answer_the_pointer() {
+        let mut rt = trends_runtime();
+        scroll_down(&mut rt, 5);
+        hover(&mut rt, "ridge/hover");
+        let j = rt.state.trends.ridge.expect("a sample is under the pointer");
+        assert!(rt.find("ridge/chip").is_some(), "its date shows");
+        let page = Arc::clone(rt.state.trends.page.as_ref().unwrap());
+        let lit = page.ridge.models.iter().filter(|r| r.shares[j] > 0.004).count();
+        assert!(lit > 0 && (0..12).filter(|r| rt.find(&format!("ridge/dot/{r}")).is_some()).count() == lit, "a dot on every line there");
+
+        scroll_down(&mut rt, 8);
+        let best = page.best.unwrap();
+        hover(&mut rt, &format!("months/col/{}", page.buckets[best].first));
+        assert_eq!(rt.state.trends.ridge, None, "leaving the ridgeline let it go");
+        assert_eq!(rt.state.trends.bucket, Some(best));
+        assert!(rt.find("months/tip").is_some(), "the month's tooltip opens");
+    }
+
+    #[test]
+    fn trends_count_their_figures_up_as_they_arrive() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        let page = fixture::trends(Range::All);
+        let best = page.buckets[page.best.unwrap()].tokens as f64;
+        s.trends.page = Some(Arc::new(page));
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        let mut tx = rune::Tx::at(0.0);
+        s.go(Page::Trends, &mut tx);
+        assert!(at(&mut s, 1.0));
+        assert_eq!(s.counted("trends/best", best), 0.0, "from zero");
+        assert_eq!(s.counted("trends/holders", 4.0), 0.0);
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS));
+        assert_eq!(s.counted("trends/best", best), best);
+        assert!(!at(&mut s, 2.5), "then rests");
     }
 
     /// Back goes where the user came from: a project card opened off a
