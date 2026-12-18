@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::activity::{activity_page, ActivityPage};
+use tt_core::pages::families::{families_page, FamiliesPage};
+use tt_core::pages::family_card::{family_card, FamilyCard};
 use tt_core::pages::model_card::{model_card, ModelCard};
 use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
@@ -320,6 +322,7 @@ pub enum Place {
     Page(Page),
     Model { model: String, range: Range },
     Project { project: String, range: Range },
+    Family { family: String, range: Range },
 }
 
 /// A place in the back history, with how far down it was scrolled.
@@ -438,11 +441,109 @@ impl ModelsUi {
     }
 }
 
+/// How a family card's project list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FamilyProjectSort {
+    #[default]
+    Tokens,
+    Cost,
+}
+
+/// The open family card's own view state. Its data lives in `FamiliesUi::snap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FamilyCardUi {
+    pub family: String,
+    pub range: Range,
+    pub handovers: bool,
+    pub running_total: bool,
+    pub rolling: bool,
+    /// The day under the pointer on the daily chart.
+    pub hover: Option<usize>,
+    pub project_sort: FamilyProjectSort,
+    pub search: TextEdit,
+}
+
+impl FamilyCardUi {
+    fn new(family: String, range: Range) -> Self {
+        FamilyCardUi {
+            family,
+            range,
+            handovers: true,
+            running_total: true,
+            rolling: false,
+            hover: None,
+            project_sort: FamilyProjectSort::Tokens,
+            search: TextEdit::default(),
+        }
+    }
+}
+
+/// The last family-card snapshot that landed, and which family and range it is for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FamilyCardSnap {
+    pub family: String,
+    pub range: Range,
+    pub card: Option<Arc<FamilyCard>>,
+}
+
+type FamilyCardResult = (String, Range, Result<Option<FamilyCard>, String>);
+
+/// The Families list and its cards.
+pub struct FamiliesUi {
+    pub range: Range,
+    pub measure: Measure,
+    /// Families whose inline model line is open.
+    pub open: HashSet<String>,
+    pub page: Option<Arc<FamiliesPage>>,
+    pub error: Option<String>,
+    pub card: Option<FamilyCardUi>,
+    pub snap: Option<FamilyCardSnap>,
+    /// The share segment under the pointer.
+    pub share_hover: Option<String>,
+    /// The model activity cell under the pointer: (model, bucket).
+    pub strip_hover: Option<(String, usize)>,
+    query: Latest<Result<FamiliesPage, String>>,
+    card_query: Latest<FamilyCardResult>,
+}
+
+impl Default for FamiliesUi {
+    fn default() -> Self {
+        FamiliesUi {
+            range: Range::All,
+            measure: Measure::Tokens,
+            open: HashSet::new(),
+            page: None,
+            error: None,
+            card: None,
+            snap: None,
+            share_hover: None,
+            strip_hover: None,
+            query: Latest::default(),
+            card_query: Latest::default(),
+        }
+    }
+}
+
+impl FamiliesUi {
+    pub fn card_page(&self) -> Option<&FamilyCard> {
+        let (ui, snap) = (self.card.as_ref()?, self.snap.as_ref()?);
+        if snap.family == ui.family { snap.card.as_deref() } else { None }
+    }
+
+    pub fn card_missing(&self) -> bool {
+        match (self.card.as_ref(), self.snap.as_ref()) {
+            (Some(ui), Some(snap)) => snap.family == ui.family && snap.range == ui.range && snap.card.is_none(),
+            _ => false,
+        }
+    }
+}
+
 /// The key of the page's scroll viewport: each view keeps its own position.
 pub fn scroll_key(s: &State) -> String {
     match s.place() {
         Place::Model { model, .. } => format!("page/models/card/{model}"),
         Place::Project { project, .. } => format!("page/projects/card/{project}"),
+        Place::Family { family, .. } => format!("page/families/card/{family}"),
         Place::Page(page) => format!("page/{}", page.label()),
     }
 }
@@ -460,6 +561,7 @@ pub struct State {
     pub status: Status,
     pub error: Option<String>,
     pub models: ModelsUi,
+    pub families: FamiliesUi,
     pub projects: ProjectsUi,
     pub trends: TrendsUi,
     pub activity: ActivityUi,
@@ -489,6 +591,7 @@ impl State {
             status: Status::Opening,
             error: None,
             models: ModelsUi::default(),
+            families: FamiliesUi::default(),
             projects: ProjectsUi::default(),
             trends: TrendsUi::default(),
             activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
@@ -525,6 +628,13 @@ impl State {
                 self.models.page.as_deref().map(|p| crate::pages::models::figures(p, self.models.measure)).unwrap_or_default()
             }
             Place::Model { .. } => self.models.card_page().map(crate::pages::model_card::figures).unwrap_or_default(),
+            Place::Page(Page::Families) => self
+                .families
+                .page
+                .as_deref()
+                .map(|p| crate::pages::families::figures(p, self.families.measure))
+                .unwrap_or_default(),
+            Place::Family { .. } => self.families.card_page().map(crate::pages::family_card::figures).unwrap_or_default(),
             Place::Page(Page::Projects) => {
                 self.projects.page.as_deref().map(|p| crate::pages::projects::figures(p, &self.projects)).unwrap_or_default()
             }
@@ -551,6 +661,8 @@ impl State {
             Place::Page(Page::Overview) => self.overview.is_some(),
             Place::Page(Page::Models) => self.models.page.is_some(),
             Place::Model { .. } => self.models.card_page().is_some(),
+            Place::Page(Page::Families) => self.families.page.is_some(),
+            Place::Family { .. } => self.families.card_page().is_some(),
             Place::Page(Page::Projects) => self.projects.page.is_some(),
             Place::Project { .. } => self.projects.card_page().is_some(),
             Place::Page(Page::Trends) => self.trends.page.is_some(),
@@ -561,10 +673,11 @@ impl State {
 
     /// Where the user is.
     pub fn place(&self) -> Place {
-        match (self.page, self.models.card.as_ref(), self.projects.card.as_ref()) {
-            (Page::Models, Some(c), _) => Place::Model { model: c.model.clone(), range: c.range },
-            (Page::Projects, _, Some(c)) => Place::Project { project: c.project.clone(), range: c.range },
-            (page, _, _) => Place::Page(page),
+        match (self.page, self.models.card.as_ref(), self.projects.card.as_ref(), self.families.card.as_ref()) {
+            (Page::Models, Some(c), _, _) => Place::Model { model: c.model.clone(), range: c.range },
+            (Page::Projects, _, Some(c), _) => Place::Project { project: c.project.clone(), range: c.range },
+            (Page::Families, _, _, Some(c)) => Place::Family { family: c.family.clone(), range: c.range },
+            (page, _, _, _) => Place::Page(page),
         }
     }
 
@@ -619,6 +732,8 @@ impl State {
         self.overview_query.set_waker(waker.clone());
         self.models.query.set_waker(waker.clone());
         self.models.card_query.set_waker(waker.clone());
+        self.families.query.set_waker(waker.clone());
+        self.families.card_query.set_waker(waker.clone());
         self.projects.query.set_waker(waker.clone());
         self.projects.card_query.set_waker(waker.clone());
         self.trends.query.set_waker(waker.clone());
@@ -681,6 +796,23 @@ impl State {
         self.arrived();
     }
 
+    /// Open a family card at the range the user is already looking at, or
+    /// the Families list's range when they come from elsewhere.
+    pub fn open_family(&mut self, family: String) {
+        if matches!(self.place(), Place::Family { family: ref f, .. } if *f == family) {
+            return;
+        }
+        let range = match self.place() {
+            Place::Model { range, .. } | Place::Project { range, .. } | Place::Family { range, .. } => range,
+            Place::Page(_) => self.families.range,
+        };
+        self.push_here();
+        self.page = Page::Families;
+        self.families.card = Some(FamilyCardUi::new(family, range));
+        self.offset.set(0.0);
+        self.arrived();
+    }
+
     /// Open `project`'s card at the list's range, from anywhere in the app.
     pub fn open_project(&mut self, project: String) {
         if matches!(self.place(), Place::Project { project: ref p, .. } if *p == project) {
@@ -700,6 +832,7 @@ impl State {
         match self.page {
             Page::Models => self.models.card = None,
             Page::Projects => self.projects.card = None,
+            Page::Families => self.families.card = None,
             _ => {}
         }
     }
@@ -733,6 +866,12 @@ impl State {
                 self.page = Page::Projects;
                 if self.projects.card.as_ref().is_none_or(|c| c.project != project) {
                     self.projects.card = Some(ProjectCardUi::new(project, range));
+                }
+            }
+            Place::Family { family, range } => {
+                self.page = Page::Families;
+                if self.families.card.as_ref().is_none_or(|c| c.family != family) {
+                    self.families.card = Some(FamilyCardUi::new(family, range));
                 }
             }
         }
@@ -788,6 +927,60 @@ pub fn land_models(s: &mut State, result: Result<ModelsPage, String>) -> bool {
             true
         }
     }
+}
+
+/// Take in a Families snapshot. As `land_models`: an identical one changes nothing.
+pub fn land_families(s: &mut State, result: Result<FamiliesPage, String>) -> bool {
+    let f = &mut s.families;
+    match result {
+        Ok(page) => {
+            if f.page.as_deref() == Some(&page) {
+                return false;
+            }
+            f.page = Some(Arc::new(page));
+            f.error = None;
+            true
+        }
+        Err(e) => {
+            if f.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            f.error = Some(e);
+            true
+        }
+    }
+}
+
+/// Take in a family-card snapshot, keeping a closed card's result for when it
+/// opens again. Hover survives unless its day is gone.
+pub fn land_family_card(s: &mut State, (family, range, result): FamilyCardResult) -> bool {
+    let f = &mut s.families;
+    let card = match result {
+        Ok(card) => card,
+        Err(e) => {
+            if f.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            f.error = Some(e);
+            return true;
+        }
+    };
+    if let Some(snap) = &f.snap
+        && snap.family == family
+        && snap.range == range
+        && snap.card.as_deref() == card.as_ref()
+    {
+        return false;
+    }
+    if let (Some(ui), Some(c)) = (f.card.as_mut(), card.as_ref())
+        && (ui.hover.is_some_and(|h| h >= c.days.len()) || ui.range != range)
+    {
+        ui.hover = None;
+    }
+    let shown = f.card.as_ref().is_some_and(|ui| ui.family == family);
+    f.snap = Some(FamilyCardSnap { family, range, card: card.map(Arc::new) });
+    f.error = None;
+    shown
 }
 
 /// Take in a card snapshot. One for a card that has since closed is kept (it
@@ -1046,6 +1239,19 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if let Some(result) = s.families.query.take() {
+        let shown = s.page == Page::Families && s.families.card.is_none();
+        let first = s.families.page.is_none();
+        let answers = s.families.page.as_ref().map(|p| p.range) != Some(s.families.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_families(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+    }
     if let Some((applied, result)) = s.projects.query.take() {
         let shown = s.place() == Place::Page(Page::Projects);
         let first = s.projects.page.is_none();
@@ -1114,6 +1320,22 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if let Some(result) = s.families.card_query.take() {
+        let shown = s.page == Page::Families && s.families.card.as_ref().is_some_and(|ui| ui.family == result.0);
+        let (first, answers) = match (s.families.card.as_ref(), s.families.snap.as_ref()) {
+            (Some(ui), Some(snap)) if snap.family == ui.family && snap.card.is_some() => (false, snap.range != ui.range),
+            _ => (true, true),
+        };
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_family_card(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+    }
+
     if s.shared.running.load(Ordering::SeqCst) {
         let synced = s.shared.synced_at.load(Ordering::SeqCst);
         if synced != s.synced_at {
@@ -1151,6 +1373,17 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 s.models.card_query.request_if_changed(&(model, range, generation), move |(model, range, _)| {
                     let result = model_card(&store, &model, range).map_err(|e| e.to_string());
                     (model, range, result)
+                })
+            }
+            Place::Page(Page::Families) => {
+                s.families.query.request_if_changed(&(s.families.range, generation), move |(range, _)| {
+                    families_page(&store, range).map_err(|e| e.to_string())
+                })
+            }
+            Place::Family { family, range } => {
+                s.families.card_query.request_if_changed(&(family, range, generation), move |(family, range, _)| {
+                    let result = family_card(&store, &family, range).map_err(|e| e.to_string());
+                    (family, range, result)
                 })
             }
             Place::Page(Page::Projects) => {

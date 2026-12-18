@@ -1237,6 +1237,112 @@ pub fn model_stats(store: &Store, days: i64) -> DbResult<Vec<ModelStatsRow>> {
     Ok(rows)
 }
 
+/// One UTC day of one display model, with the measures a family page needs to
+/// switch between tokens, calls and cost without asking again.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelMeasureDay {
+    pub date: String,
+    pub model: String,
+    pub tokens: i64,
+    pub events: i64,
+    /// `None` when nothing that day is priced.
+    pub cost_usd: Option<f64>,
+}
+
+/// Daily measures per display model since `days` ago (all time for 0).
+pub fn model_measure_days(store: &Store, days: i64) -> DbResult<Vec<ModelMeasureDay>> {
+    let sql = format!(
+        "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(a.canonical, u.model, 'unknown'),
+                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
+         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 2",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([cutoff(days)], |r| {
+            Ok(ModelMeasureDay { date: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, events: r.get(3)?, cost_usd: r.get(4)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Measures per (display model, harness) since `days` ago.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelSourceMeasure {
+    pub model: String,
+    pub source: String,
+    pub tokens: i64,
+    pub events: i64,
+    pub cost_usd: Option<f64>,
+}
+
+pub fn model_source_measures(store: &Store, days: i64) -> DbResult<Vec<ModelSourceMeasure>> {
+    let sql = format!(
+        "SELECT COALESCE(a.canonical, u.model, 'unknown'), u.source,
+                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
+         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([cutoff(days)], |r| {
+            Ok(ModelSourceMeasure { model: r.get(0)?, source: r.get(1)?, tokens: r.get(2)?, events: r.get(3)?, cost_usd: r.get(4)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Measures per (canonical project, display model) since `days` ago, with the
+/// last call. A family card uses this to name the model that did most of the
+/// work in each project.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectModelMeasure {
+    pub project: String,
+    pub model: String,
+    pub tokens: i64,
+    pub events: i64,
+    pub cost_usd: Option<f64>,
+    pub last_ts: i64,
+}
+
+pub fn project_model_measures(store: &Store, days: i64) -> DbResult<Vec<ProjectModelMeasure>> {
+    let sql = format!(
+        "SELECT {P}, COALESCE(a.canonical, u.model, 'unknown'),
+                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd), MAX(u.max_ts)
+         FROM {R} u
+         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
+        P = PROJECT,
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([cutoff(days)], |r| {
+            Ok(ProjectModelMeasure {
+                project: r.get(0)?,
+                model: r.get(1)?,
+                tokens: r.get(2)?,
+                events: r.get(3)?,
+                cost_usd: r.get(4)?,
+                last_ts: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Tokens per (display model, harness) since `days` ago, most first within each
 /// model: the Models table's harness shares. Hidden models are left out.
 pub fn model_harnesses(store: &Store, days: i64) -> DbResult<Vec<(String, String, i64)>> {

@@ -119,8 +119,19 @@ fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, 
                     row()
                         .mt(14.0)
                         .child(text(sub).font(theme::BODY).color(theme::soft()))
-                        // The family page isn't built yet: plain text until it is.
-                        .child(text(format!("{} family", family.to_lowercase())).font(theme::BODY).color(text_color))
+                        .child(
+                            text(format!("{} family", family.to_lowercase()))
+                                .key("card/family-link")
+                                .font(theme::BODY)
+                                .color(text_color)
+                                .hover_brightness(1.4)
+                                .cursor(Cursor::Pointer)
+                                .role("link")
+                                .on_press({
+                                    let name = family.to_string();
+                                    move |s: &mut State, _: &mut rune::Tx| s.open_family(name.clone())
+                                }),
+                        )
                         .child(text(since).font(theme::BODY).color(theme::soft())),
                 ),
         )

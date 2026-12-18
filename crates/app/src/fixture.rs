@@ -4,6 +4,9 @@
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
 use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
+use tt_core::pages::families::{families_page, FamiliesPage, FamilyRow};
+use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, Handover};
+use tt_core::pages::family_card::{family_card, FamilyCard, FamilyProject};
 use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
@@ -40,6 +43,18 @@ pub fn live_models(range: Range) -> Option<(ModelsPage, Option<ModelCard>)> {
     // `TT_CARD_MODEL` opens another model's card (the top model's otherwise).
     let model = std::env::var("TT_CARD_MODEL").ok().or_else(|| page.rows.first().map(|r| r.model.clone()));
     let card = model.and_then(|m| model_card(&store, &m, range).ok().flatten());
+    Some((page, card))
+}
+
+/// The dev database's Families page, and the card of its top named family
+/// (`TT_CARD_FAMILY` names another).
+pub fn live_families(range: Range) -> Option<(FamiliesPage, Option<FamilyCard>)> {
+    let store = live_store()?;
+    let page = families_page(&store, range).ok()?;
+    let family = std::env::var("TT_CARD_FAMILY").ok().or_else(|| {
+        page.rows.iter().find(|r| !r.is_other).map(|r| r.family.clone())
+    });
+    let card = family.and_then(|f| family_card(&store, &f, range).ok().flatten());
     Some((page, card))
 }
 
@@ -258,6 +273,170 @@ pub fn models(range: Range) -> ModelsPage {
         FeedItem::One(ev(FeedKind::Record, "gpt-6.3-astra", None, None, "2026-11-28", 97_000_000, None)),
     ];
     ModelsPage { range, rows, tokens, cost_usd, calls, active_days: (140.0 * scale.max(0.06)) as i64, feed }
+}
+
+/// Deterministic families, built from the same fixture models the Models page
+/// draws. Not every measure reconciles down to the last call, but shapes,
+/// colours and ranges match what the real snapshots provide.
+pub fn families(range: Range) -> FamiliesPage {
+    use std::collections::BTreeMap;
+    let n = match range { Range::D7 => 7, Range::D30 => 30, Range::D90 => 90, Range::Y1 | Range::All => 90 };
+    let dates: Vec<String> = (0..n).map(|i| fixture_date(n - 1 - i)).collect();
+    let base = models(range);
+    let mut groups: BTreeMap<String, Vec<ModelRow>> = BTreeMap::new();
+    for row in base.rows {
+        groups.entry(row.family.to_string()).or_default().push(row);
+    }
+    let mut order: Vec<String> = groups.keys().cloned().collect();
+    order.sort_by(|a, b| {
+        let ta: i64 = groups[a].iter().map(|r| r.tokens).sum();
+        let tb: i64 = groups[b].iter().map(|r| r.tokens).sum();
+        (a == "Other").cmp(&(b == "Other")).then(tb.cmp(&ta)).then_with(|| a.cmp(b))
+    });
+    let ranks: std::collections::HashMap<String, usize> = order.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
+    let rows = groups.into_iter().map(|(family, models)| {
+        let mut total_days: Vec<FamilyDay> = dates
+            .iter()
+            .map(|d| FamilyDay { date: d.clone(), tokens: 0, calls: 0, cost_usd: None, models: Vec::new() })
+            .collect();
+        let model_rows: Vec<FamilyModel> = models
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let take = r.trend.len().saturating_sub(n);
+                let mut days = Vec::new();
+                for (day_i, date) in dates.iter().enumerate() {
+                    let t = r.trend.get(take + day_i).copied().unwrap_or(0);
+                    let calls = if t > 0 { (t / 90_000).max(1) } else { 0 };
+                    let cost = r.cost_usd.map(|c| if r.tokens > 0 { c * t as f64 / r.tokens as f64 } else { 0.0 });
+                    if t > 0 {
+                        total_days[day_i].tokens += t;
+                        total_days[day_i].calls += calls;
+                        if let Some(c) = cost {
+                            total_days[day_i].cost_usd = Some(total_days[day_i].cost_usd.unwrap_or(0.0) + c);
+                        }
+                        total_days[day_i].models.push(FamilyDayModel { model: r.model.clone(), tokens: t, calls, cost_usd: cost });
+                    }
+                    days.push(FamilyModelDay { date: date.clone(), tokens: t, calls, cost_usd: cost });
+                }
+                let now = fixture_ts(0, 14, 0);
+                FamilyModel {
+                    model: r.model.clone(),
+                    tokens: r.tokens,
+                    calls: r.calls,
+                    cost_usd: r.cost_usd,
+                    active_days: r.active_days,
+                    first_ts: Some(now - (90 + i as i64 * 4) * 86_400_000),
+                    last_ts: Some(now - i as i64 * 86_400_000),
+                    harnesses: r
+                        .harnesses
+                        .into_iter()
+                        .map(|(source, tokens)| FamilyHarness { source, tokens, calls: (tokens / 50_000).max(1), cost_usd: Some(tokens as f64 / 1e6 * 1.2) })
+                        .collect(),
+                    days,
+                }
+            })
+            .collect();
+        for d in &mut total_days {
+            d.models.sort_by_key(|m| std::cmp::Reverse(m.tokens));
+        }
+        let tokens: i64 = model_rows.iter().map(|m| m.tokens).sum();
+        let calls: i64 = model_rows.iter().map(|m| m.calls).sum();
+        let cost: Option<f64> = model_rows.iter().fold(None, |a, m| match (a, m.cost_usd) {
+            (Some(x), Some(y)) => Some(x + y),
+            (None, Some(y)) => Some(y),
+            (x, _) => x,
+        });
+        let first = model_rows.iter().filter_map(|m| m.last_ts).min().and_then(|_| dates.first().cloned());
+        FamilyRow {
+            is_other: family == "Other",
+            color_rank: ranks.get(&family).copied().unwrap_or(0),
+            tokens,
+            calls,
+            cost_usd: cost,
+            first_date: first.or_else(|| dates.first().cloned()),
+            models: model_rows,
+            days: total_days,
+            family,
+        }
+    }).collect::<Vec<_>>();
+    let tokens = rows.iter().map(|r| r.tokens).sum();
+    let calls = rows.iter().map(|r| r.calls).sum();
+    let cost_usd = rows.iter().fold(None, |a, r| match (a, r.cost_usd) {
+        (Some(x), Some(y)) => Some(x + y),
+        (None, Some(y)) => Some(y),
+        (x, _) => x,
+    });
+    FamiliesPage { range, rows, tokens, calls, cost_usd, active_days: n as i64 * 2 / 3 }
+}
+
+/// A deterministic card for the fixture's leading family.
+pub fn family_card_for(range: Range) -> FamilyCard {
+    let page = families(range);
+    let row = page.rows.iter().find(|r| !r.is_other).unwrap().clone();
+    let models = row.models;
+    let now = fixture_ts(0, 14, 0);
+    let projects: Vec<FamilyProject> = (0..20)
+        .map(|i| {
+            let name = ["TokenTrail", "wackcode", "wackchatter", "rune-playground", "dotfiles", "notes"][i % 6];
+            let path = format!("/Users/me/dev/{}{}", name, if i < 6 { String::new() } else { format!("/{i}") });
+            FamilyProject {
+                project: path,
+                tokens: 900_000_000 / (i as i64 + 1),
+                calls: 80 - i as i64,
+                cost_usd: Some(300.0 / (i as f64 + 1.0)),
+                last_ts: Some(now - i as i64 * 86_400_000),
+                mostly: models.get(i % models.len()).map(|m| m.model.clone()),
+                paint: ProjectPaint { pin: None, slot: Some(i) },
+            }
+        })
+        .collect();
+    let mut harnesses: Vec<FamilyHarness> = Vec::new();
+    for m in &models {
+        for h in &m.harnesses {
+            if let Some(existing) = harnesses.iter_mut().find(|x| x.source == h.source) {
+                existing.tokens += h.tokens;
+                existing.calls += h.calls;
+                existing.cost_usd = Some(existing.cost_usd.unwrap_or(0.0) + h.cost_usd.unwrap_or(0.0));
+            } else {
+                harnesses.push(h.clone());
+            }
+        }
+    }
+    harnesses.sort_by_key(|h| std::cmp::Reverse(h.tokens));
+    let peak = row.days.iter().enumerate().max_by_key(|(_, d)| d.tokens).map(|(i, d)| (d.date.clone(), d.tokens, i));
+    FamilyCard {
+        family: row.family.clone(),
+        is_other: row.is_other,
+        color_rank: row.color_rank,
+        range,
+        tokens: row.tokens,
+        calls: row.calls,
+        sessions: (row.calls / 4).max(1),
+        cost_usd: row.cost_usd,
+        active_days: (page.active_days * 2 / 3).max(1),
+        current_streak: 15,
+        longest_streak: 65,
+        share: if page.tokens > 0 { row.tokens as f64 / page.tokens as f64 } else { 0.0 },
+        first_ts: Some(now - 140 * 86_400_000),
+        last_ts: Some(now),
+        peak_day: peak.as_ref().map(|p| p.0.clone()),
+        peak_day_tokens: peak.as_ref().map(|p| p.1).unwrap_or(0),
+        handovers: vec![Handover {
+            date: row.days.iter().rev().nth(18).map(|d| d.date.clone()).unwrap_or_default(),
+            model: models.iter().max_by_key(|m| m.tokens).map(|m| m.model.clone()).unwrap_or_default(),
+        }],
+        days: row.days.clone(),
+        models,
+        harnesses,
+        projects,
+        project_pins: Vec::new(),
+        achievements: vec![
+            Achievement { kind: "peak_day".into(), tier: None, title: "Peak Day".into(), value: "599M tokens".into(), earned_ts: Some(now - 10 * 86_400_000) },
+            Achievement { kind: "longest_streak".into(), tier: None, title: "Longest Streak".into(), value: "65 days in a row".into(), earned_ts: Some(now - 40 * 86_400_000) },
+            Achievement { kind: "multi_harness".into(), tier: None, title: "Multi-Harness".into(), value: "Used in 6 harnesses".into(), earned_ts: Some(now - 80 * 86_400_000) },
+        ],
+    }
 }
 
 /// A deterministic card for the fixture's top model.

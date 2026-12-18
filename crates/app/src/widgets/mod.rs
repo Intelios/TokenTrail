@@ -2,6 +2,7 @@ pub mod bars;
 pub mod columns;
 pub mod daily_bars;
 pub mod daily_stack;
+pub mod family_chart;
 pub mod feed;
 pub mod glyphs;
 pub mod marks;

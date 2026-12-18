@@ -2,6 +2,9 @@
 //! (`PartialEq`), so the UI can swap it in only when something really changed.
 
 pub mod activity;
+pub mod families;
+pub mod family;
+pub mod family_card;
 pub mod model_card;
 pub mod models;
 pub mod overview;

@@ -65,6 +65,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Overview) => pages::overview::view(s, cx),
         Place::Page(Page::Models) => pages::models::view(s, cx),
         Place::Model { .. } => pages::model_card::view(s, cx),
+        Place::Page(Page::Families) => pages::families::view(s, cx),
+        Place::Family { .. } => pages::family_card::view(s, cx),
         Place::Page(Page::Projects) => pages::projects::view(s, cx),
         Place::Project { .. } => pages::project_card::view(s, cx),
         Place::Page(Page::Trends) => pages::trends::view(s, cx),
@@ -89,11 +91,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Escape goes back where a card was opened from, wherever focus is; on a
     // list it closes the swatches, then clears the search.
     let scroller = scroller.on_escape(|s: &mut State, tx: &mut rune::Tx| match s.place() {
-        Place::Model { .. } | Place::Project { .. } => {
+        Place::Model { .. } | Place::Project { .. } | Place::Family { .. } => {
             s.back(tx);
         }
         Place::Page(Page::Models) if !s.models.search.text.is_empty() => s.models.search = rune::TextEdit::default(),
         Place::Page(Page::Projects) if s.projects.picking.is_some() => s.projects.picking = None,
+        Place::Page(Page::Families) if s.families.card.as_ref().is_some_and(|c| !c.search.text.is_empty()) => {
+            if let Some(card) = s.families.card.as_mut() {
+                card.search = rune::TextEdit::default();
+            }
+        }
         Place::Page(Page::Projects) if !s.projects.search.text.is_empty() => s.projects.search = rune::TextEdit::default(),
         _ => {}
     });
@@ -153,6 +160,21 @@ const SCENES: &[Scene] = &[
         models_scene(s, Measure::Tokens);
         s.models.open.insert(s.models.page.as_ref().unwrap().feed[0].key());
     }),
+    ("families", |s| {
+        synced(s);
+        s.page = Page::Families;
+        s.families.page = Some(Arc::new(fixture::families(Range::All)));
+    }),
+    ("families-open", |s| {
+        synced(s);
+        s.page = Page::Families;
+        let page = fixture::families(Range::All);
+        if let Some(top) = page.rows.iter().find(|r| !r.is_other) {
+            s.families.open.insert(top.family.clone());
+        }
+        s.families.page = Some(Arc::new(page));
+    }),
+    ("family-card", |s| family_card_scene(s, Range::All)),
     ("model-card", |s| card_scene(s, Range::All, false, None)),
     ("model-card-layers", |s| card_scene(s, Range::All, true, Some(104))),
     ("model-card-30d", |s| card_scene(s, Range::D30, false, Some(12))),
@@ -167,6 +189,30 @@ const SCENES: &[Scene] = &[
         synced(s);
         s.page = Page::Models;
         s.models.page = fixture::live_models(Range::All).map(|(page, _)| Arc::new(page));
+    }),
+    ("live-families", |s| {
+        synced(s);
+        s.page = Page::Families;
+        s.families.page = fixture::live_families(Range::All).map(|(page, _)| Arc::new(page));
+    }),
+    ("live-families-open", |s| {
+        synced(s);
+        s.page = Page::Families;
+        if let Some((page, _)) = fixture::live_families(Range::All) {
+            if let Some(top) = page.rows.iter().find(|r| !r.is_other) {
+                s.families.open.insert(top.family.clone());
+            }
+            s.families.page = Some(Arc::new(page));
+        }
+    }),
+    ("live-family-card", |s| {
+        synced(s);
+        if let Some((page, Some(card))) = fixture::live_families(Range::All) {
+            s.page = Page::Families;
+            s.families.page = Some(Arc::new(page));
+            s.open_family(card.family.clone());
+            s.families.snap = Some(state::FamilyCardSnap { family: card.family.clone(), range: Range::All, card: Some(Arc::new(card)) });
+        }
     }),
     ("projects", |s| projects_scene(s, Range::All)),
     ("projects-30d", |s| projects_scene(s, Range::D30)),
@@ -314,6 +360,25 @@ fn project_card_scene(s: &mut State, project: &str, range: Range, tweak: fn(&mut
     s.projects.snap = Some(state::ProjectSnap { project: card.project.clone(), range, card: Some(Arc::new(card)) });
 }
 
+fn family_card_scene(s: &mut State, range: Range) {
+    synced(s);
+    let page = fixture::families(range);
+    let card = fixture::family_card_for(range);
+    s.page = Page::Families;
+    s.families.page = Some(Arc::new(page));
+    s.families.card = Some(state::FamilyCardUi {
+        family: card.family.clone(),
+        range,
+        handovers: true,
+        running_total: true,
+        rolling: false,
+        hover: None,
+        project_sort: state::FamilyProjectSort::Tokens,
+        search: rune::TextEdit::default(),
+    });
+    s.families.snap = Some(state::FamilyCardSnap { family: card.family.clone(), range, card: Some(Arc::new(card)) });
+}
+
 fn card_scene(s: &mut State, range: Range, layers: bool, hover: Option<usize>) {
     models_scene(s, Measure::Tokens);
     let card = fixture::model_card_for(range);
@@ -386,6 +451,49 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
         rt.frame(0.0);
         rt
+    }
+
+    fn families_runtime(card: bool) -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Families;
+        s.families.page = Some(Arc::new(fixture::families(Range::All)));
+        if card {
+            let card = fixture::family_card_for(Range::All);
+            s.families.card = Some(state::FamilyCardUi {
+                family: card.family.clone(),
+                range: Range::All,
+                handovers: true,
+                running_total: true,
+                rolling: false,
+                hover: None,
+                project_sort: state::FamilyProjectSort::Tokens,
+                search: rune::TextEdit::default(),
+            });
+            s.families.snap = Some(state::FamilyCardSnap { family: card.family.clone(), range: Range::All, card: Some(Arc::new(card)) });
+        }
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click_in_view(rt: &mut Runtime<State>, key: &str) {
+        for _ in 0..24 {
+            if let Some((x, y)) = rt.find(key)
+                && y > 100.0
+                && y < 720.0
+            {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                return;
+            }
+            rt.wheel_xy(620.0, 400.0, 0.0, -100.0);
+            rt.frame(1.0 / 60.0);
+        }
+        panic!("{key} never came into view");
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {
@@ -1134,4 +1242,100 @@ mod tests {
         assert!(state::land_activity(&mut s, Ok(fewer)));
         assert_eq!(s.activity.peak, None, "a peak that is gone lets go");
     }
+    #[test]
+    fn family_measure_expansion_and_back_stay_put() {
+        let mut rt = families_runtime(false);
+        let page = Arc::clone(rt.state.families.page.as_ref().unwrap());
+        click(&mut rt, "families/measure/cost");
+        assert_eq!(rt.state.families.measure, Measure::Cost);
+        assert!(Arc::ptr_eq(&page, rt.state.families.page.as_ref().unwrap()), "measure never re-queries");
+        click(&mut rt, "families/row/Claude");
+        assert!(rt.state.families.open.contains("Claude"));
+        assert!(rt.find("families/model/claude-opus-5-5").is_some(), "the model line opened");
+        scroll_down(&mut rt, 1);
+        click(&mut rt, "families/open/Claude");
+        assert!(matches!(rt.state.place(), state::Place::Family { ref family, range: Range::All } if family == "Claude"));
+        let card = fixture::family_card_for(Range::All);
+        rt.update(move |s, _| {
+            state::land_family_card(s, (card.family.clone(), Range::All, Ok(Some(card))));
+        });
+        settle(&mut rt);
+        assert!(rt.find("family-card/daily").is_some());
+        click(&mut rt, "family-card/range/30d");
+        assert_eq!(rt.state.families.card.as_ref().unwrap().range, Range::D30);
+        assert_eq!(rt.state.families.range, Range::All, "the card's range is its own");
+        let model = rt
+            .state
+            .families
+            .card_page()
+            .unwrap()
+            .models
+            .iter()
+            .min_by_key(|m| m.first_ts.unwrap_or(i64::MAX))
+            .unwrap()
+            .model
+            .clone();
+        click_in_view(&mut rt, &format!("family-card/model/{model}"));
+        assert!(matches!(rt.state.place(), state::Place::Model { .. }));
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.families.card.as_ref().unwrap().range, Range::D30, "back returns to the card as it was");
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Families));
+        assert_eq!(rt.state.families.measure, Measure::Cost, "the list kept its measure");
+        assert!(rt.state.families.open.contains("Claude"), "and its open line");
+    }
+
+    #[test]
+    fn family_layers_search_and_sort_never_re_query() {
+        let mut rt = families_runtime(true);
+        let page = Arc::clone(rt.state.families.page.as_ref().unwrap());
+        let snap = Arc::clone(rt.state.families.snap.as_ref().unwrap().card.as_ref().unwrap());
+        click_in_view(&mut rt, "family-card/layer/roll");
+        assert!(rt.state.families.card.as_ref().unwrap().rolling);
+        click_in_view(&mut rt, "family-card/layer/hand");
+        assert!(!rt.state.families.card.as_ref().unwrap().handovers);
+        click_in_view(&mut rt, "family-card/sort/by cost");
+        assert_eq!(rt.state.families.card.as_ref().unwrap().project_sort, state::FamilyProjectSort::Cost);
+        rt.update(|s, _| {
+            s.families.card.as_mut().unwrap().search = rune::TextEdit::new("wack");
+        });
+        assert!(Arc::ptr_eq(&page, rt.state.families.page.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&snap, rt.state.families.snap.as_ref().unwrap().card.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn the_family_chart_answers_the_pointer() {
+        let mut rt = families_runtime(true);
+        scroll_down(&mut rt, 1);
+        hover(&mut rt, "family-chart/hover");
+        assert!(rt.state.families.card.as_ref().unwrap().hover.is_some());
+        assert!(rt.find("family-chart/tip").is_some(), "the day's tooltip opens");
+        let before = Arc::clone(rt.state.families.snap.as_ref().unwrap().card.as_ref().unwrap());
+        rt.update(|s, _| {
+            let mut card = (*before).clone();
+            card.tokens += 1;
+            state::land_family_card(s, (card.family.clone(), Range::All, Ok(Some(card))));
+        });
+        assert!(rt.state.families.card.as_ref().unwrap().hover.is_some(), "hover survives a refresh");
+    }
+
+    #[test]
+    fn a_model_card_opens_its_family_and_back_returns() {
+        let mut rt = models_runtime();
+        let card = fixture::model_card_for(Range::All);
+        let family = card.family.to_string();
+        rt.update(move |s, _| {
+            s.open_card(card.model.clone());
+            state::land_card(s, (card.model.clone(), Range::All, Ok(Some(card))));
+        });
+        settle(&mut rt);
+        click(&mut rt, "card/family-link");
+        assert!(matches!(rt.state.place(), state::Place::Family { family: ref f, range: Range::All } if f == &family));
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert!(matches!(rt.state.place(), state::Place::Model { .. }));
+    }
+
 }

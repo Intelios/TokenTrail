@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use tt_core::aggregate as agg;
 use tt_core::pages::activity::activity_page;
+use tt_core::pages::families::families_page;
+use tt_core::pages::family_card::family_card;
 use tt_core::pages::model_card::model_card;
 use tt_core::pages::models::models_page;
 use tt_core::pages::project_card::project_card;
@@ -60,6 +62,14 @@ fn main() {
     }
     for range in [Range::D30, Range::All] {
         time(&format!("project_card unknown {}", range.label()), || project_card(&store, "unknown", range).map(|_| ()));
+    }
+    for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+        time(&format!("families_page {}", range.label()), || families_page(&store, range).map(|_| ()));
+    }
+    if let Some(f) = &family {
+        for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+            time(&format!("family_card top {}", range.label()), || family_card(&store, f, range).map(|_| ()));
+        }
     }
     time("overview", || agg::overview(&store).map(|_| ()));
     time("daily all", || agg::daily(&store, 0).map(|_| ()));
