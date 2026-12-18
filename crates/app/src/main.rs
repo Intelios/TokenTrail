@@ -50,7 +50,12 @@ fn main() {
     spec.scenes = SCENES;
     spec.setup = Some(|s: &mut State, waker| s.set_waker(waker));
     spec.poll = Some(state::poll);
-    spec.with_init(move || State::new(shared)).run();
+    // Rune owns the title bar: the header is the window's grab area
+    // (`shell::header`). Left to AppKit, a double-click on the bar zoomed
+    // twice, AppKit's own and Rune's, and the window sprang straight back.
+    spec.with_init(move || State::new(shared))
+        .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
+        .run();
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -403,5 +408,35 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.range, Range::D30);
+    }
+
+    /// The header is the title bar: a press there moves the window and a
+    /// double press zooms it exactly once (the app owns the bar, so AppKit
+    /// no longer zooms it a second time). The nav and the page keep their
+    /// presses.
+    #[test]
+    fn the_header_is_the_title_bar_and_zooms_once() {
+        use rune::TitlebarAction;
+        let mut rt = runtime();
+        let click = |rt: &mut rune::Runtime<State>, x: f32, y: f32| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+
+        let (bar_x, bar_y) = (300.0, 12.0);
+        click(&mut rt, bar_x, bar_y);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
+        click(&mut rt, bar_x, bar_y);
+        assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+        assert_eq!(rt.take_titlebar_action(), None);
+
+        let (x, y) = rt.find("nav/models").expect("the models word");
+        click(&mut rt, x, y);
+        assert_eq!(rt.take_titlebar_action(), None);
+        assert_eq!(rt.state.page, Page::Models);
+
+        click(&mut rt, 620.0, 400.0);
+        assert_eq!(rt.take_titlebar_action(), None);
     }
 }

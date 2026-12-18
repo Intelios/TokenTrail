@@ -55,6 +55,9 @@ fn header(s: &State, _cx: &mut Cx<State>) -> El {
 
     row()
         .key("header")
+        // The title bar: drags the window, and a double-click zooms it as
+        // System Settings says. The nav words keep their own presses.
+        .window_drag()
         .w_full()
         .px(GUTTER)
         .pt(28.0)
