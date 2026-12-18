@@ -17,6 +17,8 @@ use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 use tt_core::pages::project_card::{project_card, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectsPage};
 use tt_core::pages::trends::{trends_page, TrendsPage};
+use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, WackCodePage};
+use tt_core::store::Store;
 
 use crate::service::{Command, Shared, Status};
 
@@ -94,6 +96,8 @@ pub enum ProjectSort {
 pub const MODEL_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
 /// Trends looks further back than the other pages, as TT1's did.
 pub const TREND_RANGES: [Range; 4] = [Range::D30, Range::D90, Range::Y1, Range::All];
+/// The windows WackCode's ledger page offers.
+pub const WACKCODE_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
 
 /// What the share-over-time ridgeline shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -155,6 +159,68 @@ pub struct ActivityUi {
 impl ActivityUi {
     pub fn unhover(&mut self) {
         self.peak = None;
+    }
+}
+
+/// WackCode: its range and snapshot, the purpose in focus, open chats and their
+/// call timelines. Local choices never enter a query key; a chat's whole-life
+/// timeline is loaded only while that row is open.
+#[derive(Default)]
+pub struct WackCodeUi {
+    pub range: Range,
+    pub focus: Option<String>,
+    pub hover: Option<usize>,
+    pub open: HashSet<String>,
+    pub revealed: HashSet<String>,
+    pub copied: Option<String>,
+    pub calls: HashMap<String, Result<Vec<WackCodeCall>, String>>,
+    pub page: Option<Arc<WackCodePage>>,
+    pub error: Option<String>,
+    query: Latest<Result<WackCodePage, String>>,
+    timeline_queries: HashMap<String, Latest<Result<Vec<WackCodeCall>, String>>>,
+}
+
+impl WackCodeUi {
+    pub fn is_open(&self, session: &str) -> bool {
+        self.open.contains(session)
+    }
+
+    pub fn toggle_chat(&mut self, session: &str) {
+        if self.open.remove(session) {
+            self.revealed.remove(session);
+            self.timeline_queries.remove(session);
+        } else {
+            self.open.insert(session.to_string());
+        }
+    }
+
+    pub fn retry_calls(&mut self, session: &str) {
+        self.calls.remove(session);
+        self.timeline_queries.remove(session);
+    }
+
+    /// Switch the page's range. Open chats and chart hover belong to the old
+    /// range; a focused purpose stays until the next snapshot says whether it
+    /// still exists.
+    pub fn set_range(&mut self, range: Range) {
+        if self.range == range {
+            return;
+        }
+        self.range = range;
+        self.hover = None;
+        self.close_chats();
+    }
+
+    fn close_chats(&mut self) {
+        self.open.clear();
+        self.revealed.clear();
+        self.calls.clear();
+        self.timeline_queries.clear();
+    }
+
+    fn reload_chats(&mut self) {
+        self.calls.clear();
+        self.timeline_queries.clear();
     }
 }
 
@@ -665,6 +731,7 @@ pub struct State {
     pub trends: TrendsUi,
     pub activity: ActivityUi,
     pub compare: CompareUi,
+    pub wackcode: WackCodeUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -696,6 +763,7 @@ impl State {
             trends: TrendsUi::default(),
             activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
             compare: CompareUi::default(),
+            wackcode: WackCodeUi { range: Range::All, ..WackCodeUi::default() },
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -753,6 +821,12 @@ impl State {
                 .as_deref()
                 .map(|p| crate::pages::compare::figures(p, self.compare.flipped()))
                 .unwrap_or_default(),
+            Place::Page(Page::WackCode) => self
+                .wackcode
+                .page
+                .as_deref()
+                .map(crate::pages::wackcode::figures)
+                .unwrap_or_default(),
             Place::Page(_) => Vec::new(),
         }
     }
@@ -779,6 +853,7 @@ impl State {
                 .page
                 .as_ref()
                 .is_some_and(|p| p.matchup.is_some()),
+            Place::Page(Page::WackCode) => self.wackcode.page.is_some(),
             Place::Page(_) => false,
         }
     }
@@ -897,11 +972,15 @@ impl State {
 
     /// Open `model`'s card at the list's range, from anywhere in the app.
     pub fn open_card(&mut self, model: String) {
+        self.open_card_at(model, self.models.range);
+    }
+
+    /// Open a model card at the range the page the user came from is showing.
+    pub fn open_card_at(&mut self, model: String, range: Range) {
         if matches!(self.place(), Place::Model { model: ref m, .. } if *m == model) {
             return;
         }
         self.push_here();
-        let range = self.models.range;
         self.page = Page::Models;
         self.models.card = Some(CardUi::new(model, range));
         self.offset.set(0.0);
@@ -927,11 +1006,15 @@ impl State {
 
     /// Open `project`'s card at the list's range, from anywhere in the app.
     pub fn open_project(&mut self, project: String) {
+        self.open_project_at(project, self.projects.range);
+    }
+
+    /// Open a project card at the range the page the user came from is showing.
+    pub fn open_project_at(&mut self, project: String, range: Range) {
         if matches!(self.place(), Place::Project { project: ref p, .. } if *p == project) {
             return;
         }
         self.push_here();
-        let range = self.projects.range;
         self.page = Page::Projects;
         self.projects.picking = None;
         self.projects.card = Some(ProjectCardUi::new(project, range));
@@ -1216,6 +1299,43 @@ pub fn land_activity(s: &mut State, result: Result<ActivityPage, String>) -> boo
     }
 }
 
+/// Take in a WackCode snapshot. As `land`: an identical one changes nothing.
+/// A new range closes open chats; a same-range refresh keeps open rows that
+/// are still present and reloads their timelines.
+pub fn land_wackcode(s: &mut State, result: Result<WackCodePage, String>) -> bool {
+    let w = &mut s.wackcode;
+    match result {
+        Ok(page) => {
+            let previous = w.page.as_deref();
+            if previous == Some(&page) {
+                return false;
+            }
+            let first = previous.is_none();
+            let range_changed = previous.is_some_and(|p| p.range != page.range);
+            if range_changed {
+                w.close_chats();
+            } else if !first {
+                w.reload_chats();
+            }
+            let known: HashSet<&str> = page.chat_rows.iter().map(|c| c.session_id.as_str()).collect();
+            w.open.retain(|session| known.contains(session.as_str()));
+            w.revealed.retain(|session| known.contains(session.as_str()));
+            w.focus = w.focus.take().filter(|f| page.purposes.iter().any(|p| &p.name == f));
+            w.hover = None;
+            w.page = Some(Arc::new(page));
+            w.error = None;
+            true
+        }
+        Err(e) => {
+            if w.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            w.error = Some(e);
+            true
+        }
+    }
+}
+
 /// Take in a Compare snapshot. A pair that is no longer in the visible
 /// catalog is cleared back to a chooser rather than silently replaced, and
 /// the chooser stays up until a complete pair's board actually arrives.
@@ -1369,6 +1489,47 @@ pub fn settle_count(s: &mut State, shown: bool, first: bool, answers: bool, from
     }
 }
 
+/// Request and land the call timelines of open WackCode chats. Only rows on
+/// the visible page are asked for; a closed chat keeps whatever already
+/// landed in its cache and drops an in-flight request.
+fn poll_wackcode_calls(s: &mut State, store: &Arc<Store>, generation: u64) -> bool {
+    if s.place() != Place::Page(Page::WackCode) {
+        return false;
+    }
+    let Some(page) = s.wackcode.page.as_ref().map(Arc::clone) else {
+        return false;
+    };
+    let sessions: Vec<String> = s
+        .wackcode
+        .open
+        .iter()
+        .filter(|session| page.chat_rows.iter().any(|c| c.session_id.as_str() == session.as_str()))
+        .cloned()
+        .collect();
+    let mut done = Vec::new();
+    for session in &sessions {
+        if s.wackcode.calls.contains_key(session) {
+            continue;
+        }
+        let key = (session.clone(), generation);
+        let store = Arc::clone(store);
+        let q = s.wackcode.timeline_queries.entry(session.clone()).or_default();
+        q.request_if_changed(&key, move |(session, _)| {
+            wackcode_calls(&store, &session).map_err(|e| e.to_string())
+        });
+        if let Some(result) = q.take() {
+            done.push((session.clone(), result));
+        }
+    }
+    let mut changed = false;
+    for (session, result) in done {
+        s.wackcode.timeline_queries.remove(&session);
+        s.wackcode.calls.insert(session, result);
+        changed = true;
+    }
+    changed
+}
+
 /// Runs at the start of every frame the app is woken for. Returns true only
 /// when something on screen changed: an identical snapshot after a sync that
 /// re-read the same files changes nothing and draws nothing.
@@ -1492,6 +1653,19 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             settle_count(s, shown, first, false, from);
         }
     }
+    if let Some(result) = s.wackcode.query.take() {
+        let shown = s.place() == Place::Page(Page::WackCode);
+        let first = s.wackcode.page.is_none();
+        let answers = s.wackcode.page.as_ref().map(|p| p.range) != Some(s.wackcode.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_wackcode(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+    }
     if let Some((a, b, range, spend, result)) = s.compare.query.take() {
         let key = s.compare.pair_key();
         let current = key.0.as_deref() == a.as_deref()
@@ -1609,6 +1783,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         // generation shows every command counted here.
         let applied = s.shared.applied.load(Ordering::SeqCst);
         let store = Arc::clone(store);
+        let timeline_store = Arc::clone(&store);
         match s.place() {
             Place::Page(Page::Overview) => s.overview_query.request_if_changed(&(s.range, generation), move |(range, _)| {
                 overview_page(&store, range).map_err(|e| e.to_string())
@@ -1664,7 +1839,14 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     },
                 )
             }
+            Place::Page(Page::WackCode) => s.wackcode.query.request_if_changed(
+                &(s.wackcode.range, generation),
+                move |(range, _)| wackcode_page(&store, range).map_err(|e| e.to_string()),
+            ),
             Place::Page(_) => {}
+        }
+        if s.place() == Place::Page(Page::WackCode) {
+            changed |= poll_wackcode_calls(s, &timeline_store, generation);
         }
     }
 

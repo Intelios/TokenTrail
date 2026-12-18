@@ -43,6 +43,7 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
         .or_else(|| crate::pages::projects::wash(s))
         .or_else(|| crate::pages::trends::wash(s))
         .or_else(|| crate::pages::activity::wash(s))
+        .or_else(|| crate::pages::wackcode::wash(s))
     {
         root = root.child(
             el().key("wash")

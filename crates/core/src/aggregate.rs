@@ -7,23 +7,11 @@ use time::macros::format_description;
 
 use crate::families;
 use crate::store::Store;
+use crate::wackcode::{PURPOSE_KEY as WC_KEY, WORK_PURPOSE as WC_WORK};
 
 /// "Total tokens" = input + output + both cache directions. Reasoning tokens
 /// are a subset of output on both Anthropic and OpenAI and never added.
 pub(crate) const TOKENS: &str = "(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)";
-
-/// The key the WackCode page groups calls by. A main-thread call in code mode
-/// ({purpose: 'chat'} with no mode — every record written before Chat mode shipped —
-/// or mode 'code') is the coding agent and surfaces as 'code'; only a chat-mode
-/// main-thread call keeps the 'chat' key, which renders as Chat mode. Every
-/// other purpose is mode-independent. Column references are qualified for the
-/// `u` alias used by the WackCode queries.
-const WC_KEY: &str = "CASE WHEN COALESCE(u.purpose,'chat')='chat' AND COALESCE(u.mode,'code')='code' \
-                      THEN 'code' ELSE COALESCE(u.purpose,'chat') END";
-
-/// Housekeeping purposes support the chat rather than do its work; a session's
-/// headline model list is built from everything else (main thread, sub-agents).
-const WC_WORK: &str = "COALESCE(u.purpose,'chat') NOT IN ('title','compaction','branch_summary','goal_verification','commit_message','step_summary')";
 
 #[derive(Debug, Serialize)]
 pub struct UsagePurposeRow {
@@ -430,7 +418,7 @@ fn model_rows(param: u8) -> impl Fn(&str) -> String {
 /// `LEFT JOIN project_alias pj ON pj.alias = u.project` in its FROM clause, and
 /// must group by the evaluated expression — grouping on `u.project` instead would
 /// split 'unknown' from NULL all over again.
-const PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown')";
+pub(crate) const PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown')";
 
 /// Narrows a query on one named project (never 'unknown') to its own folder and
 /// the folders aliased to it, so SQLite walks `idx_event_project` instead of

@@ -15,6 +15,7 @@ use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
 use tt_core::pages::trends::{trends_page, History, TrendsPage};
+use tt_core::pages::wackcode::{WackCodeCall, WackCodeChat, WackCodeDay, WackCodePage, WackCodeProject, WackCodeShare};
 use tt_core::pages::{peak_day, project_names, CardDay, ProjectPaint};
 use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
 use tt_core::pages::overview::{overview_page, Busiest, DayPoint, ModelShare, OverviewPage, Range, SourceShare};
@@ -1225,4 +1226,257 @@ pub fn activity() -> ActivityPage {
         &fixture_date(0),
         &jiff::tz::TimeZone::UTC,
     )
+}
+
+/// The dev database's WackCode page.
+pub fn live_wackcode(range: Range) -> Option<WackCodePage> {
+    tt_core::pages::wackcode::wackcode_page(&live_store()?, range).ok()
+}
+
+const WACK_PURPOSES: [(&str, f64); 9] = [
+    ("code", 0.52),
+    ("chat", 0.14),
+    ("subagent", 0.11),
+    ("compaction", 0.07),
+    ("title", 0.04),
+    ("branch_summary", 0.04),
+    ("goal_verification", 0.04),
+    ("commit_message", 0.02),
+    ("step_summary", 0.02),
+];
+
+/// A lively deterministic WackCode page in the mockup's shape: 120 days, a
+/// folded idle stretch, all nine purposes, and enough chats to scroll.
+pub fn wackcode() -> WackCodePage {
+    let mut rng = Lcg(9001);
+    let n = 120usize;
+    let mut days: Vec<WackCodeDay> = Vec::with_capacity(n);
+    let mut purpose_totals = vec![0i64; WACK_PURPOSES.len()];
+    for d in 0..n {
+        let date = fixture_date(n - 1 - d);
+        if (68..=74).contains(&d) {
+            days.push(WackCodeDay { date, tokens: 0, calls: 0, by_purpose: vec![0; WACK_PURPOSES.len()] });
+            continue;
+        }
+        let date_parsed = date.parse::<jiff::civil::Date>().unwrap();
+        let weekday = date_parsed.weekday().to_monday_zero_offset();
+        let week = if weekday >= 5 { 0.55 } else { 1.0 };
+        let growth = 0.5 + 0.5 * d as f64 / (n - 1) as f64;
+        let total = ((0.65e6 + rng.next() * rng.next() * 4.5e6) * growth * week) as i64;
+        let noise: Vec<f64> = WACK_PURPOSES.iter().map(|_| 0.65 + 0.7 * rng.next()).collect();
+        let weighted: f64 = WACK_PURPOSES.iter().zip(&noise).map(|(p, x)| p.1 * x).sum();
+        let mut by_purpose = Vec::with_capacity(WACK_PURPOSES.len());
+        for (i, p) in WACK_PURPOSES.iter().enumerate() {
+            let v = if i == 0 {
+                0
+            } else {
+                ((total as f64) * (p.1 * noise[i] / weighted)) as i64
+            };
+            by_purpose.push(v);
+        }
+        // Make the parts add up to the day's total, with the rounding in code.
+        let others: i64 = by_purpose.iter().skip(1).sum();
+        by_purpose[0] = (total - others).max(0);
+        let day_total: i64 = by_purpose.iter().sum();
+        for (i, v) in by_purpose.iter().enumerate() {
+            purpose_totals[i] += *v;
+        }
+        let calls = (day_total / 34_000).max(1);
+        days.push(WackCodeDay { date, tokens: day_total, calls, by_purpose });
+    }
+    let total_tokens: i64 = purpose_totals.iter().sum();
+    let active_days = days.iter().filter(|d| d.calls > 0).count() as i64;
+    let calls = days.iter().map(|d| d.calls).sum::<i64>();
+    let failed = (calls / 50).max(1);
+    let cancelled = (calls / 90).max(1);
+    let completed = (calls - failed - cancelled).max(0);
+    let subagent_tokens = purpose_totals[2];
+    let subagent_calls = (subagent_tokens / 31_000).max(1);
+    let cost_usd = Some(total_tokens as f64 / 1_000_000.0 * 0.42);
+    let purposes: Vec<WackCodeShare> = WACK_PURPOSES
+        .iter()
+        .zip(purpose_totals.iter())
+        .map(|((name, _), tokens)| {
+            WackCodeShare { name: (*name).to_string(), tokens: *tokens, calls: (*tokens / 34_000).max(1) }
+        })
+        .collect();
+
+    let models = {
+        let defs = [
+            ("claude opus 5.5", 0.32),
+            ("gpt 6.3 astra", 0.24),
+            ("deepseek v4 pro", 0.16),
+            ("kimi k3.1 pro", 0.11),
+            ("glm 5.3 flash", 0.09),
+            ("gpt 6.2 sol", 0.05),
+            ("claude haiku 5.5", 0.03),
+        ];
+        defs.iter()
+            .map(|(name, share)| {
+                let tokens = (total_tokens as f64 * share) as i64;
+                WackCodeShare { name: (*name).to_string(), tokens, calls: (tokens / 34_000).max(1) }
+            })
+            .collect()
+    };
+    let modes = vec![
+        WackCodeShare { name: "code".into(), tokens: total_tokens * 86 / 100, calls: calls * 86 / 100 },
+        WackCodeShare { name: "chat".into(), tokens: total_tokens - total_tokens * 86 / 100, calls: calls - calls * 86 / 100 },
+    ];
+    let providers = [
+        ("openai", 0.35),
+        ("anthropic", 0.32),
+        ("z.ai", 0.14),
+        ("deepseek", 0.11),
+        ("openrouter", 0.08),
+    ]
+    .iter()
+    .map(|(name, share)| {
+        let tokens = (total_tokens as f64 * share) as i64;
+        WackCodeShare { name: (*name).to_string(), tokens, calls: (tokens / 34_000).max(1) }
+    })
+    .collect();
+    let project_defs = [
+        ("/Users/me/dev/wackcode", "wackcode", 0.42),
+        ("/Users/me/dev/TokenTrail", "TokenTrail", 0.24),
+        ("/Users/me/dev/GitHub/WackChatter", "WackChatter", 0.12),
+        ("/Users/me/dev/tokentrail-2", "tokentrail-2", 0.10),
+        ("/Users/me/dev/site", "site", 0.06),
+        ("unknown", "unknown", 0.06),
+    ];
+    let projects: Vec<WackCodeProject> = project_defs
+        .iter()
+        .enumerate()
+        .map(|(i, (project, label, share))| {
+            let tokens = (total_tokens as f64 * share) as i64;
+            WackCodeProject {
+                project: (*project).to_string(),
+                label: (*label).to_string(),
+                tokens,
+                calls: (tokens / 34_000).max(1),
+                paint: ProjectPaint {
+                    pin: None,
+                    slot: if *project == "unknown" { None } else { Some(i) },
+                },
+            }
+        })
+        .collect();
+
+    let mut chat_rows = Vec::new();
+    for i in 0..18usize {
+        let back = (i * 5 + (rng.next() * 3.0) as usize).min(118);
+        let hour = 8 + (rng.next() * 14.0) as u32;
+        let minute = (rng.next() * 60.0) as u32;
+        let session: String = (0..16).map(|_| format!("{:x}", (rng.next() * 16.0) as u32)).collect();
+        let pi = match rng.next() {
+            x if x < 0.42 => 0,
+            x if x < 0.66 => 1,
+            x if x < 0.78 => 2,
+            x if x < 0.88 => 3,
+            x if x < 0.94 => 4,
+            _ => 5,
+        };
+        let (project, project_label, paint) = (
+            projects[pi].project.clone(),
+            projects[pi].label.clone(),
+            projects[pi].paint.clone(),
+        );
+        let mode = if i % 7 == 0 { "chat" } else { "code" }.to_string();
+        let main_models = ["claude opus 5.5", "gpt 6.3 astra", "deepseek v4 pro", "kimi k3.1 pro", "glm 5.3 flash"];
+        let first_model = main_models[i % main_models.len()].to_string();
+        let second = main_models[(i + 2) % main_models.len()].to_string();
+        let models = if i % 4 == 0 { vec![first_model, second] } else { vec![first_model] };
+        let call_count = if i == 0 { 64 } else { 4 + (rng.next() * 28.0) as i64 };
+        let subagents = if mode == "code" && rng.next() < 0.5 { 1 + (rng.next() * 4.0) as i64 } else { 0 };
+        let tokens = call_count * (18_000 + (rng.next() * 60_000.0) as i64);
+        let failed = if rng.next() < 0.2 { 1 } else { 0 };
+        let cancelled = if rng.next() < 0.12 { 1 } else { 0 };
+        let completed = (call_count - failed - cancelled).max(0);
+        let first_ts = fixture_ts(back, hour, minute);
+        let span = 2 + (rng.next() * rng.next() * 150.0) as i64;
+        chat_rows.push(WackCodeChat {
+            session_id: session,
+            project,
+            project_label,
+            project_paint: paint,
+            models,
+            calls: call_count,
+            subagents,
+            tokens,
+            cost_usd: Some(tokens as f64 / 1_000_000.0 * 0.42),
+            completed,
+            failed,
+            cancelled,
+            first_ts,
+            last_ts: first_ts + span * 60_000,
+            mode,
+        });
+    }
+    chat_rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| b.session_id.cmp(&a.session_id)));
+
+    WackCodePage {
+        range: Range::All,
+        has_history: true,
+        total_tokens,
+        cost_usd,
+        calls,
+        chats: chat_rows.len() as i64,
+        active_days,
+        completed,
+        failed,
+        cancelled,
+        subagent_tokens,
+        subagent_calls,
+        purposes,
+        days,
+        models,
+        modes,
+        providers,
+        projects,
+        project_pins: Vec::new(),
+        chat_rows,
+    }
+}
+
+/// Calls for one fixture chat's expanded timeline, including a long first
+/// chat so the sixty-call fold has something to hide.
+pub fn wackcode_calls_for(c: &WackCodeChat) -> Vec<WackCodeCall> {
+    let n = c.calls.max(1) as usize;
+    let start = c.first_ts;
+    let end = c.last_ts.max(start + n as i64 * 60_000);
+    let step = ((end - start) / n as i64).max(1_000);
+    let main = if c.mode == "chat" { "chat" } else { "code" };
+    let mut out = Vec::with_capacity(n);
+    let mut bad = 0usize;
+    for i in 0..n {
+        let purpose = match (i % 13, c.mode.as_str()) {
+            (0, _) => "title",
+            (6, "code") => "subagent",
+            (9, _) => "compaction",
+            (11, _) => "commit_message",
+            _ => main,
+        };
+        let is_bad = bad < (c.failed + c.cancelled) as usize && i + 1 == n - bad;
+        let outcome = if is_bad {
+            let o = if bad < c.failed as usize { "failed" } else { "cancelled" };
+            bad += 1;
+            o
+        } else {
+            "completed"
+        };
+        let subagent_id = if purpose == "subagent" {
+            Some(format!("child-{:02}", i % (c.subagents.max(1) as usize) + 1))
+        } else {
+            None
+        };
+        out.push(WackCodeCall {
+            ts: start + i as i64 * step,
+            purpose: purpose.to_string(),
+            subagent_id,
+            model: c.models.get(i % c.models.len().max(1)).cloned().unwrap_or_else(|| "claude opus 5.5".into()),
+            outcome: outcome.to_string(),
+            tokens: (c.tokens as f64 / n as f64 * (0.6 + 0.8 * ((i * 7) % 10) as f64 / 10.0)) as i64,
+            duration_ms: 1_000 + (i as i64 % 17) * 1_500,
+        });
+    }
+    out
 }

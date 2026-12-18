@@ -17,4 +17,5 @@ pub mod project_id;
 mod schema;
 pub mod store;
 pub mod tt1_import;
+mod wackcode;
 pub mod wackchatter;

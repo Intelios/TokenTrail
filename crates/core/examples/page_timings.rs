@@ -21,6 +21,7 @@ use tt_core::pages::models::models_page;
 use tt_core::pages::project_card::project_card;
 use tt_core::pages::projects::projects_page;
 use tt_core::pages::trends::trends_page;
+use tt_core::pages::wackcode::{wackcode_calls, wackcode_page};
 use tt_core::pages::overview::{overview_page, Range};
 use tt_core::store::Store;
 
@@ -56,6 +57,14 @@ fn main() {
         time(&format!("trends_page {}", range.label()), || trends_page(&store, range).map(|_| ()));
     }
     time("activity_page", || activity_page(&store).map(|_| ()));
+    for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+        time(&format!("wackcode_page {}", range.label()), || wackcode_page(&store, range).map(|_| ()));
+    }
+    if let Ok(page) = wackcode_page(&store, Range::All) {
+        if let Some(chat) = page.chat_rows.first() {
+            time("wackcode_calls first", || wackcode_calls(&store, &chat.session_id).map(|_| ()));
+        }
+    }
     if let Ok(catalog) = agg::measured_model_catalog(&store) {
         if catalog.len() >= 2 {
             let (a, b) = (&catalog[0].model, &catalog[1].model);

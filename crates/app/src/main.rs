@@ -72,6 +72,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Trends) => pages::trends::view(s, cx),
         Place::Page(Page::Activity) => pages::activity::view(s, cx),
         Place::Page(Page::Compare) => pages::compare::view(s, cx),
+        Place::Page(Page::WackCode) => pages::wackcode::view(s, cx),
         Place::Page(other) => unbuilt(other),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
@@ -331,6 +332,19 @@ const SCENES: &[Scene] = &[
         s.page = Page::Activity;
         s.activity.page = fixture::live_activity().map(Arc::new);
     }),
+    ("wackcode", |s| wackcode_scene(s, None, false)),
+    ("wackcode-focus", |s| wackcode_scene(s, Some("subagent"), false)),
+    ("wackcode-hover", |s| {
+        wackcode_scene(s, None, false);
+        s.wackcode.hover = Some(90);
+    }),
+    ("wackcode-chat", |s| wackcode_scene(s, None, true)),
+    ("live-wackcode", |s| {
+        synced(s);
+        s.page = Page::WackCode;
+        s.wackcode.range = Range::All;
+        s.wackcode.page = fixture::live_wackcode(Range::All).map(Arc::new);
+    }),
     ("compare", |s| {
         synced(s);
         s.page = Page::Compare;
@@ -412,6 +426,21 @@ fn activity_scene(s: &mut State, window: Range) {
     s.page = Page::Activity;
     s.activity.window = window;
     s.activity.page = Some(Arc::new(fixture::activity()));
+}
+
+fn wackcode_scene(s: &mut State, focus: Option<&str>, open_first: bool) {
+    synced(s);
+    s.page = Page::WackCode;
+    s.wackcode.range = Range::All;
+    s.wackcode.focus = focus.map(str::to_string);
+    let page = fixture::wackcode();
+    if open_first
+        && let Some(c) = page.chat_rows.first()
+    {
+        s.wackcode.open.insert(c.session_id.clone());
+        s.wackcode.calls.insert(c.session_id.clone(), Ok(fixture::wackcode_calls_for(c)));
+    }
+    s.wackcode.page = Some(Arc::new(page));
 }
 
 fn projects_scene(s: &mut State, range: Range) {
@@ -1731,6 +1760,207 @@ mod tests {
             assert_eq!(rt.state.compare.second, None);
             assert_eq!(rt.state.compare.choosing, Some(CompareSide::Second));
         }
+    }
+
+
+    fn wackcode_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::WackCode;
+        s.wackcode.range = Range::All;
+        s.wackcode.page = Some(Arc::new(fixture::wackcode()));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 2000.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn wackcode_focus_copy_and_open_stay_local() {
+        let mut rt = wackcode_runtime();
+        let page = Arc::clone(rt.state.wackcode.page.as_ref().unwrap());
+        let first = page.chat_rows[0].session_id.clone();
+        let second = page.chat_rows[1].session_id.clone();
+
+        click(&mut rt, "wackcode/legend/subagent");
+        assert_eq!(rt.state.wackcode.focus.as_deref(), Some("subagent"));
+        assert!(rt.find("wackcode/layer/code").is_some(), "the chart keeps its layers");
+        click(&mut rt, "wackcode/legend/subagent");
+        assert_eq!(rt.state.wackcode.focus, None);
+
+        let row = format!("wackcode/chat/{first}");
+        let copy = format!("wackcode/chat/{first}/copy");
+        let (rx, ry) = rt.find(&row).unwrap();
+        rt.pointer_move(rx, ry);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &copy);
+        assert_eq!(rt.state.wackcode.copied.as_deref(), Some(first.as_str()));
+        assert!(!rt.state.wackcode.is_open(&first), "copying must not open the chat row");
+
+        // The first fixture chat has more than sixty calls: the timeline opens
+        // with sixty and a clickable reveal for the rest.
+        let calls = fixture::wackcode_calls_for(&page.chat_rows[0]);
+        let first_key = first.clone();
+        rt.update(move |s, _| {
+            s.wackcode.calls.insert(first_key.clone(), Ok(calls));
+        });
+        click(&mut rt, &format!("wackcode/chat/{second}"));
+        click(&mut rt, &row);
+        assert!(rt.state.wackcode.is_open(&first) && rt.state.wackcode.is_open(&second), "several chats open together");
+        settle(&mut rt);
+        assert!(rt.find(&format!("wackcode/timeline/{first}")).is_some(), "the open row has its timeline");
+        assert!(rt.find(&format!("wackcode/more/{first}")).is_some(), "the sixty-call fold is offered");
+        let (sx, sy) = rt.find(&format!("wackcode/timeline-scroll/{first}")).unwrap();
+        for _ in 0..10 {
+            rt.wheel_xy(sx, sy, 0.0, -300.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        click(&mut rt, &format!("wackcode/more/{first}"));
+        assert!(rt.state.wackcode.revealed.contains(&first));
+        assert!(rt.find(&format!("wackcode/more/{first}")).is_none(), "the rest of the calls are shown");
+
+        // A failed timeline offers a retry that drops the error for a fresh load.
+        let second_key = second.clone();
+        rt.update(move |s, _| {
+            s.wackcode.calls.insert(second_key.clone(), Err("read failed".into()));
+        });
+        settle(&mut rt);
+        assert!(rt.find(&format!("wackcode/retry/{second}")).is_some());
+        click(&mut rt, &format!("wackcode/retry/{second}"));
+        assert!(!rt.state.wackcode.calls.contains_key(&second), "retry clears the failure");
+
+        click(&mut rt, &row);
+        assert!(!rt.state.wackcode.is_open(&first), "clicking the row again closes it");
+
+        let (project_key, project) = {
+            let p = rt.state.wackcode.page.as_ref().unwrap();
+            let p = p.projects.iter().find(|p| p.project != "unknown").unwrap();
+            (format!("wackcode/project/{}", p.project), p.project.clone())
+        };
+        click(&mut rt, &project_key);
+        assert_eq!(rt.state.projects.card.as_ref().map(|c| c.project.as_str()), Some(project.as_str()));
+        assert_eq!(rt.state.projects.card.as_ref().map(|c| c.range), Some(Range::All));
+        rt.update(|s, tx| {
+            s.back(tx);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::WackCode);
+
+        // The purpose focus survives the card trip; the card opens at this
+        // page's range and Back returns here.
+        click(&mut rt, "wackcode/legend/subagent");
+        let model = page.models[0].name.clone();
+        click(&mut rt, &format!("wackcode/model-row/{model}"));
+        let card = rt.state.models.card.as_ref().expect("the model row opened its card");
+        assert_eq!(card.model, model);
+        assert_eq!(card.range, Range::All);
+        rt.update(|s, tx| {
+            s.back(tx);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.page, Page::WackCode);
+        assert_eq!(rt.state.wackcode.focus.as_deref(), Some("subagent"));
+
+        // A range switch closes open chats and clears their timelines, while
+        // a focus purpose survives until the next snapshot decides.
+        rt.update(|s, _| { s.wackcode.open.insert(first.clone()); });
+        rt.update(|s, _| s.wackcode.set_range(Range::D30));
+        assert_eq!(rt.state.wackcode.range, Range::D30);
+        assert!(rt.state.wackcode.open.is_empty());
+        assert!(rt.state.wackcode.calls.is_empty());
+        assert_eq!(rt.state.wackcode.focus.as_deref(), Some("subagent"));
+    }
+
+    #[test]
+    fn wackcode_loads_a_timeline_on_open_and_refreshes_it_on_data_change() {
+        use std::time::{Duration, Instant};
+        let now = jiff::Timestamp::now().as_millisecond();
+        let store = tt_core::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let ev = |id: &str, ts: i64, tokens: i64, purpose: &str| {
+            tt_core::models::UsageEvent {
+                source: tt_core::models::Source::WackCode,
+                source_event_id: id.into(),
+                ts,
+                session_id: Some("session-w".into()),
+                project: Some("/repo".into()),
+                provider: Some("anthropic".into()),
+                provider_name: None,
+                model: Some("claude-opus-5-5".into()),
+                input_tokens: tokens,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_write_1h_tokens: None,
+                duration_ms: Some(1_000),
+                ttft_ms: None,
+                is_subagent: false,
+                estimated: false,
+                purpose: Some(purpose.into()),
+                outcome: Some("completed".into()),
+                workspace: None,
+                subagent_id: None,
+                mode: None,
+            }
+        };
+        store
+            .insert_events(&[ev("a", now - 120_000, 100, "chat"), ev("b", now - 60_000, 40, "title")])
+            .unwrap();
+        let shared = Arc::new(Shared::default());
+        shared.store.set(Arc::new(store)).ok().unwrap();
+        let mut s = State::new(Arc::clone(&shared));
+        s.page = Page::WackCode;
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 1200.0), env);
+        rt.frame(0.0);
+        let settle_query = |rt: &mut Runtime<State>, cond: &dyn Fn(&State) -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut tx = rune::Tx::at(0.0);
+                state::poll(&mut rt.state, 0.0, &mut tx);
+                if cond(&rt.state) {
+                    return;
+                }
+                assert!(Instant::now() < until, "query did not land");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle_query(&mut rt, &|st| st.wackcode.page.is_some());
+        rt.update(|_, _| {});
+        settle(&mut rt);
+        let page = Arc::clone(rt.state.wackcode.page.as_ref().unwrap());
+        assert_eq!(page.calls, 2);
+        assert_eq!(page.chat_rows[0].session_id, "session-w");
+        let row = "wackcode/chat/session-w";
+        let (rx, ry) = rt.find(row).unwrap();
+        rt.pointer_move(rx, ry);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, row);
+        assert!(rt.state.wackcode.is_open("session-w"));
+        settle_query(&mut rt, &|st| st.wackcode.calls.contains_key("session-w"));
+        rt.update(|_, _| {});
+        settle(&mut rt);
+        let calls = rt.state.wackcode.calls.get("session-w").unwrap().as_ref().unwrap();
+        assert_eq!(calls.len(), 2, "the whole chat loads, not only the range");
+        assert_eq!(calls[0].purpose, "code", "legacy main calls read as code");
+        assert_eq!(calls[1].purpose, "title");
+        assert!(rt.find("wackcode/calls/session-w").is_some());
+
+        // Closing keeps the loaded cache; reopening is immediate.
+        click(&mut rt, row);
+        assert!(rt.state.wackcode.calls.contains_key("session-w"));
+        click(&mut rt, row);
+        assert!(rt.find("wackcode/calls/session-w").is_some());
+
+        // A WackCode snapshot refresh keeps the open row and reloads its calls.
+        rt.update(|s, _| {
+            let mut next = s.wackcode.page.as_deref().unwrap().clone();
+            next.total_tokens += 1;
+            assert!(state::land_wackcode(s, Ok(next)));
+        });
+        assert!(rt.state.wackcode.is_open("session-w"));
+        assert!(!rt.state.wackcode.calls.contains_key("session-w"));
+        settle_query(&mut rt, &|st| st.wackcode.calls.contains_key("session-w"));
     }
 
 }
