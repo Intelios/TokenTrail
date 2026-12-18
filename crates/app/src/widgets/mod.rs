@@ -1,5 +1,6 @@
 pub mod bars;
 pub mod columns;
+pub mod compare_chart;
 pub mod daily_bars;
 pub mod daily_stack;
 pub mod family_chart;

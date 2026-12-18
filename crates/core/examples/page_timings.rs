@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use tt_core::aggregate as agg;
 use tt_core::pages::activity::activity_page;
+use tt_core::pages::compare::{compare_page, Spend};
 use tt_core::pages::families::families_page;
 use tt_core::pages::family_card::family_card;
 use tt_core::pages::model_card::model_card;
@@ -55,6 +56,16 @@ fn main() {
         time(&format!("trends_page {}", range.label()), || trends_page(&store, range).map(|_| ()));
     }
     time("activity_page", || activity_page(&store).map(|_| ()));
+    if let Ok(catalog) = agg::measured_model_catalog(&store) {
+        if catalog.len() >= 2 {
+            let (a, b) = (&catalog[0].model, &catalog[1].model);
+            for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+                time(&format!("compare_page {}", range.label()), || {
+                    compare_page(&store, Some(a), Some(b), range, Spend::Ten).map(|_| ())
+                });
+            }
+        }
+    }
     if let Some(p) = &project {
         for range in [Range::D7, Range::D30, Range::D90, Range::All] {
             time(&format!("project_card top {}", range.label()), || project_card(&store, p, range).map(|_| ()));

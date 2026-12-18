@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::activity::{activity_page, ActivityPage};
+use tt_core::pages::compare::{compare_page, ComparePage, Spend as SpendAmount};
 use tt_core::pages::families::{families_page, FamiliesPage};
 use tt_core::pages::family_card::{family_card, FamilyCard};
 use tt_core::pages::model_card::{model_card, ModelCard};
@@ -154,6 +155,104 @@ pub struct ActivityUi {
 impl ActivityUi {
     pub fn unhover(&mut self) {
         self.peak = None;
+    }
+}
+
+/// Which quiet comparison fills the side panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareLens {
+    #[default]
+    Tape,
+    Meet,
+    Rhythm,
+}
+
+/// The race chart's two readings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RaceMode {
+    #[default]
+    Daily,
+    Running,
+}
+
+/// Which seat the chooser is filling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareSide {
+    First,
+    Second,
+}
+
+/// (canonical first, canonical second, range, spend, result).
+type CompareResult = (Option<String>, Option<String>, Range, SpendAmount, Result<ComparePage, String>);
+
+/// Compare: the chosen pair, what the chooser is doing, and the page's local
+/// switches. A swap changes only the order these are shown in, never the query.
+pub struct CompareUi {
+    pub first: Option<String>,
+    pub second: Option<String>,
+    pub range: Range,
+    pub spend: SpendAmount,
+    pub lens: CompareLens,
+    pub mode: RaceMode,
+    pub choosing: Option<CompareSide>,
+    pub search_first: TextEdit,
+    pub search_second: TextEdit,
+    /// The model under the pointer in either picker, shown in the preview.
+    pub preview: Option<String>,
+    pub hover: Option<usize>,
+    pub page: Option<Arc<ComparePage>>,
+    pub error: Option<String>,
+    query: Latest<CompareResult>,
+}
+
+impl Default for CompareUi {
+    fn default() -> Self {
+        CompareUi {
+            first: None,
+            second: None,
+            range: Range::All,
+            spend: SpendAmount::Ten,
+            lens: CompareLens::Tape,
+            mode: RaceMode::Daily,
+            choosing: Some(CompareSide::First),
+            search_first: TextEdit::default(),
+            search_second: TextEdit::default(),
+            preview: None,
+            hover: None,
+            page: None,
+            error: None,
+            query: Latest::default(),
+        }
+    }
+}
+
+impl CompareUi {
+    /// The two named sides, sorted when both are present so swapping does not
+    /// change the query key.
+    pub fn pair_key(&self) -> (Option<String>, Option<String>) {
+        match (&self.first, &self.second) {
+            (Some(a), Some(b)) if b < a => (Some(b.clone()), Some(a.clone())),
+            (Some(a), Some(b)) => (Some(a.clone()), Some(b.clone())),
+            (Some(a), None) => (Some(a.clone()), None),
+            (None, Some(b)) => (Some(b.clone()), None),
+            _ => (None, None),
+        }
+    }
+
+    /// Whether the landed snapshot is shown with its sides exchanged.
+    pub fn flipped(&self) -> bool {
+        match (self.first.as_deref(), self.page.as_deref().and_then(|p| p.matchup.as_ref())) {
+            (Some(first), Some(m)) => first != m.first.model,
+            _ => false,
+        }
+    }
+
+    /// The board to draw, in the order the pair bar currently shows it.
+    pub fn matchup(&self) -> Option<tt_core::pages::compare::Matchup> {
+        self.page
+            .as_deref()
+            .and_then(|p| p.matchup.as_ref())
+            .map(|m| m.oriented(self.flipped()))
     }
 }
 
@@ -565,6 +664,7 @@ pub struct State {
     pub projects: ProjectsUi,
     pub trends: TrendsUi,
     pub activity: ActivityUi,
+    pub compare: CompareUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -595,6 +695,7 @@ impl State {
             projects: ProjectsUi::default(),
             trends: TrendsUi::default(),
             activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
+            compare: CompareUi::default(),
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -646,6 +747,12 @@ impl State {
                 .as_deref()
                 .map(|p| crate::pages::activity::figures(p, self.activity.window))
                 .unwrap_or_default(),
+            Place::Page(Page::Compare) => self
+                .compare
+                .page
+                .as_deref()
+                .map(|p| crate::pages::compare::figures(p, self.compare.flipped()))
+                .unwrap_or_default(),
             Place::Page(_) => Vec::new(),
         }
     }
@@ -667,6 +774,11 @@ impl State {
             Place::Project { .. } => self.projects.card_page().is_some(),
             Place::Page(Page::Trends) => self.trends.page.is_some(),
             Place::Page(Page::Activity) => self.activity.page.is_some(),
+            Place::Page(Page::Compare) => self
+                .compare
+                .page
+                .as_ref()
+                .is_some_and(|p| p.matchup.is_some()),
             Place::Page(_) => false,
         }
     }
@@ -1104,6 +1216,82 @@ pub fn land_activity(s: &mut State, result: Result<ActivityPage, String>) -> boo
     }
 }
 
+/// Take in a Compare snapshot. A pair that is no longer in the visible
+/// catalog is cleared back to a chooser rather than silently replaced, and
+/// the chooser stays up until a complete pair's board actually arrives.
+pub fn land_compare(
+    s: &mut State,
+    (a, b, _range, _spend, result): CompareResult,
+) -> bool {
+    let c = &mut s.compare;
+    let page = match result {
+        Ok(page) => page,
+        Err(e) => {
+            if c.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            c.error = Some(e);
+            return true;
+        }
+    };
+    let mut changed = false;
+    let known = |model: &str| page.catalog.iter().any(|m| m.model == model);
+    if c.first.as_deref().is_some_and(|m| !known(m)) {
+        c.first = None;
+        c.choosing = Some(CompareSide::First);
+        c.search_first = TextEdit::default();
+        c.search_second = TextEdit::default();
+        c.preview = None;
+        changed = true;
+    }
+    if c.second.as_deref().is_some_and(|m| !known(m)) {
+        c.second = None;
+        c.choosing = Some(CompareSide::Second);
+        c.search_first = TextEdit::default();
+        c.search_second = TextEdit::default();
+        c.preview = None;
+        changed = true;
+    }
+    if (a.is_some() || b.is_some()) && (c.first.is_none() || c.second.is_none()) {
+        c.choosing = Some(if c.first.is_none() { CompareSide::First } else { CompareSide::Second });
+        changed = true;
+    }
+    let same = c.page.as_deref() == Some(&page);
+    if !same {
+        let old_key = c.page.as_ref().map(|p| {
+            let pair = p.matchup.as_ref().map(|m| {
+                (m.first.model.clone(), m.second.model.clone(), m.mileage.spend)
+            });
+            (p.range, pair)
+        });
+        let new_key = page.range;
+        let new_pair = page.matchup.as_ref().map(|m| {
+            (m.first.model.clone(), m.second.model.clone(), m.mileage.spend)
+        });
+        let data_moved = old_key != Some((new_key, new_pair));
+        if data_moved || c.hover.is_some_and(|h| page.matchup.as_ref().is_none_or(|m| h >= m.race.columns.len())) {
+            c.hover = None;
+        }
+        c.page = Some(Arc::new(page));
+        changed = true;
+    }
+    if c.page.as_ref().is_some_and(|p| p.matchup.is_some()) {
+        if c.choosing.is_some() || !same {
+            c.choosing = None;
+            c.search_first = TextEdit::default();
+            c.search_second = TextEdit::default();
+            c.preview = None;
+        }
+    } else if c.first.is_some() && c.second.is_some() && c.choosing.is_none() {
+        c.choosing = Some(CompareSide::First);
+    }
+    if c.error.is_some() {
+        c.error = None;
+        changed = true;
+    }
+    changed
+}
+
 /// Take in a project card snapshot, as `land_card`.
 pub fn land_project_card(s: &mut State, (project, range, result): (String, Range, Result<Option<ProjectCard>, String>)) -> bool {
     let p = &mut s.projects;
@@ -1304,6 +1492,67 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             settle_count(s, shown, first, false, from);
         }
     }
+    if let Some((a, b, range, spend, result)) = s.compare.query.take() {
+        let key = s.compare.pair_key();
+        let current = key.0.as_deref() == a.as_deref()
+            && key.1.as_deref() == b.as_deref()
+            && s.compare.range == range
+            && s.compare.spend == spend;
+        if current {
+            let shown = s.place() == Place::Page(Page::Compare);
+            let old = s.compare.page.as_ref().and_then(|p| p.matchup.as_ref());
+            let first = old.is_none();
+            let answers = old.is_some_and(|m| {
+                let new = result.as_ref().ok().and_then(|p| p.matchup.as_ref());
+                new.is_some_and(|n| {
+                    n.first.model != m.first.model
+                        || n.second.model != m.second.model
+                        || n.mileage.spend != m.mileage.spend
+                        || s.compare.page.as_ref().is_some_and(|p| p.range != range)
+                })
+            });
+            let mut from = if shown && !first { Some(s.figures()) } else { None };
+            if let (Some(f), Some(old_m), Ok(_), Some(new_m)) =
+                (from.as_mut(), old, &result, result.as_ref().ok().and_then(|p| p.matchup.as_ref()))
+            {
+                let pair_changed = old_m.first.model != new_m.first.model
+                    || old_m.second.model != new_m.second.model;
+                if pair_changed {
+                    // A new model counts from the figure that stood in its
+                    // seat, so changing the matchup still answers in a sweep.
+                    let flipped = s.compare.first.as_deref().is_some_and(|m| m != new_m.first.model);
+                    let shown_m = new_m.oriented(flipped);
+                    let old_tokens = [old_m.first.tokens as f64, old_m.second.tokens as f64];
+                    let old_spend = [
+                        old_m.mileage.first_tokens.unwrap_or(0.0),
+                        old_m.mileage.second_tokens.unwrap_or(0.0),
+                    ];
+                    let old_wins = [old_m.race.first_wins as f64, old_m.race.second_wins as f64];
+                    for (i, side) in [&shown_m.first, &shown_m.second].iter().enumerate() {
+                        // A model that stayed keeps its own old figure.
+                        if side.model == old_m.first.model || side.model == old_m.second.model {
+                            continue;
+                        }
+                        f.insert(format!("compare/tokens/{}", side.model), old_tokens[i]);
+                        f.insert(format!("compare/spend/{}", side.model), old_spend[i]);
+                        f.insert(format!("compare/wins/{}", side.model), old_wins[i]);
+                    }
+                }
+            }
+            if land_compare(s, (a, b, range, spend, result)) {
+                changed = true;
+                let board = s.compare.page.as_ref().is_some_and(|p| p.matchup.is_some());
+                if board {
+                    settle_count(s, shown, first, answers, from);
+                    if answers || first {
+                        tx.animated();
+                    }
+                } else if shown {
+                    s.counter = None;
+                }
+            }
+        }
+    }
     if let Some(result) = s.models.card_query.take() {
         let shown = s.page == Page::Models && s.models.card.as_ref().is_some_and(|ui| ui.model == result.0);
         let (first, answers) = match (s.models.card.as_ref(), s.models.snap.as_ref()) {
@@ -1403,6 +1652,18 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Place::Page(Page::Activity) => s.activity.query.request_if_changed(&generation, move |_| {
                 activity_page(&store).map_err(|e| e.to_string())
             }),
+            Place::Page(Page::Compare) => {
+                let (a, b) = s.compare.pair_key();
+                let (range, spend) = (s.compare.range, s.compare.spend);
+                s.compare.query.request_if_changed(
+                    &(a.clone(), b.clone(), range, spend, generation),
+                    move |(a, b, range, spend, _)| {
+                        let result = compare_page(&store, a.as_deref(), b.as_deref(), range, spend)
+                            .map_err(|e| e.to_string());
+                        (a.clone(), b.clone(), range, spend, result)
+                    },
+                )
+            }
             Place::Page(_) => {}
         }
     }

@@ -71,6 +71,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Project { .. } => pages::project_card::view(s, cx),
         Place::Page(Page::Trends) => pages::trends::view(s, cx),
         Place::Page(Page::Activity) => pages::activity::view(s, cx),
+        Place::Page(Page::Compare) => pages::compare::view(s, cx),
         Place::Page(other) => unbuilt(other),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
@@ -95,6 +96,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.back(tx);
         }
         Place::Page(Page::Models) if !s.models.search.text.is_empty() => s.models.search = rune::TextEdit::default(),
+        Place::Page(Page::Compare) if s.compare.choosing.is_some() => {
+            if !s.compare.search_first.text.is_empty() || !s.compare.search_second.text.is_empty() {
+                s.compare.search_first = rune::TextEdit::default();
+                s.compare.search_second = rune::TextEdit::default();
+            } else if let Some(m) = s.compare.page.as_ref().and_then(|p| p.matchup.as_ref()) {
+                // Abandon a pending pick by restoring the pair the board shows.
+                let prior_first = s.compare.first.clone();
+                if prior_first.as_deref() == Some(m.second.model.as_str()) {
+                    s.compare.first = Some(m.second.model.clone());
+                    s.compare.second = Some(m.first.model.clone());
+                } else {
+                    s.compare.first = Some(m.first.model.clone());
+                    s.compare.second = Some(m.second.model.clone());
+                }
+                s.compare.choosing = None;
+                s.compare.search_first = rune::TextEdit::default();
+                s.compare.search_second = rune::TextEdit::default();
+                s.compare.preview = None;
+            }
+        }
         Place::Page(Page::Projects) if s.projects.picking.is_some() => s.projects.picking = None,
         Place::Page(Page::Families) if s.families.card.as_ref().is_some_and(|c| !c.search.text.is_empty()) => {
             if let Some(card) = s.families.card.as_mut() {
@@ -310,6 +331,42 @@ const SCENES: &[Scene] = &[
         s.page = Page::Activity;
         s.activity.page = fixture::live_activity().map(Arc::new);
     }),
+    ("compare", |s| {
+        synced(s);
+        s.page = Page::Compare;
+        let page = fixture::compare();
+        if let Some(m) = &page.matchup {
+            s.compare.first = Some(m.first.model.clone());
+            s.compare.second = Some(m.second.model.clone());
+            s.compare.choosing = None;
+        }
+        s.compare.page = Some(Arc::new(page));
+    }),
+    ("live-compare", |s| {
+        synced(s);
+        s.page = Page::Compare;
+        if let Some(page) = fixture::live_compare(Range::All, tt_core::pages::compare::Spend::Ten) {
+            if let Some(m) = &page.matchup {
+                s.compare.first = Some(m.first.model.clone());
+                s.compare.second = Some(m.second.model.clone());
+                s.compare.choosing = None;
+            }
+            s.compare.page = Some(Arc::new(page));
+        }
+    }),
+    ("live-compare-meet", |s| compare_live_scene(s, state::CompareLens::Meet, state::RaceMode::Daily)),
+    ("live-compare-rhythm", |s| compare_live_scene(s, state::CompareLens::Rhythm, state::RaceMode::Daily)),
+    ("live-compare-running", |s| compare_live_scene(s, state::CompareLens::Tape, state::RaceMode::Running)),
+    ("live-compare-chooser", |s| {
+        synced(s);
+        s.page = Page::Compare;
+        if let Some(page) = fixture::live_compare(Range::All, tt_core::pages::compare::Spend::Ten) {
+            s.compare.first = None;
+            s.compare.second = None;
+            s.compare.choosing = Some(state::CompareSide::First);
+            s.compare.page = Some(Arc::new(tt_core::pages::compare::ComparePage { matchup: None, ..page }));
+        }
+    }),
     ("live-card", |s| {
         synced(s);
         s.page = Page::Models;
@@ -320,6 +377,21 @@ const SCENES: &[Scene] = &[
         }
     }),
 ];
+
+fn compare_live_scene(s: &mut State, lens: state::CompareLens, mode: state::RaceMode) {
+    synced(s);
+    s.page = Page::Compare;
+    if let Some(page) = fixture::live_compare(Range::All, tt_core::pages::compare::Spend::Ten) {
+        if let Some(m) = &page.matchup {
+            s.compare.first = Some(m.first.model.clone());
+            s.compare.second = Some(m.second.model.clone());
+            s.compare.choosing = None;
+        }
+        s.compare.lens = lens;
+        s.compare.mode = mode;
+        s.compare.page = Some(Arc::new(page));
+    }
+}
 
 fn models_scene(s: &mut State, measure: Measure) {
     synced(s);
@@ -1336,6 +1408,329 @@ mod tests {
         rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
         settle(&mut rt);
         assert!(matches!(rt.state.place(), state::Place::Model { .. }));
+    }
+
+
+    mod compare_page {
+        use super::*;
+        use crate::state::{CompareLens, CompareSide, RaceMode};
+        use tt_core::pages::compare::{
+            ComparePage, Matchup, Mileage, MileageKind, ModelChoice, PlaceShare, Places, Race, RaceColumn,
+            Side, SideTiming, Speed, Spend,
+        };
+        use tt_core::pages::ProjectPaint;
+
+        fn side(name: &str, rate: f64) -> Side {
+            Side {
+                model: name.into(),
+                tokens: 2_000_000,
+                estimated_tokens: 0,
+                calls: 20,
+                sessions: 5,
+                cost_usd: Some(rate * 2.0),
+                priced_tokens: 2_000_000,
+                priced_events: 20,
+                priced_share: Some(1.0),
+                rate_per_mtok: Some(rate),
+                tokens_per_call: Some(100_000.0),
+                cost_per_call: Some(rate / 10.0),
+                input_tokens: 1_000_000,
+                cache_read_tokens: 1_000_000,
+                cache_served: Some(0.5),
+                active_days: 3,
+                current_streak: 1,
+                longest_streak: 2,
+                peak_day: None,
+                peak_day_tokens: 0,
+                local_hours: (0..24).map(|h| if h == 10 { 100 } else { 0 }).collect(),
+                busiest_hour: Some(10),
+                timing: SideTiming::default(),
+            }
+        }
+
+        fn catalog() -> Vec<ModelChoice> {
+            vec![
+                ModelChoice { model: "model-a".into(), tokens: 3_000_000, calls: 100, active_days: 10, harnesses: 2, cost_usd: Some(12.0) },
+                ModelChoice { model: "model-b".into(), tokens: 2_000_000, calls: 80, active_days: 8, harnesses: 1, cost_usd: Some(8.0) },
+                ModelChoice { model: "model-c".into(), tokens: 1_000_000, calls: 40, active_days: 5, harnesses: 1, cost_usd: None },
+            ]
+        }
+
+        fn paired() -> ComparePage {
+            ComparePage {
+                range: Range::All,
+                catalog: catalog(),
+                matchup: Some(Matchup {
+                    first: side("model-a", 2.0),
+                    second: side("model-b", 4.0),
+                    mileage: Mileage {
+                        spend: Spend::Ten,
+                        kind: MileageKind::Paid,
+                        first_rate: Some(2.0),
+                        second_rate: Some(4.0),
+                        first_tokens: Some(5_000_000.0),
+                        second_tokens: Some(2_500_000.0),
+                        ratio: Some(2.0),
+                        leader: Some(0),
+                    },
+                    race: Race {
+                        columns: vec![
+                            RaceColumn::Day { date: "2026-12-01".into(), first: 100, second: 50, running_first: 100, running_second: 50 },
+                            RaceColumn::Quiet { days: 3, running_first: 100, running_second: 50 },
+                            RaceColumn::Day { date: "2026-12-05".into(), first: 25, second: 70, running_first: 125, running_second: 120 },
+                        ],
+                        first_wins: 1,
+                        second_wins: 1,
+                        ties: 0,
+                        lead_changes: 1,
+                        latest_leader: Some(1),
+                        biggest_gap: None,
+                    },
+                    places: Places::default(),
+                    speed: Speed::default(),
+                }),
+            }
+        }
+
+        fn runtime(page: ComparePage, paired_state: bool) -> Runtime<State> {
+            let mut s = State::new(Arc::new(Shared::default()));
+            s.page = Page::Compare;
+            if paired_state {
+                if let Some(m) = &page.matchup {
+                    s.compare.first = Some(m.first.model.clone());
+                    s.compare.second = Some(m.second.model.clone());
+                    s.compare.choosing = None;
+                }
+            }
+            s.compare.page = Some(Arc::new(page));
+            let env = Env { system_dark: true, scale: 1.0 };
+            let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+            rt.frame(0.0);
+            rt
+        }
+
+        #[test]
+        fn choosing_both_fills_the_second_seat_and_search_stays_local() {
+            let mut rt = runtime(ComparePage { range: Range::All, catalog: catalog(), matchup: None }, false);
+            assert!(rt.find("compare/builder").is_some());
+            click(&mut rt, "compare/pick/first/model-a");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.first.as_deref(), Some("model-a"));
+            assert_eq!(rt.state.compare.second, None);
+            assert!(rt.state.compare.choosing.is_some());
+
+            click(&mut rt, "compare/pick/second/model-c");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.second.as_deref(), Some("model-c"));
+            assert!(rt.state.compare.choosing.is_some(), "the chooser waits for its snapshot");
+
+            rt.update(|s, _| s.compare.search_first.text = "deep".into());
+            settle(&mut rt);
+            assert!(rt.find("compare/pick/first/model-a").is_none());
+            assert!(rt.find("compare/pick/second/model-a").is_some(), "the other picker keeps its list");
+        }
+
+        #[test]
+        fn hovering_a_picker_previews_that_model() {
+            let mut rt = runtime(ComparePage { range: Range::All, catalog: catalog(), matchup: None }, false);
+            assert!(rt.find("compare/preview").is_some(), "the preview is filled before any hover");
+            let (x, y) = rt.find("compare/pick/second/model-b").expect("the second picker has model-b");
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.compare.preview.as_deref(), Some("model-b"));
+            assert!(rt.find("compare/preview").is_some());
+        }
+
+        #[test]
+        fn picking_the_other_side_swaps_and_closes_the_chooser() {
+            let mut rt = runtime(paired(), true);
+            let before = Arc::clone(rt.state.compare.page.as_ref().unwrap());
+            click(&mut rt, "compare/seat/First");
+            settle(&mut rt);
+            assert!(rt.find("compare/builder").is_some());
+            click(&mut rt, "compare/pick/first/model-b");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.first.as_deref(), Some("model-b"));
+            assert_eq!(rt.state.compare.second.as_deref(), Some("model-a"));
+            assert!(rt.state.compare.choosing.is_none());
+            assert!(Arc::ptr_eq(&before, rt.state.compare.page.as_ref().unwrap()), "a swap needs no query");
+            assert!(rt.state.counter.is_none(), "a swap counts nothing");
+        }
+
+        #[test]
+        fn lens_race_mode_and_swap_are_local_and_the_chart_tooltip_works() {
+            let mut rt = runtime(paired(), true);
+            click(&mut rt, "compare/lens/rhythm");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.lens, CompareLens::Rhythm);
+            assert!(rt.state.counter.is_none());
+            click(&mut rt, "compare/lens/tape");
+            settle(&mut rt);
+            click(&mut rt, "compare/mode/running");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.mode, RaceMode::Running);
+            assert!(rt.state.counter.is_none());
+            click(&mut rt, "compare/mode/daily");
+            settle(&mut rt);
+            let before = Arc::clone(rt.state.compare.page.as_ref().unwrap());
+            click(&mut rt, "compare/swap");
+            settle(&mut rt);
+            assert_eq!(rt.state.compare.first.as_deref(), Some("model-b"));
+            assert_eq!(rt.state.compare.second.as_deref(), Some("model-a"));
+            assert!(Arc::ptr_eq(&before, rt.state.compare.page.as_ref().unwrap()));
+            assert!(rt.state.counter.is_none());
+
+            let (x, y) = rt.find("compare/hover").expect("the race pointer layer");
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.compare.hover.is_some());
+            assert!(rt.find("compare/tip").is_some());
+        }
+
+        #[test]
+        fn a_model_link_opens_its_card_and_back_returns_to_the_matchup() {
+            let mut rt = runtime(paired(), true);
+            rt.update(|s, _| s.compare.range = Range::D90);
+            settle(&mut rt);
+            click(&mut rt, "compare/model/model-a");
+            settle(&mut rt);
+            assert!(matches!(rt.state.place(), state::Place::Model { ref model, range: Range::D90 } if model == "model-a"));
+            rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+            settle(&mut rt);
+            assert_eq!(rt.state.place(), state::Place::Page(Page::Compare));
+            assert_eq!(rt.state.compare.first.as_deref(), Some("model-a"));
+            assert_eq!(rt.state.compare.second.as_deref(), Some("model-b"));
+            assert_eq!(rt.state.compare.range, Range::D90);
+        }
+
+        #[test]
+        fn a_shared_project_opens_its_card_and_back_returns_to_the_lens() {
+            let mut page = paired();
+            page.matchup.as_mut().unwrap().places.shared_projects = vec![PlaceShare {
+                project: "/w/proj".into(),
+                name: "proj".into(),
+                first_tokens: 30,
+                second_tokens: 70,
+                paint: ProjectPaint::default(),
+            }];
+            let mut rt = runtime(page, true);
+            click(&mut rt, "compare/lens/where they meet");
+            settle(&mut rt);
+            click(&mut rt, "compare/meet//w/proj");
+            settle(&mut rt);
+            assert!(matches!(rt.state.place(), state::Place::Project { ref project, .. } if project == "/w/proj"));
+            rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+            settle(&mut rt);
+            assert_eq!(rt.state.place(), state::Place::Page(Page::Compare));
+            assert_eq!(rt.state.compare.lens, CompareLens::Meet);
+        }
+
+        #[test]
+        fn the_real_query_loads_the_catalog_builds_the_board_and_answers_range_and_spend() {
+            use std::time::{Duration, Instant};
+            use tt_core::models::{Source, UsageEvent};
+            use tt_core::store::Store;
+
+            let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let ev = |id: &str, source: Source, model: &str, tokens: i64| UsageEvent {
+                source,
+                source_event_id: id.into(),
+                ts: now - 86_400_000,
+                session_id: Some(format!("s-{id}")),
+                project: Some("/w/p".into()),
+                provider: None,
+                provider_name: None,
+                model: Some(model.into()),
+                input_tokens: tokens,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cache_write_1h_tokens: None,
+                duration_ms: None,
+                ttft_ms: None,
+                is_subagent: false,
+                estimated: false,
+                purpose: None,
+                outcome: None,
+                workspace: None,
+                subagent_id: None,
+                mode: None,
+            };
+            store
+                .insert_events(&[
+                    ev("a", Source::ClaudeCode, "claude-opus-4-6", 1_000),
+                    ev("b", Source::Codex, "gpt-5", 500),
+                ])
+                .unwrap();
+            let shared = Arc::new(Shared::default());
+            shared.store.set(Arc::new(store)).ok().unwrap();
+            let mut s = State::new(Arc::clone(&shared));
+            s.page = Page::Compare;
+            let env = Env { system_dark: true, scale: 1.0 };
+            let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+            rt.frame(0.0);
+
+            let settle_query = |rt: &mut Runtime<State>, cond: &dyn Fn(&State) -> bool| {
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let mut tx = rune::Tx::at(0.0);
+                    state::poll(&mut rt.state, 0.0, &mut tx);
+                    if cond(&rt.state) {
+                        return;
+                    }
+                    assert!(Instant::now() < until, "query did not land");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            settle_query(&mut rt, &|st| st.compare.page.is_some());
+            assert!(rt.state.compare.page.as_ref().unwrap().matchup.is_none());
+            assert_eq!(rt.state.compare.page.as_ref().unwrap().catalog.len(), 2);
+            assert!(rt.state.compare.choosing.is_some());
+            rt.update(|s, _| {
+                s.compare.first = Some("claude-opus-4-6".into());
+                s.compare.second = Some("gpt-5".into());
+                s.compare.choosing = Some(CompareSide::Second);
+            });
+            rt.frame(1.0 / 60.0);
+            settle_query(&mut rt, &|st| st.compare.page.as_ref().is_some_and(|p| p.matchup.is_some()));
+            assert!(rt.state.compare.choosing.is_none());
+            assert_eq!(rt.state.compare.first.as_deref(), Some("claude-opus-4-6"));
+            assert_eq!(rt.state.compare.second.as_deref(), Some("gpt-5"));
+
+            rt.update(|s, _| s.compare.hover = None);
+            rt.frame(1.0 / 60.0);
+            click(&mut rt, "compare/range/30d");
+            settle_query(&mut rt, &|st| st.compare.page.as_ref().is_some_and(|p| p.range == Range::D30));
+            assert!(rt.state.compare.page.as_ref().unwrap().matchup.is_some());
+            assert!(rt.state.counter.is_some(), "a range change counts the figures from where they were");
+
+            rt.update(|s, _| s.compare.hover = None);
+            rt.frame(1.0 / 60.0);
+            click(&mut rt, "compare/spend/$50");
+            settle_query(&mut rt, &|st| {
+                st.compare.page.as_ref().and_then(|p| p.matchup.as_ref()).is_some_and(|m| m.mileage.spend == Spend::Fifty)
+            });
+            assert!(rt.state.compare.choosing.is_none());
+        }
+
+        #[test]
+        fn a_hidden_side_is_cleared_and_its_chooser_reopens() {
+            let mut rt = runtime(paired(), true);
+            let mut page = paired();
+            page.matchup = None;
+            page.catalog.retain(|m| m.model != "model-b");
+            state::land_compare(
+                &mut rt.state,
+                (Some("model-a".into()), Some("model-b".into()), Range::All, Spend::Ten, Ok(page)),
+            );
+            assert_eq!(rt.state.compare.second, None);
+            assert_eq!(rt.state.compare.choosing, Some(CompareSide::Second));
+        }
     }
 
 }

@@ -38,6 +38,10 @@ Anything left out is listed below.
 
 - `Activity.dc.html` — activity — peak days + personal records
 
+### void · compare
+
+- `Compare.dc.html` — compare — one matchup board: equal-cost mileage, the token race, and switchable detail
+
 ### void · wackcode
 
 - `WackCode.dc.html` — wackcode — your TT1 page in void

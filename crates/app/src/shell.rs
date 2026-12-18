@@ -54,6 +54,19 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
                 .radial_gradient([0.08, 0.0], [900.0, 560.0], [(0.0, c.alpha(0.18)), (0.72, Color::TRANSPARENT)]),
         );
     }
+    if let Some((left, right)) = crate::pages::compare::washes(s) {
+        for (key, color, at) in [("wash/a", left, [0.04, 0.0]), ("wash/b", right, [0.96, 0.0])] {
+            root = root.child(
+                el().key(key)
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h(600.0)
+                    .inert()
+                    .blend_mode(rune::BlendMode::Screen)
+                    .radial_gradient(at, [760.0, 520.0], [(0.0, color.alpha(0.12)), (0.72, Color::TRANSPARENT)]),
+            );
+        }
+    }
     root
 }
 

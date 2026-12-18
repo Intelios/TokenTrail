@@ -4,6 +4,10 @@
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
 use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
+use tt_core::pages::compare::{
+    compare_page, ComparePage, Matchup, Mileage, MileageKind, ModelChoice, PlaceShare, Places, ProjectPlace,
+    Race, RaceColumn, RaceGap, Side, SideTiming, Speed, SpeedPair, Spend, NameTokens,
+};
 use tt_core::pages::families::{families_page, FamiliesPage, FamilyRow};
 use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, Handover};
 use tt_core::pages::family_card::{family_card, FamilyCard, FamilyProject};
@@ -78,6 +82,137 @@ pub fn live_trends(range: Range) -> Option<TrendsPage> {
 /// The dev database's Activity page.
 pub fn live_activity() -> Option<ActivityPage> {
     activity_page(&live_store()?).ok()
+}
+
+/// The dev database's Compare page. `TT_COMPARE_A` and `TT_COMPARE_B` name
+/// another pair; otherwise the two biggest measured models play.
+pub fn live_compare(range: Range, spend: Spend) -> Option<ComparePage> {
+    let store = live_store()?;
+    let catalog = tt_core::aggregate::measured_model_catalog(&store).ok()?;
+    let a = std::env::var("TT_COMPARE_A").ok().or_else(|| catalog.first().map(|m| m.model.clone()));
+    let b = std::env::var("TT_COMPARE_B").ok().or_else(|| catalog.get(1).map(|m| m.model.clone()));
+    compare_page(&store, a.as_deref(), b.as_deref(), range, spend).ok()
+}
+
+/// A deterministic matchup for visual checks: Claude clay against GPT green,
+/// with a quiet run, shared places and enough timing to compare.
+pub fn compare() -> ComparePage {
+    let hours = |peak: usize| -> Vec<i64> {
+        (0..24).map(|h| {
+            let d = (h as i64 - peak as i64).abs();
+            (1000 - d * 90).max(30)
+        }).collect()
+    };
+    let side = |model: &str, tokens: i64, rate: f64, peak: usize| Side {
+        model: model.into(),
+        tokens,
+        estimated_tokens: 0,
+        calls: tokens / 70_000,
+        sessions: 420,
+        cost_usd: Some(tokens as f64 / 1e6 * rate),
+        priced_tokens: tokens,
+        priced_events: tokens / 70_000,
+        priced_share: Some(1.0),
+        rate_per_mtok: Some(rate),
+        tokens_per_call: Some(70_000.0),
+        cost_per_call: Some(rate / 64_000.0),
+        input_tokens: tokens / 3,
+        cache_read_tokens: tokens / 2,
+        cache_served: Some(0.6),
+        active_days: 47,
+        current_streak: 8,
+        longest_streak: 21,
+        peak_day: None,
+        peak_day_tokens: 0,
+        local_hours: hours(peak),
+        busiest_hour: Some(peak),
+        timing: SideTiming {
+            avg_duration_ms: Some(if rate > 5.0 { 7400.0 } else { 5200.0 }),
+            avg_ttft_ms: Some(if rate > 5.0 { 620.0 } else { 480.0 }),
+            end_to_end_output_tps: Some(if rate > 5.0 { 74.0 } else { 96.0 }),
+            generation_output_tps: Some(if rate > 5.0 { 97.0 } else { 112.0 }),
+            timed_calls: 1800,
+            ttft_calls: 1600,
+            generation_calls: 1400,
+            sources: vec![if rate > 5.0 { "claude_code".into() } else { "codex".into() }],
+        },
+    };
+    let paint = |slot: usize| ProjectPaint { pin: None, slot: Some(slot) };
+    let mut columns = Vec::new();
+    let start = jiff::civil::date(2026, 11, 1);
+    let mut fa = 0;
+    let mut fb = 0;
+    for i in 0..30 {
+        if i == 12 {
+            columns.push(RaceColumn::Quiet { days: 3, running_first: fa, running_second: fb });
+            continue;
+        }
+        let a = ((i as i64 * 37 + 19) % 91 + 18) * 2_300_000;
+        let b = ((i as i64 * 29 + 7) % 67 + 12) * 1_700_000;
+        fa += a;
+        fb += b;
+        columns.push(RaceColumn::Day {
+            date: start.checked_add(jiff::Span::new().days(i as i64)).unwrap().to_string(),
+            first: a,
+            second: b,
+            running_first: fa,
+            running_second: fb,
+        });
+    }
+    ComparePage {
+        range: Range::All,
+        catalog: vec![
+            ModelChoice { model: "claude-opus-5-5".into(), tokens: 22_000_000_000, calls: 314_285, active_days: 47, harnesses: 3, cost_usd: Some(165_000.0) },
+            ModelChoice { model: "gpt-5.4".into(), tokens: 15_000_000_000, calls: 214_285, active_days: 47, harnesses: 2, cost_usd: Some(56_250.0) },
+            ModelChoice { model: "deepseek-v4.1-flash".into(), tokens: 3_300_000_000, calls: 48_000, active_days: 31, harnesses: 2, cost_usd: Some(4_000.0) },
+            ModelChoice { model: "gemini-4-neon".into(), tokens: 1_000_000_000, calls: 12_000, active_days: 19, harnesses: 1, cost_usd: Some(2_500.0) },
+        ],
+        matchup: Some(Matchup {
+            first: side("claude-opus-5-5", 22_000_000_000, 7.5, 15),
+            second: side("gpt-5.4", 15_000_000_000, 3.75, 17),
+            mileage: Mileage {
+                spend: Spend::Ten,
+                kind: MileageKind::Paid,
+                first_rate: Some(7.5),
+                second_rate: Some(3.75),
+                first_tokens: Some(1_333_333.0),
+                second_tokens: Some(2_666_667.0),
+                ratio: Some(2.0),
+                leader: Some(1),
+            },
+            race: Race {
+                columns,
+                first_wins: 14,
+                second_wins: 12,
+                ties: 1,
+                lead_changes: 4,
+                latest_leader: Some(0),
+                biggest_gap: Some(RaceGap { date: "2026-11-21".into(), side: 0, margin: 88_000_000 }),
+            },
+            places: Places {
+                shared_projects: vec![
+                    PlaceShare { project: "TokenTrail".into(), name: "TokenTrail".into(), first_tokens: 4_100_000_000, second_tokens: 3_400_000_000, paint: paint(0) },
+                    PlaceShare { project: "wackcode".into(), name: "wackcode".into(), first_tokens: 2_200_000_000, second_tokens: 1_200_000_000, paint: paint(1) },
+                    PlaceShare { project: "notes".into(), name: "notes".into(), first_tokens: 420_000_000, second_tokens: 310_000_000, paint: paint(2) },
+                ],
+                shared_harnesses: vec![
+                    NameTokens { name: "wackcode".into(), tokens: 1_800_000_000 },
+                    NameTokens { name: "wackchatter".into(), tokens: 900_000_000 },
+                ],
+                first_project: Some(ProjectPlace { project: "TokenTrail".into(), name: "TokenTrail".into(), tokens: 4_100_000_000, paint: paint(0) }),
+                second_project: Some(ProjectPlace { project: "TokenTrail".into(), name: "TokenTrail".into(), tokens: 3_400_000_000, paint: paint(0) }),
+                first_harness: Some(NameTokens { name: "claude_code".into(), tokens: 12_000_000_000 }),
+                second_harness: Some(NameTokens { name: "codex".into(), tokens: 9_000_000_000 }),
+                pins: Vec::new(),
+            },
+            speed: Speed {
+                response_ms: Some(SpeedPair { first: Some(7400.0), second: Some(5200.0), first_calls: 1800, second_calls: 1600, leader: Some(1) }),
+                ttft_ms: Some(SpeedPair { first: Some(620.0), second: Some(480.0), first_calls: 1600, second_calls: 1500, leader: Some(1) }),
+                output_tps: Some(SpeedPair { first: Some(74.0), second: Some(96.0), first_calls: 1800, second_calls: 1600, leader: Some(1) }),
+                generation_tps: Some(SpeedPair { first: Some(97.0), second: Some(112.0), first_calls: 1400, second_calls: 1300, leader: Some(1) }),
+            },
+        }),
+    }
 }
 
 pub fn overview(range: Range) -> OverviewPage {

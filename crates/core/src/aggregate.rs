@@ -1617,8 +1617,12 @@ fn comparison_side(
     conn: &rusqlite::Connection,
     model: &str,
     cutoff_ts: i64,
+    measured: bool,
 ) -> DbResult<(CompareModel, Vec<HeatmapCell>)> {
     let rows = usage_rows_where(Some("?1"), &model_rows(2));
+    // The page compares measured usage only. The original lift keeps its
+    // estimated rows for callers that want TT1's combined totals.
+    let estimated_filter = if measured { " AND u.estimated = 0" } else { "" };
     let totals_sql = format!(
         "SELECT COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
                 COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
@@ -1634,9 +1638,10 @@ fn comparison_side(
                 SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.cost_usd END)
          FROM {rows} u
          LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}",
+         WHERE {SHOWS_AS_2} AND {H}{M}",
         T = TOKENS,
-        H = NOT_HIDDEN
+        H = NOT_HIDDEN,
+        M = estimated_filter
     );
     let mut side = conn.query_row(&totals_sql, rusqlite::params![cutoff_ts, model], |r| {
         let priced_tokens = r.get::<_, i64>(14)?;
@@ -1667,16 +1672,29 @@ fn comparison_side(
         })
     })?;
 
+    if measured {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(SUM({T}),0)
+             FROM {rows} u
+             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+             WHERE {SHOWS_AS_2} AND {H} AND u.estimated = 1",
+            T = TOKENS,
+            H = NOT_HIDDEN
+        ))?;
+        side.estimated_tokens = stmt.query_row(rusqlite::params![cutoff_ts, model], |r| r.get(0))?;
+    }
+
     let mut stmt = conn.prepare(&format!(
         "SELECT u.source, COALESCE(SUM({T}),0), SUM(u.n),
                 COUNT(DISTINCT u.session_id),
                 SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.cost_usd END)
          FROM {rows} u
          LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}
+         WHERE {SHOWS_AS_2} AND {H}{M}
          GROUP BY u.source ORDER BY 2 DESC, 1",
         T = TOKENS,
-        H = NOT_HIDDEN
+        H = NOT_HIDDEN,
+        M = estimated_filter
     ))?;
     side.by_source = stmt
         .query_map(rusqlite::params![cutoff_ts, model], |r| {
@@ -1698,11 +1716,12 @@ fn comparison_side(
          FROM {rows} u
          LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
          LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {SHOWS_AS_2} AND {H}
+         WHERE {SHOWS_AS_2} AND {H}{M}
          GROUP BY 1 ORDER BY 2 DESC, 1",
         P = PROJECT,
         T = TOKENS,
-        H = NOT_HIDDEN
+        H = NOT_HIDDEN,
+        M = estimated_filter
     ))?;
     side.by_project = stmt
         .query_map(rusqlite::params![cutoff_ts, model], |r| {
@@ -1723,10 +1742,11 @@ fn comparison_side(
             "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
              FROM {rows} u
              LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {SHOWS_AS_2} AND {H}
+             WHERE {SHOWS_AS_2} AND {H}{M}
              GROUP BY d ORDER BY d",
             T = TOKENS,
-            H = NOT_HIDDEN
+            H = NOT_HIDDEN,
+            M = estimated_filter
         ))?;
         let rows = stmt.query_map(rusqlite::params![cutoff_ts, model], |r| {
             Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
@@ -1751,10 +1771,11 @@ fn comparison_side(
             "SELECT CAST(strftime('%H', u.ts/1000, 'unixepoch') AS INTEGER), COALESCE(SUM({T}),0)
              FROM {rows} u
              LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {SHOWS_AS_2} AND {H}
+             WHERE {SHOWS_AS_2} AND {H}{M}
              GROUP BY 1 ORDER BY 1",
             T = TOKENS,
-            H = NOT_HIDDEN
+            H = NOT_HIDDEN,
+            M = estimated_filter
         ))?;
         let rows = stmt.query_map(rusqlite::params![cutoff_ts, model], |r| {
             Ok(HourRow { hour: r.get(0)?, tokens: r.get(1)? })
@@ -1832,6 +1853,78 @@ fn comparison_rivalry(daily: &[ComparisonDailyRow]) -> Rivalry {
     rivalry
 }
 
+/// A visible named model's measured all-time profile, for the Compare
+/// builder and its hover preview. Estimated rows never contribute.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MeasuredModel {
+    pub model: String,
+    pub tokens: i64,
+    pub calls: i64,
+    pub active_days: i64,
+    pub harnesses: i64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Every visible named model with its measured profile, largest first. The
+/// Compare builder and its family-colour order read this rather than the
+/// Models list, so estimated tokens never rank a matchup.
+pub fn measured_model_catalog(store: &Store) -> DbResult<Vec<MeasuredModel>> {
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT COALESCE(a.canonical, u.model, 'unknown') AS model,
+                COALESCE(SUM({T}),0) AS tokens,
+                COALESCE(SUM(u.n),0),
+                COUNT(DISTINCT date(u.ts/1000, 'unixepoch')),
+                COUNT(DISTINCT u.source),
+                SUM(CASE WHEN u.cost_usd IS NOT NULL THEN u.cost_usd END)
+         FROM {R} u
+         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {H} AND u.estimated = 0 AND COALESCE(a.canonical, u.model, 'unknown') <> 'unknown'
+         GROUP BY 1 HAVING tokens > 0 ORDER BY tokens DESC, model",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        R = usage_rows(None)
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MeasuredModel {
+                model: r.get(0)?,
+                tokens: r.get(1)?,
+                calls: r.get(2)?,
+                active_days: r.get(3)?,
+                harnesses: r.get(4)?,
+                cost_usd: finite(r.get(5)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Measured tokens per UTC hour bucket for one model. The Compare page shifts
+/// each bucket to local time itself, so a DST change lands on the right hour.
+pub fn measured_model_hour_buckets(
+    store: &Store,
+    model: &str,
+    days: i64,
+) -> DbResult<Vec<(i64, i64)>> {
+    let conn = store.read_conn();
+    let cutoff_ts = cutoff(days);
+    let rows = usage_rows_where(Some("?1"), &model_rows(2));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT u.ts / 3600000 AS h, COALESCE(SUM({T}),0)
+         FROM {rows} u
+         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {SHOWS_AS_2} AND {H} AND u.estimated = 0
+         GROUP BY h ORDER BY h",
+        T = TOKENS,
+        H = NOT_HIDDEN
+    ))?;
+    let rows = stmt
+        .query_map(rusqlite::params![cutoff_ts, model], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Compare two canonical display names in one trailing window. `None` means
 /// that a name is unknown, hidden, or the inputs are not two distinct models.
 pub fn model_comparison(
@@ -1840,6 +1933,29 @@ pub fn model_comparison(
     model_b: &str,
     days: i64,
     anchor_tokens: i64,
+) -> DbResult<Option<ModelComparison>> {
+    model_comparison_impl(store, model_a, model_b, days, anchor_tokens, false)
+}
+
+/// The Compare page's measured-only comparison: estimated WackChatter rows
+/// stay in `estimated_tokens`, and every total, split and daily point excludes
+/// them. Speed timing was already measured-only.
+pub fn model_comparison_measured(
+    store: &Store,
+    model_a: &str,
+    model_b: &str,
+    days: i64,
+) -> DbResult<Option<ModelComparison>> {
+    model_comparison_impl(store, model_a, model_b, days, 10_000_000, true)
+}
+
+fn model_comparison_impl(
+    store: &Store,
+    model_a: &str,
+    model_b: &str,
+    days: i64,
+    anchor_tokens: i64,
+    measured: bool,
 ) -> DbResult<Option<ModelComparison>> {
     let model_a = model_a.trim();
     let model_b = model_b.trim();
@@ -1868,8 +1984,8 @@ pub fn model_comparison(
     }
 
     let cutoff_ts = cutoff(days);
-    let (a, daily_a) = comparison_side(&conn, model_a, cutoff_ts)?;
-    let (b, daily_b) = comparison_side(&conn, model_b, cutoff_ts)?;
+    let (a, daily_a) = comparison_side(&conn, model_a, cutoff_ts, measured)?;
+    let (b, daily_b) = comparison_side(&conn, model_b, cutoff_ts, measured)?;
     let mut by_date: BTreeMap<String, [i64; 2]> = BTreeMap::new();
     for day in daily_a {
         by_date.entry(day.date).or_default()[0] = day.tokens;

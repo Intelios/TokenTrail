@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod compare;
 pub mod families;
 pub mod family_card;
 pub mod model_card;

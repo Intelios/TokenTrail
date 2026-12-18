@@ -182,6 +182,17 @@
       "expand": "fill",
       "page": "families",
       "is_interactive": true
+    },
+    {
+      "file": "Compare.dc.html",
+      "x": 2720,
+      "y": 0,
+      "w": 1280,
+      "h": 820,
+      "title": "compare — one matchup board for the void",
+      "expand": "fill",
+      "page": "compare",
+      "is_interactive": true
     }
   ],
   "annotations": [
@@ -301,6 +312,10 @@
     {
       "id": "wackchatter",
       "name": "void · wackchatter"
+    },
+    {
+      "id": "compare",
+      "name": "void · compare"
     }
   ]
 }
