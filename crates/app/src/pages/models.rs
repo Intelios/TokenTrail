@@ -10,7 +10,7 @@ use tt_core::pages::overview::Range;
 
 use crate::format;
 use crate::pages::overview::waiting;
-use crate::shell::nav_word;
+use crate::shell::{nav_word, rise};
 use crate::state::{MODEL_RANGES, Measure, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::marks::{self, Tints};
@@ -34,6 +34,16 @@ pub fn value(r: &ModelRow, m: Measure) -> f64 {
         Measure::Tokens => r.tokens as f64,
         Measure::Cost => r.cost_usd.unwrap_or(0.0),
         Measure::Calls => r.calls as f64,
+    }
+}
+
+/// The exact figure a hovered bar gives: two decimals of tokens, cents,
+/// every call.
+pub fn show_exact(v: f64, m: Measure) -> String {
+    match m {
+        Measure::Tokens => format!("{} tokens", format::tokens_exact(v as i64)),
+        Measure::Cost => format!("{} est.", format::cost_exact(v)),
+        Measure::Calls => format!("{} calls", format::grouped(v as i64)),
     }
 }
 
@@ -81,19 +91,21 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("models")
         .w_full()
-        .child(head(s, page, &rows, total, &tints, &kit))
-        .child(
+        .child(rise(head(s, page, &rows, total, &tints, &kit), 0))
+        .child(rise(
             row()
                 .key("models/mid")
                 .w_full()
                 .px(GUTTER)
                 .pt(42.0)
-                .gap(72.0)
+                .gap(56.0)
                 .items_start()
+                // TT1's proportions: the top six get the room, the
+                // leaderboard a narrow column beside them.
                 .child(
                     col()
                         .key("models/share")
-                        .grow(1.0)
+                        .grow(1.3)
                         .min_w(0.0)
                         .child(
                             text(format!(
@@ -112,16 +124,22 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                             &rows
                                 .iter()
                                 .take(6)
-                                .map(|r| Bar { model: &r.model, value: value(r, m), label: show(value(r, m), m) })
+                                .map(|r| Bar {
+                                    model: &r.model,
+                                    value: value(r, m),
+                                    label: show(s.models.shown(r), m),
+                                    exact: show_exact(value(r, m), m),
+                                })
                                 .collect::<Vec<_>>(),
                             total,
                             &tints,
+                            s.models.share_hover.as_deref(),
                         )),
                 )
                 .child(
                     col()
                         .key("models/feed")
-                        .grow(1.2)
+                        .grow(0.7)
                         .min_w(0.0)
                         .child(
                             row()
@@ -135,8 +153,9 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         )
                         .child(feed::view(&page.feed, &tints, &s.models.open)),
                 ),
-        )
-        .child(table(s, page, &rows, &tints))
+            1,
+        ))
+        .child(rise(table(s, page, &rows, &tints), 2))
 }
 
 fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints, kit: &Kit) -> El {
@@ -218,7 +237,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
     }));
     let measures = row().gap(10.0).children(Measure::ALL.map(|x| {
         nav_word(format!("models/measure/{}", x.label()), x.label(), m == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            s.models.measure = x;
+            s.models.set_measure(x);
         })
     }));
 
@@ -255,9 +274,10 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
 }
 
 /// The table's columns: rank, model, harnesses, tokens, calls, avg/day,
-/// trend, est. cost (the mockup's widths).
+/// trend, est. cost. Harnesses fit two capsules; most models have one, so
+/// the trend takes the room they would leave blank.
 fn columns() -> [GridTrack; 8] {
-    [5.0, 21.0, 25.0, 13.0, 8.0, 8.0, 11.0, 9.0].map(|w| GridTrack::new(0.0, w))
+    [5.0, 19.0, 23.0, 12.0, 8.0, 8.0, 16.0, 9.0].map(|w| GridTrack::new(0.0, w))
 }
 
 fn cell() -> El {
@@ -285,7 +305,7 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
                 .w_full(),
         );
         if let Some(x) = on {
-            t = t.cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.models.measure = x);
+            t = t.cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.models.set_measure(x));
         }
         t.pt(0.0).pb(10.0)
     };

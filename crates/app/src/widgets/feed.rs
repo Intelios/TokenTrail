@@ -13,7 +13,8 @@ use crate::theme;
 use crate::widgets::glyphs::{self, Move};
 use crate::widgets::marks::Tints;
 
-const HEIGHT: f32 = 222.0;
+/// About the height of the top six beside it, as TT1's leaderboard was.
+const HEIGHT: f32 = 196.0;
 
 pub fn view(items: &[FeedItem], tints: &Tints, open: &std::collections::HashSet<String>) -> El {
     let mut list = col().key("feed/list").w_full();
@@ -40,17 +41,17 @@ fn line() -> El {
     row()
         .w_full()
         .items_center()
-        .gap(14.0)
-        .px(12.0)
-        .py(7.0)
-        .radius(10.0)
+        .gap(10.0)
+        .px(8.0)
+        .py(4.5)
+        .radius(8.0)
         .hover_fill(Color::WHITE.alpha(0.035))
         .cursor(Cursor::Pointer)
-        .grid_columns(&[GridTrack::fixed(30.0), GridTrack::new(0.0, 1.0), GridTrack::auto(), GridTrack::fixed(50.0)])
+        .grid_columns(&[GridTrack::fixed(28.0), GridTrack::new(0.0, 1.0), GridTrack::auto(), GridTrack::fixed(42.0)])
 }
 
 fn date(d: &str) -> El {
-    text(format::short_date(d)).font(theme::MONO_SM).color(theme::axis()).align(Align::End)
+    text(format::short_date(d)).font(theme::MONO_XS).color(theme::axis()).align(Align::End)
 }
 
 fn kind_glyph(kind: FeedKind) -> Move {
@@ -88,7 +89,7 @@ fn sentence(e: &FeedEvent, tints: &Tints) -> El {
         s.push_str(&tail);
         spans.push(Span::new(start, start + o.len()).color(tints.text(o)));
     }
-    rich(s, spans).font(theme::CAPTION).color(theme::dim()).truncate()
+    rich(s, spans).font(theme::LABEL).color(theme::dim()).truncate()
 }
 
 fn stat(e: &FeedEvent) -> El {
@@ -101,7 +102,7 @@ fn stat(e: &FeedEvent) -> El {
         FeedKind::Record => (format!("{}/d", format::tokens(e.tokens)), theme::figure()),
         _ => (format::tokens(e.tokens), theme::figure()),
     };
-    text(label).font(theme::MONO_SM).color(color)
+    text(label).font(theme::MONO_XS).color(color)
 }
 
 fn one(e: &FeedEvent, tints: &Tints) -> El {
@@ -129,7 +130,7 @@ fn group(key: String, model: &str, day: &str, passes: &[FeedEvent], tints: &Tint
             Span::new(head.len(), head.len() + chevron.len()).color(theme::dim()),
         ],
     )
-    .font(theme::CAPTION)
+    .font(theme::LABEL)
     .color(theme::dim())
     .truncate();
     let toggle = key.clone();
@@ -144,11 +145,11 @@ fn group(key: String, model: &str, day: &str, passes: &[FeedEvent], tints: &Tint
             })
             .child(glyphs::feed(Move::Overtake, tints.color(model), theme::dim()))
             .child(sentence)
-            .child(text(format!("+{}", format::tokens(lead))).font(theme::MONO_SM).color(theme::gain()))
+            .child(text(format!("+{}", format::tokens(lead))).font(theme::MONO_XS).color(theme::gain()))
             .child(date(day)),
     );
     if is_open {
-        block = block.child(col().key(format!("feed/{key}/passes")).gap(6.0).ml(44.0).mt(2.0).mb(8.0).children(passes.iter().map(
+        block = block.child(col().key(format!("feed/{key}/passes")).gap(5.0).ml(46.0).mt(1.0).mb(6.0).children(passes.iter().map(
             |p| {
                 let other = p.other.clone().unwrap_or_default();
                 row()

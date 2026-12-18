@@ -7,7 +7,7 @@ use tt_core::pages::overview::{OverviewPage, Range};
 
 use crate::format;
 use crate::service::Status;
-use crate::shell::{dot, nav_word};
+use crate::shell::{dot, nav_word, rise};
 use crate::state::State;
 use crate::theme::{self, GUTTER};
 use crate::widgets::{bars, glow_chart, ring, work_grid};
@@ -23,10 +23,10 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("overview")
         .w_full()
-        .child(hero(s, page, &kit))
-        .child(glow_chart::view(page, s.hover))
-        .child(legend(page))
-        .child(
+        .child(rise(hero(s, page, &kit), 0))
+        .child(rise(glow_chart::view(page, s.hover), 1))
+        .child(rise(legend(page), 2))
+        .child(rise(
             row()
                 .key("overview/lower")
                 .w_full()
@@ -49,7 +49,8 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         .mt(20.0),
                     ),
                 )),
-        )
+            3,
+        ))
 }
 
 fn range_text(r: Range) -> &'static str {

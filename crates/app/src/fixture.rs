@@ -32,7 +32,9 @@ pub fn live(range: Range) -> Option<OverviewPage> {
 pub fn live_models(range: Range) -> Option<(ModelsPage, Option<ModelCard>)> {
     let store = live_store()?;
     let page = models_page(&store, range).ok()?;
-    let card = page.rows.first().and_then(|r| model_card(&store, &r.model, range).ok().flatten());
+    // `TT_CARD_MODEL` opens another model's card (the top model's otherwise).
+    let model = std::env::var("TT_CARD_MODEL").ok().or_else(|| page.rows.first().map(|r| r.model.clone()));
+    let card = model.and_then(|m| model_card(&store, &m, range).ok().flatten());
     Some((page, card))
 }
 

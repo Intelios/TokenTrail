@@ -15,18 +15,33 @@ const STROKE: f32 = 7.0;
 /// Room between arcs, so round caps don't run into each other.
 const GAP: f32 = 0.16;
 
+/// The shortest arc a sliver of a share still draws: a dash past its gaps.
+const MIN_SWEEP: f32 = GAP + 0.07;
+
+/// Each share's sweep, closing the circle: every active harness gets an arc,
+/// slivers the shortest one, and the rest share what is left in proportion.
+fn sweeps(shares: &[f64]) -> Vec<f32> {
+    let total: f64 = shares.iter().sum();
+    if total <= 0.0 {
+        return vec![0.0; shares.len()];
+    }
+    let raw: Vec<f32> = shares.iter().map(|s| (s / total) as f32 * TAU).collect();
+    let floor = if shares.len() > 1 { MIN_SWEEP } else { 0.0 };
+    let small: f32 = raw.iter().filter(|&&r| r < floor).map(|_| floor).sum();
+    let rest: f32 = raw.iter().filter(|&&r| r >= floor).sum();
+    let scale = if rest > 0.0 { (TAU - small) / rest } else { 1.0 };
+    raw.iter().map(|&r| if r < floor { floor } else { r * scale }).collect()
+}
+
 pub fn view(sources: &[SourceShare]) -> El {
-    let shown: Vec<&SourceShare> = sources.iter().filter(|s| s.share >= 0.005).collect();
+    let shown: Vec<&SourceShare> = sources.iter().filter(|s| s.share > 0.0).collect();
     let gap = if shown.len() > 1 { GAP } else { 0.0 };
     let mut ring = el().key("ring").size(SIZE, SIZE);
     let mut a = -FRAC_PI_2;
-    for s in &shown {
-        let sweep = s.share as f32 * TAU;
+    let sweeps = sweeps(&shown.iter().map(|s| s.share).collect::<Vec<_>>());
+    for (s, sweep) in shown.iter().zip(sweeps) {
         let (from, to) = (a + gap / 2.0, a + sweep - gap / 2.0);
         a += sweep;
-        if to <= from {
-            continue;
-        }
         let color = theme::source_color(&s.source);
         ring = ring.child(theme::glow(
             canvas(Shape::new().stroke_path(&arc(from, to), STROKE, LineCap::Round, color))
@@ -52,7 +67,7 @@ pub fn view(sources: &[SourceShare]) -> El {
             .justify_between()
             .gap(12.0)
             .child(text(theme::source_label(&s.source)).font(theme::CAPTION).color(theme::soft()).truncate())
-            .child(text(format::percent(s.share)).font(theme::MONO).color(theme::text()))
+            .child(text(format::share(s.share)).font(theme::MONO).color(theme::text()))
     }));
 
     row().items_center().gap(32.0).child(ring).child(list)
@@ -68,4 +83,19 @@ fn arc(from: f32, to: f32) -> Path {
         p = if k == 0 { p.move_to(pt) } else { p.line_to(pt) };
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ring_always_closes_and_slivers_still_show() {
+        let shares = [0.56, 0.19, 0.11, 0.08, 0.05, 0.008, 0.002];
+        let s = sweeps(&shares);
+        assert!((s.iter().sum::<f32>() - TAU).abs() < 1e-4);
+        assert!(s.iter().all(|&x| x >= MIN_SWEEP - 1e-6));
+        assert!(s[0] > s[1] && s[1] > s[2]);
+        assert_eq!(sweeps(&[1.0]), vec![TAU]);
+    }
 }

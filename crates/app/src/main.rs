@@ -73,6 +73,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
+        // The page swaps whole in the frame of the click; its sections bring
+        // themselves in (`shell::rise`).
+        .transition(rune::Transition::none())
         .child(body);
     if s.page == Page::Models && s.models.card.is_none() {
         let offset = std::rc::Rc::clone(&s.models.list_offset);
@@ -408,6 +411,78 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.range, Range::D30);
+    }
+
+    /// TT1's count: a measure switch runs each top-6 figure from what it
+    /// showed to its new value over 1.1 s on an ease-out, then lets the
+    /// window rest. `poll` drives it, so the test calls `poll` itself.
+    #[test]
+    fn a_measure_switch_counts_its_figures_then_rests() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.models.page = Some(Arc::new(fixture::models(Range::All)));
+        let page = Arc::clone(s.models.page.as_ref().unwrap());
+        let top = page.rows.iter().find(|r| r.cost_usd.is_some_and(|c| c > 0.0)).unwrap();
+        let (tokens, cost) = (top.tokens as f64, top.cost_usd.unwrap());
+        s.models.set_measure(Measure::Cost);
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+
+        assert!(at(&mut s, 1.0), "the first frame starts the count");
+        assert_eq!(s.models.shown(top), tokens, "from the token figure");
+        assert!(at(&mut s, 1.4));
+        let mid = s.models.shown(top);
+        assert!(mid < tokens && mid > cost * 1000.0, "sweeping down through the billions: {mid}");
+        assert!(at(&mut s, 1.0 + state::COUNT_SECS));
+        assert!(s.models.count.is_none());
+        assert_eq!(s.models.shown(top), cost, "it lands on the cost");
+        assert!(!at(&mut s, 3.0), "and then the window rests");
+
+        // Switching back mid-count starts from what is on screen.
+        s.models.set_measure(Measure::Tokens);
+        assert!(at(&mut s, 4.0));
+        assert!(at(&mut s, 4.3));
+        s.models.set_measure(Measure::Calls);
+        let from = s.models.count.as_ref().unwrap().from[&top.model];
+        assert!(from > cost && from < tokens, "{from}");
+    }
+
+    #[test]
+    fn a_share_bar_gives_its_exact_figure_on_hover() {
+        let mut rt = models_runtime();
+        let model = fixture::models(Range::All).rows[0].model.clone();
+        let (x, y) = rt.find(&format!("share/{model}")).expect("the leader's bar");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.models.share_hover.as_deref(), Some(model.as_str()));
+        assert!(rt.find(&format!("share/{model}/tip")).is_some(), "the exact figure shows");
+        rt.pointer_move(600.0, 760.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.models.share_hover, None);
+        assert!(rt.find(&format!("share/{model}/tip")).is_none());
+    }
+
+    /// A model idle for a fortnight shows one quiet column for it, not
+    /// fourteen empty days; a two-day gap stays as two empty days.
+    #[test]
+    fn a_cards_idle_runs_fold_into_quiet_columns() {
+        let mut rt = models_runtime();
+        let mut card = fixture::model_card_for(Range::All);
+        for i in (40..54).chain(80..82) {
+            let d = &mut card.days[i];
+            d.tokens = 0;
+            d.calls = 0;
+            d.cost_usd = None;
+        }
+        let (quiet, gap) = (card.days[40].date.clone(), card.days[80].date.clone());
+        let landed = card.clone();
+        rt.update(move |s, _| {
+            s.open_card(landed.model.clone());
+            state::land_card(s, (landed.model.clone(), Range::All, Ok(Some(landed))));
+        });
+        settle(&mut rt);
+        assert!(rt.find(&format!("daily/quiet/{quiet}")).is_some(), "fourteen idle days fold");
+        assert!(rt.find(&format!("daily/slot/{}", card.days[46].date)).is_none());
+        assert!(rt.find(&format!("daily/quiet/{gap}")).is_none(), "a two-day gap does not");
+        assert!(rt.find(&format!("daily/slot/{}", card.days[39].date)).is_some());
     }
 
     /// The header is the title bar: a press there moves the window and a

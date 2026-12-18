@@ -1,14 +1,14 @@
 //! App state and the per-frame `poll` that brings background results in.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::model_card::{model_card, ModelCard};
-use tt_core::pages::models::{models_page, ModelsPage};
+use tt_core::pages::models::{models_page, ModelRow, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 
 use crate::service::{Shared, Status};
@@ -125,8 +125,29 @@ pub struct ModelsUi {
     /// Where the list is scrolled to, written by its viewport as it moves, so
     /// coming back from a card puts it where it was.
     pub list_offset: Rc<Cell<f32>>,
+    /// The figures counting to a new measure, if one was just picked.
+    pub count: Option<Count>,
+    /// The top-6 bar under the pointer, which shows its exact figure.
+    pub share_hover: Option<String>,
     query: Latest<Result<ModelsPage, String>>,
     card_query: Latest<CardResult>,
+}
+
+/// How long a measure switch counts for (TT1's top-6 figures took 1.1 s).
+pub const COUNT_SECS: f64 = 1.1;
+
+/// TT1's count: when the measure switches, each figure runs from what it
+/// showed to its new value on an ease-out, in the new measure's format, so
+/// tokens falling to dollars sweep down through the billions. `poll` drives
+/// it a frame at a time and drops it when it lands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Count {
+    /// When it began on the window's clock; `poll` sets it on its first frame.
+    pub start: Option<f64>,
+    /// Each model's figure as it read when the switch came.
+    pub from: HashMap<String, f64>,
+    /// How far along, eased, 0..=1.
+    pub progress: f64,
 }
 
 impl Default for ModelsUi {
@@ -142,6 +163,8 @@ impl Default for ModelsUi {
             snap: None,
             project_search: TextEdit::default(),
             list_offset: Rc::new(Cell::new(0.0)),
+            count: None,
+            share_hover: None,
             query: Latest::default(),
             card_query: Latest::default(),
         }
@@ -149,6 +172,26 @@ impl Default for ModelsUi {
 }
 
 impl ModelsUi {
+    /// Switch the measure, counting every figure from what it shows now.
+    pub fn set_measure(&mut self, m: Measure) {
+        if m == self.measure {
+            return;
+        }
+        let from = self.page.as_ref().map(|p| p.rows.iter().map(|r| (r.model.clone(), self.shown(r))).collect());
+        self.measure = m;
+        self.count = from.map(|from| Count { start: None, from, progress: 0.0 });
+    }
+
+    /// A model's figure under the measure as it reads right now: part way
+    /// from its old figure while a switch counts, its value otherwise.
+    pub fn shown(&self, r: &ModelRow) -> f64 {
+        let to = crate::pages::models::value(r, self.measure);
+        match self.count.as_ref().and_then(|c| c.from.get(&r.model)) {
+            Some(&from) => from + (to - from) * self.count.as_ref().map_or(1.0, |c| c.progress),
+            None => to,
+        }
+    }
+
     /// The open card's snapshot, if one has landed for its model. A range
     /// switch keeps the previous range's numbers up until the new ones land.
     pub fn card_page(&self) -> Option<&ModelCard> {
@@ -296,7 +339,7 @@ pub fn land_card(s: &mut State, (model, range, result): CardResult) -> bool {
         return false;
     }
     if let (Some(ui), Some(c)) = (m.card.as_mut(), card.as_ref())
-        && (ui.hover.is_some_and(|h| h >= c.days.len()) || ui.range != range)
+        && (ui.hover.is_some_and(|h| h >= c.columns().len()) || ui.range != range)
     {
         ui.hover = None;
     }
@@ -337,17 +380,55 @@ pub fn land(s: &mut State, result: Result<OverviewPage, String>) -> bool {
 /// Runs at the start of every frame the app is woken for. Returns true only
 /// when something on screen changed: an identical snapshot after a sync that
 /// re-read the same files changes nothing and draws nothing.
-pub fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
+pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
+    // A measure switch counting: a frame at a time until it lands, then
+    // nothing more, so the window rests again.
+    if let Some(c) = s.models.count.as_mut() {
+        let start = *c.start.get_or_insert(t);
+        let x = ((t - start) / COUNT_SECS).clamp(0.0, 1.0);
+        if x >= 1.0 {
+            s.models.count = None;
+        } else {
+            c.progress = 1.0 - (1.0 - x).powi(3);
+            tx.wake_at(t + 1.0 / 120.0);
+        }
+        changed = true;
+    }
+
+    // Rune applies a change no input caused at once. A snapshot that answers
+    // the user (a page's first, a new range, a card just opened) arrives here
+    // a moment after the click, so it asks for its motion back: sections rise,
+    // bars grow, springs run. A sync's refresh still lands quietly.
     if let Some(result) = s.overview_query.take() {
-        changed |= land(s, result);
+        let answers = s.overview.as_ref().map(|p| p.range) != Some(s.range);
+        if land(s, result) {
+            changed = true;
+            if answers {
+                tx.animated();
+            }
+        }
     }
     if let Some(result) = s.models.query.take() {
-        changed |= land_models(s, result);
+        let answers = s.models.page.as_ref().map(|p| p.range) != Some(s.models.range);
+        if land_models(s, result) {
+            changed = true;
+            if answers {
+                tx.animated();
+            }
+        }
     }
     if let Some(result) = s.models.card_query.take() {
-        changed |= land_card(s, result);
+        let answers = s.models.card.as_ref().is_some_and(|ui| {
+            s.models.snap.as_ref().is_none_or(|snap| snap.model != ui.model || snap.range != ui.range || snap.card.is_none())
+        });
+        if land_card(s, result) {
+            changed = true;
+            if answers {
+                tx.animated();
+            }
+        }
     }
 
     if s.shared.running.load(Ordering::SeqCst) {

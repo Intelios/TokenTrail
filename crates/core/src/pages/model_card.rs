@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::aggregate::{self, Achievement, DbResult};
 use crate::families;
 use crate::pages::overview::Range;
-use crate::pages::{next_date, utc_date};
+use crate::pages::{Column, fold_quiet, next_date, utc_date};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +47,14 @@ pub struct ModelCard {
     /// Most tokens first.
     pub projects: Vec<CardProject>,
     pub achievements: Vec<Achievement>,
+}
+
+impl ModelCard {
+    /// The daily chart's columns: `days` from the first active one to the
+    /// last, idle runs of three days or more folded (`pages::fold_quiet`).
+    pub fn columns(&self) -> Vec<Column> {
+        fold_quiet(&self.days.iter().map(|d| d.tokens > 0 || d.calls > 0).collect::<Vec<_>>())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +240,12 @@ mod tests {
         }
         let peak = &card.days[card.peak.unwrap()];
         assert_eq!(peak.tokens, 210);
+        // The chart folds the sixteen idle days after the alias's day, keeps
+        // the one-day gap, and stops at the last active day.
+        assert_eq!(
+            card.columns(),
+            vec![Column::Day(0), Column::Quiet { first: 1, days: 16 }, Column::Day(17), Column::Day(18), Column::Day(19)]
+        );
         assert!((card.share - card.tokens as f64 / (card.tokens + 1010) as f64).abs() < 1e-9);
         assert_eq!(card.projects.len(), 2);
         assert_eq!(card.projects.iter().find(|p| p.project == "/tmp/two").unwrap().color.as_deref(), Some("#ff1f6f"));

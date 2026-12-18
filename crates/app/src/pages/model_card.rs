@@ -11,7 +11,7 @@ use tt_core::pages::model_card::ModelCard;
 use crate::format;
 use crate::pages::models::{range_text, search_field};
 use crate::pages::overview::waiting;
-use crate::shell::nav_word;
+use crate::shell::{nav_word, rise};
 use crate::state::{CardUi, MODEL_RANGES, ProjectSort, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::daily_bars::{self, Layers};
@@ -38,11 +38,11 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("card")
         .w_full()
-        .child(head(ui, card, family, rank, color, text_color))
-        .child(numbers(ui, card, color, &kit))
-        .child(facts(card, color))
-        .child(daily(ui, card, color, text_color))
-        .child(
+        .child(rise(head(ui, card, family, rank, color, text_color), 0))
+        .child(rise(numbers(ui, card, color, &kit), 1))
+        .child(rise(facts(card, color), 2))
+        .child(rise(daily(ui, card, color, text_color), 3))
+        .child(rise(
             row()
                 .key("card/lower")
                 .w_full()
@@ -52,8 +52,9 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .items_start()
                 .child(col().key("card/harnesses").grow(1.0).min_w(0.0).child(harnesses(card)).child(mix(card)))
                 .child(col().key("card/projects").grow(1.6).min_w(0.0).child(projects(s, ui, card))),
-        )
-        .child(achievements(card))
+            4,
+        ))
+        .child(rise(achievements(card), 5))
 }
 
 fn missing(model: &str) -> El {

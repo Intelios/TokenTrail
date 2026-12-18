@@ -71,6 +71,19 @@ pub fn view(page: &OverviewPage, hover: Option<usize>) -> El {
         8.0,
     ));
 
+    // The latest day ends the line in a lit dot, whole and never faded.
+    if let Some(last) = total_pts.last()
+        && hover != Some(n - 1)
+    {
+        plot = plot.child(
+            theme::glow(dot(7.0, Color::WHITE), Color::WHITE, 12.0)
+                .key("chart/now")
+                .absolute_frac(last[0] / VW, last[1] / VH)
+                .ml(-3.5)
+                .mt(-3.5),
+        );
+    }
+
     // Hover: a guide, a dot on each line, the tooltip.
     if let Some(i) = hover.filter(|&i| i < n) {
         let fx = x(i) / VW;
@@ -131,8 +144,10 @@ pub fn view(page: &OverviewPage, hover: Option<usize>) -> El {
         .w_full()
         .h(300.0)
         .mt(20.0)
-        // No hard edges: the plot fades out at both sides.
-        .mask_linear(PI / 2.0, [(0.0, 0.0), (0.07, 1.0), (0.93, 1.0), (1.0, 0.0)])
+        // The past runs in from the window's edge, fading; the latest days
+        // end at the gutter, whole, where the eye looks for them.
+        .pr(crate::theme::GUTTER)
+        .mask_linear(PI / 2.0, [(0.0, 0.0), (0.07, 1.0), (1.0, 1.0)])
         .child(plot)
         .child(axis(page, &x))
 }

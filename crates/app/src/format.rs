@@ -44,6 +44,15 @@ pub fn cost(c: Option<f64>) -> String {
     }
 }
 
+/// Dollars and cents in full, as a tooltip gives them ("$7,284.12").
+pub fn cost_exact(c: f64) -> String {
+    if !c.is_finite() {
+        return "—".into();
+    }
+    let cents = (c * 100.0).round() as i64;
+    format!("${}.{:02}", grouped(cents / 100), (cents % 100).abs())
+}
+
 pub fn grouped(n: i64) -> String {
     let s = n.abs().to_string();
     let mut out = String::new();
@@ -181,6 +190,8 @@ mod tests {
 
     #[test]
     fn formats_like_tt1() {
+        assert_eq!(cost_exact(7284.123), "$7,284.12");
+        assert_eq!(cost_exact(0.5), "$0.50");
         assert_eq!(tokens(999), "999");
         assert_eq!(tokens(1_234), "1.2K");
         assert_eq!(tokens(12_345), "12K");

@@ -3,7 +3,7 @@
 
 use std::f32::consts::PI;
 
-use rune::{Color, Cursor, Cx, El, Spring, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cursor, Cx, El, Spring, SpringPair, TextStyle, Transition, Tx, col, el, row, text};
 
 use crate::format;
 use crate::service::Status;
@@ -12,6 +12,15 @@ use crate::theme::{self, GUTTER};
 
 /// The nav bar's travel: quick, no overshoot.
 pub const NAV_SPRING: Spring = Spring::new(0.45, 0.0);
+
+/// How a page's sections arrive: TT1's rise, 10 pt up out of nothing on a
+/// half-second ease, each 60 ms after the one above. They leave at once, so
+/// a page switch answers the click in its own frame.
+pub fn rise(el: El, k: usize) -> El {
+    let enter = Transition::offset(0.0, 10.0).combined(Transition::opacity());
+    el.transition(Transition::asymmetric(enter, Transition::identity()).springs(SpringPair::new(Spring::new(0.5, 0.0), Spring::NONE)))
+        .enter_delay(k as f32 * 0.06)
+}
 
 pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
     let mut root = col().w_full().h_full().fill(theme::bg()).child(header(s, cx)).child(body);

@@ -12,3 +12,7 @@ rune.workspace = true
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a" }
 jiff = "0.2"
 dirs = "6"
+
+[dev-dependencies]
+# `Tx::at`, to call `poll` at a chosen clock in tests.
+rune = { workspace = true, features = ["test-support"] }
