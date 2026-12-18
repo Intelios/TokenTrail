@@ -38,7 +38,11 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
     // It lies over everything, screened: black takes the tint, white stays
     // white, and whatever scrolls or pins under it is tinted alike, so no
     // band ever shows an edge against it.
-    if let Some(c) = crate::pages::models::wash(s).or_else(|| crate::pages::projects::wash(s)).or_else(|| crate::pages::trends::wash(s)) {
+    if let Some(c) = crate::pages::models::wash(s)
+        .or_else(|| crate::pages::projects::wash(s))
+        .or_else(|| crate::pages::trends::wash(s))
+        .or_else(|| crate::pages::activity::wash(s))
+    {
         root = root.child(
             el().key("wash")
                 .absolute(0.0, 0.0)

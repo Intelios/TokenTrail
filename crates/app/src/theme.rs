@@ -47,6 +47,16 @@ pub const CARD_HERO: TextStyle = TextStyle::new(68.0, 200.0).lh(62.0).tracking(-
 pub const CARD_UNIT: TextStyle = TextStyle::new(30.0, 300.0);
 /// A model card's other headline figures.
 pub const CARD_STAT: TextStyle = TextStyle::new(28.0, 300.0).lh(28.0).features("'tnum' 1");
+/// Activity's leading streak numeral and its "days" unit.
+pub const ACT_LEAD: TextStyle = TextStyle::new(68.0, 200.0).lh(61.0).tracking(-3.4).features("'tnum' 1");
+pub const ACT_LEAD_UNIT: TextStyle = TextStyle::new(30.0, 300.0);
+/// A peak day's big token numeral, unit, and rank.
+pub const PEAK_NUM: TextStyle = TextStyle::new(50.0, 200.0).lh(50.0).tracking(-2.25).features("'tnum' 1");
+pub const PEAK_UNIT: TextStyle = TextStyle::new(22.0, 300.0);
+pub const PEAK_RANK: TextStyle = TextStyle::new(24.0, 200.0).lh(24.0).features("'tnum' 1");
+/// A personal record's figure and unit.
+pub const RECORD_VALUE: TextStyle = TextStyle::new(30.0, 300.0).lh(30.0).tracking(-0.6).features("'tnum' 1");
+pub const RECORD_UNIT: TextStyle = TextStyle::new(15.0, 400.0);
 /// A card's name: the title style, with the model's colour beside it.
 pub const CARD_TITLE: TextStyle = TextStyle::new(64.0, 200.0).lh(64.0).tracking(-2.88);
 /// The rank in a tile.

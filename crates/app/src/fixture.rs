@@ -3,6 +3,7 @@
 
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
+use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
 use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
@@ -57,6 +58,11 @@ pub fn live_projects(range: Range) -> Option<(ProjectsPage, Option<ProjectCard>)
 /// The dev database's Trends page.
 pub fn live_trends(range: Range) -> Option<TrendsPage> {
     trends_page(&live_store()?, range).ok()
+}
+
+/// The dev database's Activity page.
+pub fn live_activity() -> Option<ActivityPage> {
+    activity_page(&live_store()?).ok()
 }
 
 pub fn overview(range: Range) -> OverviewPage {
@@ -778,4 +784,131 @@ pub fn trend_history() -> History {
 
 pub fn trends(range: Range) -> TrendsPage {
     TrendsPage::build(&trend_history(), &fixture_date(0), range)
+}
+
+fn fixture_ts(back: usize, hour: u32, minute: u32) -> i64 {
+    format!("{}T{hour:02}:{minute:02}:00Z", fixture_date(back))
+        .parse::<jiff::Timestamp>()
+        .map(|t| t.as_millisecond())
+        .unwrap_or(0)
+}
+
+/// A lively all-time Activity fixture: six model families, five big peak
+/// days in the recent window, an eight-hour sitting, and night usage.
+pub fn activity() -> ActivityPage {
+    let mut rng = Lcg(4242);
+    let n = 180usize;
+    let models = [
+        ("claude-opus-5", "claude_code", 1.0, 0.34),
+        ("gpt-6.2-sol", "codex", 1.1, 0.18),
+        ("gemini-3.7-pro", "antigravity", 0.5, 0.09),
+        ("deepseek-v4-pro", "opencode", 0.4, 0.05),
+        ("kimi-k3", "wackcode", 0.35, 0.06),
+        ("grok-4.7", "opencode", 0.2, 0.08),
+    ];
+    let mut days = Vec::new();
+    for d in 0..n {
+        let back = n - 1 - d;
+        // A quiet week, a single day off and a few other gaps keep the
+        // streaks and active-day figures realistic.
+        if (45..=50).contains(&back) || back == 13 || back == 96 {
+            continue;
+        }
+        let date = fixture_date(back);
+        let weekday = date.parse::<jiff::civil::Date>().unwrap().weekday().to_monday_zero_offset();
+        let weekend = if weekday >= 5 { 0.55 } else { 1.0 };
+        let growth = 0.4 + 0.6 * d as f64 / (n - 1) as f64;
+        for (name, source, level, rate) in models {
+            let phase = (name.len() as f64) + d as f64 * 0.11;
+            let wave = 0.7 + 0.5 * ((d as f64 / 9.0 + phase).sin() * 0.5 + (d as f64 / 23.0 + phase).cos() * 0.5);
+            let tokens = (18.0 * level * growth * weekend * wave * (0.6 + 0.8 * rng.next()) * 1e6) as i64;
+            if tokens <= 0 {
+                continue;
+            }
+            let calls = (tokens / 42_000).max(1);
+            days.push(DayCell {
+                date: date.clone(),
+                model: name.into(),
+                source: source.into(),
+                tokens,
+                calls,
+                cost_usd: Some(tokens as f64 / 1e6 * rate),
+            });
+        }
+    }
+    // Five recent spike days and three older ones, each one model's big day.
+    for (back, model, millions) in [
+        (3, 0, 412.0),
+        (9, 1, 395.0),
+        (16, 2, 441.0),
+        (23, 3, 360.0),
+        (27, 4, 345.0),
+        (52, 5, 368.0),
+        (74, 0, 340.0),
+        (121, 1, 355.0),
+        (168, 2, 330.0),
+    ] {
+        let (name, source, _, rate) = models[model];
+        days.push(DayCell {
+            date: fixture_date(back),
+            model: name.into(),
+            source: source.into(),
+            tokens: (millions * 1e6) as i64,
+            calls: (millions as i64 * 24).max(1),
+            cost_usd: Some(millions * rate),
+        });
+    }
+
+    let mut sessions = Vec::new();
+    for (start_h, start_m, end_h, end_m, calls) in [
+        (9, 0, 9, 30, 2),
+        (10, 10, 10, 50, 3),
+        (12, 15, 13, 0, 2),
+        (14, 30, 15, 20, 2),
+        (16, 40, 17, 30, 2),
+    ] {
+        sessions.push(SessionInterval {
+            source: "claude_code".into(),
+            session_id: "fixture-long".into(),
+            project: Some("/w/tokentrail".into()),
+            start_ms: fixture_ts(55, start_h, start_m),
+            end_ms: fixture_ts(55, end_h, end_m),
+            calls,
+        });
+    }
+    sessions.push(SessionInterval {
+        source: "codex".into(),
+        session_id: "fixture-short".into(),
+        project: Some("/w/wackchatter".into()),
+        start_ms: fixture_ts(12, 14, 0),
+        end_ms: fixture_ts(12, 15, 10),
+        calls: 4,
+    });
+
+    let mut hours = Vec::new();
+    for d in 0..n {
+        let back = n - 1 - d;
+        if (45..=50).contains(&back) || back == 13 || back == 96 {
+            continue;
+        }
+        for hour in 0..24u32 {
+            let night = !(6..22).contains(&hour);
+            let weight = if night { 1.35 } else if (9..=18).contains(&hour) { 1.0 } else { 0.5 };
+            let tokens = (weight * (0.6 + 0.7 * rng.next()) * 1.7e6) as i64;
+            let mut latest = fixture_ts(back, hour, 0) + 20 * 60_000 + (rng.next() * 30.0) as i64 * 60_000;
+            if back == 2 && hour == 4 {
+                latest = fixture_ts(back, hour, 47);
+            }
+            hours.push(HourBucket { hour_ms: fixture_ts(back, hour, 0), tokens, latest_ms: latest });
+        }
+    }
+
+    let mut project_names = std::collections::HashMap::new();
+    project_names.insert("/w/tokentrail".into(), "tokentrail".into());
+    project_names.insert("/w/wackchatter".into(), "wackchatter".into());
+    ActivityPage::build(
+        &ActivityHistory { days, sessions, hours, project_names },
+        &fixture_date(0),
+        &jiff::tz::TimeZone::UTC,
+    )
 }

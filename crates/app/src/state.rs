@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rune::{Latest, TextEdit, Tx};
+use tt_core::pages::activity::{activity_page, ActivityPage};
 use tt_core::pages::model_card::{model_card, ModelCard};
 use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
@@ -133,6 +134,24 @@ impl TrendsUi {
         self.seat = None;
         self.ridge = None;
         self.bucket = None;
+    }
+}
+
+/// The Activity page: its peak window, what peak is under the pointer, and
+/// its all-time snapshot. The snapshot carries every peak window, so
+/// switching windows never asks for one.
+#[derive(Default)]
+pub struct ActivityUi {
+    pub window: Range,
+    pub peak: Option<usize>,
+    pub page: Option<Arc<ActivityPage>>,
+    pub error: Option<String>,
+    query: Latest<Result<ActivityPage, String>>,
+}
+
+impl ActivityUi {
+    pub fn unhover(&mut self) {
+        self.peak = None;
     }
 }
 
@@ -443,6 +462,7 @@ pub struct State {
     pub models: ModelsUi,
     pub projects: ProjectsUi,
     pub trends: TrendsUi,
+    pub activity: ActivityUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -471,6 +491,7 @@ impl State {
             models: ModelsUi::default(),
             projects: ProjectsUi::default(),
             trends: TrendsUi::default(),
+            activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -509,6 +530,12 @@ impl State {
             }
             Place::Project { .. } => self.projects.card_page().map(crate::pages::project_card::figures).unwrap_or_default(),
             Place::Page(Page::Trends) => self.trends.page.as_deref().map(crate::pages::trends::figures).unwrap_or_default(),
+            Place::Page(Page::Activity) => self
+                .activity
+                .page
+                .as_deref()
+                .map(|p| crate::pages::activity::figures(p, self.activity.window))
+                .unwrap_or_default(),
             Place::Page(_) => Vec::new(),
         }
     }
@@ -527,6 +554,7 @@ impl State {
             Place::Page(Page::Projects) => self.projects.page.is_some(),
             Place::Project { .. } => self.projects.card_page().is_some(),
             Place::Page(Page::Trends) => self.trends.page.is_some(),
+            Place::Page(Page::Activity) => self.activity.page.is_some(),
             Place::Page(_) => false,
         }
     }
@@ -575,6 +603,18 @@ impl State {
         self.counter = Some(Counter { start: None, secs: MEASURE_SECS, from, from_zero: false, progress: 0.0 });
     }
 
+    /// Switch Peak days' window. Every window is already in the snapshot, so
+    /// the click answers at once; its figures count from the old window's.
+    pub fn set_peak_window(&mut self, window: Range) {
+        if self.activity.window == window {
+            return;
+        }
+        let from = self.figures();
+        self.activity.window = window;
+        self.activity.unhover();
+        self.counter = Some(Counter { start: None, secs: CHANGE_SECS, from, from_zero: false, progress: 0.0 });
+    }
+
     pub fn set_waker(&mut self, waker: rune::Waker) {
         self.overview_query.set_waker(waker.clone());
         self.models.query.set_waker(waker.clone());
@@ -582,6 +622,7 @@ impl State {
         self.projects.query.set_waker(waker.clone());
         self.projects.card_query.set_waker(waker.clone());
         self.trends.query.set_waker(waker.clone());
+        self.activity.query.set_waker(waker.clone());
         self.shared.set_waker(waker);
     }
 
@@ -844,6 +885,32 @@ pub fn land_trends(s: &mut State, result: Result<TrendsPage, String>) -> bool {
     }
 }
 
+/// Take in an Activity snapshot. As `land`: an identical one changes nothing;
+/// peak hover survives while that peak is still there.
+pub fn land_activity(s: &mut State, result: Result<ActivityPage, String>) -> bool {
+    let a = &mut s.activity;
+    match result {
+        Ok(page) => {
+            if a.page.as_deref() == Some(&page) {
+                return false;
+            }
+            if a.peak.is_some_and(|i| i >= page.peaks_for(a.window).len()) {
+                a.peak = None;
+            }
+            a.page = Some(Arc::new(page));
+            a.error = None;
+            true
+        }
+        Err(e) => {
+            if a.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            a.error = Some(e);
+            true
+        }
+    }
+}
+
 /// Take in a project card snapshot, as `land_card`.
 pub fn land_project_card(s: &mut State, (project, range, result): (String, Range, Result<Option<ProjectCard>, String>)) -> bool {
     let p = &mut s.projects;
@@ -1022,6 +1089,15 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if let Some(result) = s.activity.query.take() {
+        let shown = s.place() == Place::Page(Page::Activity);
+        let first = s.activity.page.is_none();
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_activity(s, result) {
+            changed = true;
+            settle_count(s, shown, first, false, from);
+        }
+    }
     if let Some(result) = s.models.card_query.take() {
         let shown = s.page == Page::Models && s.models.card.as_ref().is_some_and(|ui| ui.model == result.0);
         let (first, answers) = match (s.models.card.as_ref(), s.models.snap.as_ref()) {
@@ -1090,6 +1166,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             }
             Place::Page(Page::Trends) => s.trends.query.request_if_changed(&(s.trends.range, generation), move |(range, _)| {
                 trends_page(&store, range).map_err(|e| e.to_string())
+            }),
+            Place::Page(Page::Activity) => s.activity.query.request_if_changed(&generation, move |_| {
+                activity_page(&store).map_err(|e| e.to_string())
             }),
             Place::Page(_) => {}
         }

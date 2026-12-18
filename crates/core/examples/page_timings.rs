@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use tt_core::aggregate as agg;
+use tt_core::pages::activity::activity_page;
 use tt_core::pages::model_card::model_card;
 use tt_core::pages::models::models_page;
 use tt_core::pages::project_card::project_card;
@@ -51,6 +52,7 @@ fn main() {
     for range in [Range::D30, Range::D90, Range::Y1, Range::All] {
         time(&format!("trends_page {}", range.label()), || trends_page(&store, range).map(|_| ()));
     }
+    time("activity_page", || activity_page(&store).map(|_| ()));
     if let Some(p) = &project {
         for range in [Range::D7, Range::D30, Range::D90, Range::All] {
             time(&format!("project_card top {}", range.label()), || project_card(&store, p, range).map(|_| ()));

@@ -78,6 +78,20 @@ pub fn share(f: f64) -> String {
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
+/// "sat 19 sep 2026" from a `YYYY-MM-DD` date.
+pub fn weekday_date(date: &str) -> String {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) => format!(
+            "{} {} {} {}",
+            DAYS[d.weekday().to_monday_zero_offset() as usize],
+            d.day(),
+            MONTHS[d.month() as usize - 1],
+            d.year()
+        ),
+        Err(_) => date.to_string(),
+    }
+}
+
 /// "tue 16 dec" from a `YYYY-MM-DD` date.
 pub fn day_label(date: &str) -> String {
     match date.parse::<jiff::civil::Date>() {

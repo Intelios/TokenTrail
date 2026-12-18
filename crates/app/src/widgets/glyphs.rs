@@ -103,6 +103,34 @@ pub fn share_ring(share: f64, color: Color) -> El {
     theme::glow(glyph(shape, 34.0, 34.0, 34.0, 34.0), color, 5.0)
 }
 
+/// An Activity record's icon (or the night-owl crescent), 24-point grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityIcon {
+    Peak,
+    Bars,
+    Calendar,
+    Zap,
+    Layers,
+    Wrench,
+    Clock,
+    Moon,
+}
+
+pub fn activity(kind: ActivityIcon, color: Color, size: f32) -> El {
+    let d = match kind {
+        ActivityIcon::Peak => "m8 3 4 8 5-5 5 15H2L8 3z",
+        ActivityIcon::Bars => "M18 20V10 M12 20V4 M6 20v-6",
+        ActivityIcon::Calendar => "M4 5h16v16H4z M4 10h16 M8 3v4 M16 3v4",
+        ActivityIcon::Zap => "M13 2 3 14h9l-1 8 10-12h-9l1-8z",
+        ActivityIcon::Layers => "m12 2 10 5-10 5L2 7z M2 17l10 5 10-5 M2 12l10 5 10-5",
+        ActivityIcon::Wrench => "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+        ActivityIcon::Clock => "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0 M12 6v6l4 2",
+        ActivityIcon::Moon => "M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11z",
+    };
+    let shape = Shape::new().stroke_svg_styled(d, 1.7, &round(), color);
+    theme::glow(glyph(shape, 24.0, 24.0, size, size), color, size * 0.3)
+}
+
 /// An achievement's icon path (24-point grid) and colour, by kind and tier.
 fn achievement_icon(kind: &str, tier: Option<&str>) -> (&'static str, u32) {
     const ORG: u32 = 0xff4d00;

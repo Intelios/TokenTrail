@@ -68,6 +68,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Projects) => pages::projects::view(s, cx),
         Place::Project { .. } => pages::project_card::view(s, cx),
         Place::Page(Page::Trends) => pages::trends::view(s, cx),
+        Place::Page(Page::Activity) => pages::activity::view(s, cx),
         Place::Page(other) => unbuilt(other),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
@@ -252,6 +253,17 @@ const SCENES: &[Scene] = &[
         s.page = Page::Trends;
         s.trends.page = fixture::live_trends(Range::All).map(Arc::new);
     }),
+    ("activity", |s| activity_scene(s, Range::All)),
+    ("activity-30d", |s| activity_scene(s, Range::D30)),
+    ("activity-hover", |s| {
+        activity_scene(s, Range::All);
+        s.activity.peak = Some(0);
+    }),
+    ("live-activity", |s| {
+        synced(s);
+        s.page = Page::Activity;
+        s.activity.page = fixture::live_activity().map(Arc::new);
+    }),
     ("live-card", |s| {
         synced(s);
         s.page = Page::Models;
@@ -275,6 +287,13 @@ fn trends_scene(s: &mut State, range: Range) {
     s.page = Page::Trends;
     s.trends.range = range;
     s.trends.page = Some(Arc::new(fixture::trends(range)));
+}
+
+fn activity_scene(s: &mut State, window: Range) {
+    synced(s);
+    s.page = Page::Activity;
+    s.activity.window = window;
+    s.activity.page = Some(Arc::new(fixture::activity()));
 }
 
 fn projects_scene(s: &mut State, range: Range) {
@@ -1001,5 +1020,118 @@ mod tests {
 
         click(&mut rt, 620.0, 400.0);
         assert_eq!(rt.take_titlebar_action(), None);
+    }
+
+    fn activity_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Activity;
+        s.activity.page = Some(Arc::new(fixture::activity()));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 1200.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn activity_windows_switch_in_place_and_a_peak_opens_its_card() {
+        let mut rt = activity_runtime();
+        let page = Arc::clone(rt.state.activity.page.as_ref().unwrap());
+        scroll_down(&mut rt, 1);
+        let offset = rt.state.offset.get();
+        assert!(offset > 20.0, "the page scrolled ({offset})");
+
+        hover(&mut rt, "activity/peak/col/1");
+        assert_eq!(rt.state.activity.peak, Some(1));
+        click(&mut rt, "activity/range/30d");
+        assert_eq!(rt.state.activity.window, Range::D30);
+        assert_eq!(rt.state.activity.peak, None, "a window change lets go of the peak");
+        assert!(Arc::ptr_eq(&page, rt.state.activity.page.as_ref().unwrap()), "no snapshot was asked for");
+        assert_eq!(rt.state.counter.as_ref().map(|c| c.secs), Some(state::CHANGE_SECS));
+
+        let top = page.peaks_for(Range::D30)[0].model.clone();
+        click(&mut rt, "activity/peak/col/0");
+        assert_eq!(rt.state.place(), state::Place::Model { model: top, range: Range::All });
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Activity));
+        assert_eq!(rt.state.activity.window, Range::D30, "the window survives the trip");
+        let back = rt.scroll_offset_f64(&state::scroll_key(&rt.state)).unwrap().1;
+        assert!((back - offset as f64).abs() < 1.0, "back at {offset}, not {back}");
+    }
+
+    #[test]
+    fn activity_peaks_answer_the_pointer_and_records_stay_quiet() {
+        let mut rt = activity_runtime();
+        hover(&mut rt, "activity/peak/col/1");
+        assert_eq!(rt.state.activity.peak, Some(1));
+        assert!(rt.find("activity/peaks/tip").is_some(), "the exact peak figure shows");
+        rt.pointer_move(620.0, 140.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.activity.peak, None);
+        assert!(rt.find("activity/peaks/tip").is_none());
+
+        scroll_down(&mut rt, 12);
+        hover(&mut rt, "activity/record/biggest day");
+        assert!(rt.find("activity/record/tip").is_none(), "records have no hover tooltip");
+    }
+
+    #[test]
+    fn activity_counts_in_and_a_window_switch_counts_from_the_old_window() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        let page = fixture::activity();
+        let current = page.current_streak as f64;
+        let all_rank4 = page.peaks_for(Range::All)[4].tokens as f64;
+        let d30_rank4 = page.peaks_for(Range::D30)[4].tokens as f64;
+        assert_ne!(all_rank4, d30_rank4);
+        s.activity.page = Some(Arc::new(page));
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        let mut tx = rune::Tx::at(0.0);
+        s.go(Page::Activity, &mut tx);
+        assert!(at(&mut s, 1.0));
+        assert_eq!(s.counted("activity/current", current), 0.0, "from zero");
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS));
+        assert_eq!(s.counted("activity/current", current), current);
+        assert!(!at(&mut s, 2.5), "then rests");
+
+        s.set_peak_window(Range::D30);
+        assert_eq!(s.counter.as_ref().map(|c| c.secs), Some(state::CHANGE_SECS));
+        assert_eq!(s.counter.as_ref().unwrap().from["activity/peak/4"], all_rank4);
+        assert!(at(&mut s, 3.0));
+        assert!(at(&mut s, 3.0 + state::CHANGE_SECS / 2.0));
+        let mid = s.counted("activity/peak/4", d30_rank4);
+        assert!(mid < all_rank4 && mid > d30_rank4, "counting down from the old window: {mid}");
+        assert!(at(&mut s, 3.0 + state::CHANGE_SECS));
+        assert_eq!(s.counted("activity/peak/4", d30_rank4), d30_rank4);
+        assert!(!at(&mut s, 4.5), "and rests again");
+
+        s.reduce_motion.set(true);
+        s.set_peak_window(Range::All);
+        assert_eq!(s.counted("activity/peak/4", all_rank4), all_rank4, "Reduce Motion shows it at once");
+    }
+
+    #[test]
+    fn activity_sync_keeps_the_window_and_hover_and_identical_snapshots_do_nothing() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        let page = fixture::activity();
+        s.page = Page::Activity;
+        s.activity.page = Some(Arc::new(page.clone()));
+        s.activity.window = Range::D90;
+        s.activity.peak = Some(1);
+
+        assert!(!state::land_activity(&mut s, Ok(page.clone())), "an identical snapshot lands nothing");
+        let mut moved = page.clone();
+        moved.current_streak += 1;
+        assert!(state::land_activity(&mut s, Ok(moved)));
+        assert_eq!(s.activity.window, Range::D90);
+        assert_eq!(s.activity.peak, Some(1));
+
+        let mut fewer = page.clone();
+        for w in &mut fewer.peaks {
+            if w.window == Range::D90 {
+                w.days.clear();
+            }
+        }
+        assert!(state::land_activity(&mut s, Ok(fewer)));
+        assert_eq!(s.activity.peak, None, "a peak that is gone lets go");
     }
 }
