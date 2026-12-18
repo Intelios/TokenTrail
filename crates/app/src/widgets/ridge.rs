@@ -1,6 +1,6 @@
 //! Share over time as a ridgeline: one line per model (or harness), its
-//! share of the tokens in a rolling window, each rising out of its own row
-//! into the rows above. The busiest eleven are named, the rest share one
+//! share of the tokens in a rolling window, each in its own row, beside its
+//! name and its share. The busiest eleven are named, the rest share one
 //! "N more" line, so every point's shares add up to the whole.
 //!
 //! Hovering reads one moment across every line: a cursor with its date, a
@@ -21,14 +21,18 @@ use crate::widgets::columns::{self, VW};
 use crate::widgets::marks::Tints;
 use crate::widgets::seats;
 
-const ROW: f32 = 30.0;
-/// Each line's canvas: three rows tall, its peak 2.7 rows up.
-const AREA: f32 = ROW * 3.0;
-const PEAK: f32 = ROW * 2.7;
-/// Room above the first row for its line to rise into.
-const TOP: f32 = 61.0;
-const NAMES_W: f32 = 196.0;
-const VALUES_W: f32 = 72.0;
+const ROW: f32 = 34.0;
+/// The biggest share stands just under a row tall, so every line stays in
+/// its own row. (The mockup rose 2.7 rows; on real data a dominant model's
+/// ridge then sat in the rows of the models above it and hid their lines.)
+const PEAK: f32 = ROW - 4.0;
+/// Each line's canvas: its peak and a little room for the stroke.
+const AREA: f32 = PEAK + 8.0;
+/// Room above the first row for the date chip.
+const TOP: f32 = 26.0;
+/// The names column, its share right beside each name.
+const NAMES_W: f32 = 268.0;
+const VALUE_W: f32 = 52.0;
 const CHIP_W: f32 = 110.0;
 /// A share under this is no line at all.
 const FLOOR: f32 = 0.004;
@@ -138,10 +142,16 @@ pub fn view(s: &State, page: &TrendsPage, tints: &Tints) -> El {
     let at = hover.unwrap_or(samples.len() - 1);
     let tall = TOP + lines.len() as f32 * ROW;
 
-    let names = col().w(NAMES_W).children(lines.iter().map(|l| {
+    // Each name with its share right beside it, in its colour, so a figure
+    // never has to be traced across the chart to its line.
+    let names = col().w(NAMES_W).pr(18.0).children(lines.iter().map(|l| {
+        let v = l.row.shares[at];
+        let value = text(share(v)).font(theme::MONO_CELL).color(if v >= 0.005 { l.text } else { Color::srgb(0x5a5a5a) }).align(Align::End).w(VALUE_W);
         let name = row()
             .items_center()
             .gap(8.0)
+            .min_w(0.0)
+            .shrink()
             .child(dot(6.0, l.color).drop_shadow(0.0, 0.0, 8.0, l.color).shrink_by(0.0))
             .child(text(l.label.clone()).font(theme::CAPTION).color(l.text).truncate());
         let name = if l.model {
@@ -153,7 +163,7 @@ pub fn view(s: &State, page: &TrendsPage, tints: &Tints) -> El {
         } else {
             name
         };
-        row().h(ROW).items_end().pb(3.0).child(name)
+        row().key(format!("ridge/row/{}", l.label)).h(ROW).items_end().pb(3.0).gap(10.0).child(name).child(el().grow(1.0)).child(value)
     }));
 
     let mut plot = el().key("ridge/plot").grow(1.0).min_w(0.0).h(lines.len() as f32 * ROW).child(paths(&lines, &xs, &runs(samples, page.ridge.step), max));
@@ -210,26 +220,19 @@ pub fn view(s: &State, page: &TrendsPage, tints: &Tints) -> El {
     }
     plot = plot.child(pointer(xs, tall));
 
-    let values = col().w(VALUES_W).children(lines.iter().map(|l| {
-        let v = l.row.shares[at];
-        row().h(ROW).items_end().justify_end().pb(3.0).child(
-            text(share(v)).font(theme::MONO_CELL).color(if v >= 0.005 { theme::bright() } else { Color::srgb(0x5a5a5a) }),
-        )
-    }));
-
     let now = match hover {
         Some(j) => text(format::short_date(&page.date_at(samples[j] as i64))).font(theme::MONO_XS).color(theme::bright()),
         None => text("now").font(theme::MONO_XS).color(theme::axis()),
     };
     section
-        .child(row().key("ridge/rows").w_full().mt(8.0).pt(TOP).child(names).child(plot).child(values))
+        .child(row().key("ridge/rows").w_full().mt(8.0).pt(TOP).child(names).child(plot))
         .child(
             row()
                 .w_full()
                 .mt(12.0)
-                .child(el().w(NAMES_W))
-                .child(seats::axis("ridge", &seats::ticks(page), None).grow(1.0).min_w(0.0))
-                .child(row().w(VALUES_W).justify_end().child(now.align(Align::End))),
+                // What the shares are of: now, or the moment hovered.
+                .child(row().w(NAMES_W).pr(18.0).justify_end().child(now.align(Align::End).w(VALUE_W)))
+                .child(seats::axis("ridge", &seats::ticks(page), None).grow(1.0).min_w(0.0)),
         )
 }
 
@@ -248,8 +251,7 @@ fn runs(samples: &[u32], step: u32) -> Vec<(usize, usize)> {
 }
 
 /// Every line's area and stroke, built once per data: hovering never
-/// rebuilds them. Each lower line's black under-fill covers the tails of
-/// those above it.
+/// rebuilds them. Each line keeps to its own row.
 fn paths(lines: &[Line], xs: &[f32], runs: &[(usize, usize)], max: f32) -> El {
     let mut version = DefaultHasher::new();
     (max.to_bits(), xs.len(), runs).hash(&mut version);
@@ -274,7 +276,16 @@ fn paths(lines: &[Line], xs: &[f32], runs: &[(usize, usize)], max: f32) -> El {
                     continue;
                 };
                 let (a, b) = (from + a.saturating_sub(1), from + (b + 1).min(part.len() - 1));
-                let pts: Vec<[f32; 2]> = (a..=b).map(|j| [xs[j] * VW, AREA - shares[j] / max * PEAK]).collect();
+                let mut pts: Vec<[f32; 2]> = (a..=b).map(|j| [xs[j] * VW, AREA - shares[j] / max * PEAK]).collect();
+                // A line that picks up after a quiet stretch rises out of
+                // the floor over one sample's width, and one that stops
+                // before it falls back, instead of a sheer wall.
+                if a == from && from > 0 && shares[a] > FLOOR {
+                    pts.insert(0, [(xs[a] - (xs[a + 1.min(to - a)] - xs[a]).max(0.004)) * VW, AREA]);
+                }
+                if b == to && to + 1 < xs.len() && shares[b] > FLOOR {
+                    pts.push([(xs[b] + (xs[b] - xs[b.saturating_sub(1).max(from)]).max(0.004)) * VW, AREA]);
+                }
                 let first = pts[0];
                 let last = pts[pts.len() - 1];
                 let area = columns::smooth_onto(Path::new().move_to([first[0], AREA]).line_to(first), &pts, AREA).line_to([last[0], AREA]).close();

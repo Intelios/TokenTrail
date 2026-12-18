@@ -76,7 +76,8 @@ pub struct Ridge {
     /// two further apart have a quiet stretch between them.
     pub window: u32,
     pub step: u32,
-    /// Most tokens first, then "N more" when there are more.
+    /// The rows that held the most share, most tokens first, then
+    /// "N more" when there are more.
     pub models: Vec<RidgeRow>,
     pub harnesses: Vec<RidgeRow>,
 }
@@ -310,9 +311,11 @@ impl TrendsPage {
     }
 }
 
-/// The ridgeline's rows: the [`RIDGE_ROWS`] with most tokens in the range,
-/// then "N more" summing everyone else with any share, so every sample's
-/// shares add up to one.
+/// The ridgeline's rows: the [`RIDGE_ROWS`] that held the most share over
+/// the samples (the area under their line, so a model that was everything
+/// for a quiet month is named even if its tokens were few), most tokens
+/// first; then "N more" summing everyone else with any share, so every
+/// sample's shares add up to one.
 fn ridge_rows(series: &Series, names: &[String], debut: &[String], samples: &[i64], window: i64, start: i64, end: i64) -> Vec<RidgeRow> {
     let totals: Vec<i64> = samples
         .iter()
@@ -321,29 +324,30 @@ fn ridge_rows(series: &Series, names: &[String], debut: &[String], samples: &[i6
     let shares = |i: usize| -> Vec<f32> {
         samples.iter().zip(&totals).map(|(&d, &t)| series.sum(i, d - window + 1, d) as f32 / t as f32).collect()
     };
-    let mut ranked: Vec<(i64, usize)> = (0..names.len()).map(|i| (series.sum(i, start, end), i)).collect();
-    ranked.sort_by_key(|&(t, i)| (std::cmp::Reverse(t), i));
     let reach = start - window + 1;
-    let (named, rest): (Vec<_>, Vec<_>) = ranked
+    // (tokens in the range, its shares, id) for everyone with any share.
+    let mut ranked: Vec<(i64, Vec<f32>, usize)> =
+        (0..names.len()).filter(|&i| series.sum(i, reach, end) > 0).map(|i| (series.sum(i, start, end), shares(i), i)).collect();
+    let area = |r: &(i64, Vec<f32>, usize)| r.1.iter().sum::<f32>();
+    ranked.sort_by(|a, b| (b.0 > 0).cmp(&(a.0 > 0)).then(area(b).total_cmp(&area(a))).then(b.0.cmp(&a.0)).then(a.2.cmp(&b.2)));
+    let cut = ranked.iter().take(RIDGE_ROWS).take_while(|r| r.0 > 0).count();
+    let rest = ranked.split_off(cut);
+    ranked.sort_by_key(|r| (std::cmp::Reverse(r.0), r.2));
+    let mut rows: Vec<RidgeRow> = ranked
         .into_iter()
-        .filter(|&(t, i)| t > 0 || series.sum(i, reach, end) > 0)
-        .enumerate()
-        .partition(|&(k, (t, _))| k < RIDGE_ROWS && t > 0);
-    let mut rows: Vec<RidgeRow> = named
-        .into_iter()
-        .map(|(_, (tokens, i))| RidgeRow { name: names[i].clone(), debut: debut[i].clone(), tokens, shares: shares(i), more: 0 })
+        .map(|(tokens, shares, i)| RidgeRow { name: names[i].clone(), debut: debut[i].clone(), tokens, shares, more: 0 })
         .collect();
     if !rest.is_empty() {
         let mut sum = vec![0f32; samples.len()];
-        for &(_, (_, i)) in &rest {
-            for (s, x) in sum.iter_mut().zip(shares(i)) {
+        for (_, shares, _) in &rest {
+            for (s, x) in sum.iter_mut().zip(shares) {
                 *s += x;
             }
         }
         rows.push(RidgeRow {
             name: String::new(),
             debut: String::new(),
-            tokens: rest.iter().map(|&(_, (t, _))| t).sum(),
+            tokens: rest.iter().map(|r| r.0).sum(),
             shares: sum,
             more: rest.len(),
         });
@@ -450,6 +454,29 @@ mod tests {
         sums_to_one(&all.ridge.models, all.ridge.samples.len());
         let old = all.ridge.models.iter().find(|r| r.name == "old").unwrap();
         assert_eq!(old.debut, all.first.clone().unwrap(), "debut is the first day used");
+    }
+
+    #[test]
+    fn a_model_that_was_everything_for_a_while_is_named() {
+        let mut names: Vec<String> = (0..13).map(|m| format!("m{m}")).collect();
+        names.push("early".into());
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        // `early` is all there is for the first month, on a few tokens;
+        // thirteen busy models share everything after.
+        let h = history("2026-12-18", 200, &refs, |m, k| match (m, k < 30) {
+            (13, true) => 10,
+            (13, false) => 0,
+            (_, true) => 0,
+            (m, false) => 1_000 + m as i64,
+        });
+        let page = TrendsPage::build(&h, "2026-12-18", Range::All);
+        let rows = &page.ridge.models;
+        assert!(rows.iter().any(|r| r.name == "early"), "named, though its tokens are the fewest");
+        assert_eq!(rows.len(), RIDGE_ROWS + 1);
+        let named: Vec<i64> = rows.iter().filter(|r| r.more == 0).map(|r| r.tokens).collect();
+        assert!(named.windows(2).all(|w| w[0] >= w[1]), "named rows run by tokens");
+        assert_eq!(rows.last().unwrap().more, 3);
+        sums_to_one(rows, page.ridge.samples.len());
     }
 
     #[test]
