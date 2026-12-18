@@ -36,6 +36,29 @@ pub const RING_NUM: TextStyle = TextStyle::new(44.0, 200.0).lh(44.0);
 pub const MONO: TextStyle = TextStyle::new(13.0, 400.0).mono();
 pub const MONO_SM: TextStyle = TextStyle::new(12.0, 400.0).mono();
 pub const MONO_XS: TextStyle = TextStyle::new(11.0, 400.0).mono();
+/// A page's lowercase title ("models").
+pub const TITLE: TextStyle = TextStyle::new(52.0, 200.0).lh(52.0).tracking(-2.34);
+/// A header stat whose value is a name (top model, costliest).
+pub const NAME_STAT: TextStyle = TextStyle::new(22.0, 400.0).lh(24.0).tracking(-0.44);
+/// A header stat's figure.
+pub const SMALL_STAT: TextStyle = TextStyle::new(22.0, 300.0).lh(24.0).features("'tnum' 1");
+/// A model card's tokens: the page's hero numeral, smaller than Overview's.
+pub const CARD_HERO: TextStyle = TextStyle::new(68.0, 200.0).lh(62.0).tracking(-3.4).features("'tnum' 1");
+pub const CARD_UNIT: TextStyle = TextStyle::new(30.0, 300.0);
+/// A model card's other headline figures.
+pub const CARD_STAT: TextStyle = TextStyle::new(28.0, 300.0).lh(28.0).features("'tnum' 1");
+/// A card's name: the title style, with the model's colour beside it.
+pub const CARD_TITLE: TextStyle = TextStyle::new(64.0, 200.0).lh(64.0).tracking(-2.88);
+/// The rank in a tile.
+pub const RANK: TextStyle = TextStyle::new(12.0, 600.0).mono();
+/// The measure a table is sorted by stands out in its column.
+pub const MONO_LEAD: TextStyle = TextStyle::new(15.0, 500.0).lh(18.0).mono();
+/// A small table's lead figure.
+pub const MONO_CELL: TextStyle = TextStyle::new(14.0, 500.0).lh(17.0).mono();
+pub const CAPSULE: TextStyle = TextStyle::new(11.0, 500.0);
+pub const MONO_XXS: TextStyle = TextStyle::new(10.0, 400.0).mono();
+/// A soft green for gains (an overtake's lead).
+pub fn gain() -> Color { Color::srgb(0x8fe8bc) }
 
 /// The page's side margin.
 pub const GUTTER: f32 = 56.0;
@@ -115,4 +138,33 @@ pub fn family_stops(family: &str, rank: usize) -> Vec<Color> {
 pub fn family_color(family: &str, rank: usize) -> Color {
     let stops = family_stops(family, rank);
     stops[stops.len() / 2]
+}
+
+/// A family's colour lightened for text on black (names read in their maker's
+/// colour without going dark); ink brands lighten more.
+pub fn family_text(family: &str, rank: usize) -> Color {
+    let c = family_color(family, rank);
+    c.mix(Color::WHITE, if c.luminance() < 0.15 { 0.4 } else { 0.15 })
+}
+
+/// The colour a figure drawn on `fill` reads in: black on bright fills, white
+/// on ink ones.
+pub fn ink_on(fill: Color) -> Color {
+    if fill.luminance() < 0.15 { Color::WHITE } else { Color::BLACK }
+}
+
+/// A harness's colour lightened for its label.
+pub fn source_text(source: &str) -> Color {
+    source_color(source).mix(Color::WHITE, 0.15)
+}
+
+/// Projects TokenTrail colours itself cycle these by rank (TT1's palette).
+const PROJECT_PALETTE: [u32; 9] = [0xd97757, 0x00c2c2, 0xc8e600, 0xff1f6f, 0x7c5cff, 0x4796e3, 0x10a37f, 0x8a8578, 0x4a473e];
+
+/// A project's colour: the one the user pinned (`#rrggbb`), else its rank's.
+pub fn project_color(pinned: Option<&str>, rank: usize) -> Color {
+    pinned
+        .and_then(|p| u32::from_str_radix(p.trim_start_matches('#'), 16).ok())
+        .map(Color::srgb)
+        .unwrap_or_else(|| Color::srgb(PROJECT_PALETTE[rank % PROJECT_PALETTE.len()]))
 }

@@ -17,7 +17,7 @@ use rune::{AppSpec, Cx, El, ScrollSpec, col, text};
 use tt_core::pages::overview::Range;
 
 use crate::service::{Options, Shared};
-use crate::state::{Page, State};
+use crate::state::{Measure, Page, State};
 
 static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-ExtraLight.ttf"),
@@ -54,17 +54,41 @@ fn main() {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let body = match s.page {
-        Page::Overview => pages::overview::view(s, cx),
-        other => unbuilt(other),
+    let body = match (s.page, s.models.card.is_some()) {
+        (Page::Overview, _) => pages::overview::view(s, cx),
+        (Page::Models, false) => pages::models::view(s, cx),
+        (Page::Models, true) => pages::model_card::view(s, cx),
+        (other, _) => unbuilt(other),
     };
-    let scroller = col()
-        .key(format!("page/{}", s.page.label()))
+    // Each view scrolls on its own, keyed apart, so a card opens at its top
+    // and the list keeps its place underneath.
+    let mut scroller = col()
+        .key(state::scroll_key(s))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(body);
+    if s.page == Page::Models && s.models.card.is_none() {
+        let offset = std::rc::Rc::clone(&s.models.list_offset);
+        scroller = scroller.on_scroll_offset(move |pos| offset.set(pos.offset[1]));
+    }
+    // Escape backs out of a card, wherever focus is; on the list it clears the search.
+    let scroller = scroller.on_escape(|s: &mut State, tx: &mut rune::Tx| {
+        if s.models.card.is_some() {
+            s.close_card(tx);
+        } else if s.page == Page::Models && !s.models.search.text.is_empty() {
+            s.models.search = rune::TextEdit::default();
+        }
+    });
+    // The mouse's back button backs out of a card too.
+    let scroller = scroller.on_button(|s: &mut State, button: rune::PointerButton, tx: &mut rune::Tx| {
+        if button == rune::PointerButton::Back && s.models.card.is_some() {
+            s.close_card(tx);
+            return true;
+        }
+        false
+    });
     shell::view(s, cx, scroller)
 }
 
@@ -107,17 +131,59 @@ const SCENES: &[Scene] = &[
     }),
     ("importing", |s| s.status = service::Status::Importing),
     ("upgrading", |s| s.status = service::Status::Upgrading),
-    ("models", |s| {
-        synced(s);
-        s.page = Page::Models;
-        s.overview = Some(Arc::new(fixture::overview(Range::All)));
+    ("models", |s| models_scene(s, Measure::Tokens)),
+    ("models-cost", |s| models_scene(s, Measure::Cost)),
+    ("models-search", |s| {
+        models_scene(s, Measure::Tokens);
+        s.models.search = rune::TextEdit::new("claude");
     }),
+    ("models-open", |s| {
+        models_scene(s, Measure::Tokens);
+        s.models.open.insert(s.models.page.as_ref().unwrap().feed[0].key());
+    }),
+    ("model-card", |s| card_scene(s, Range::All, false, None)),
+    ("model-card-layers", |s| card_scene(s, Range::All, true, Some(104))),
+    ("model-card-30d", |s| card_scene(s, Range::D30, false, Some(12))),
     // The development database, read headlessly: real history, no window.
     ("live", |s| {
         synced(s);
         s.overview = fixture::live(Range::All).map(Arc::new);
     }),
+    ("live-models", |s| {
+        synced(s);
+        s.page = Page::Models;
+        s.models.page = fixture::live_models(Range::All).map(|(page, _)| Arc::new(page));
+    }),
+    ("live-card", |s| {
+        synced(s);
+        s.page = Page::Models;
+        if let Some((page, Some(card))) = fixture::live_models(Range::All) {
+            s.models.page = Some(Arc::new(page));
+            s.open_card(card.model.clone());
+            s.models.snap = Some(state::CardSnap { model: card.model.clone(), range: Range::All, card: Some(Arc::new(card)) });
+        }
+    }),
 ];
+
+fn models_scene(s: &mut State, measure: Measure) {
+    synced(s);
+    s.page = Page::Models;
+    s.models.measure = measure;
+    s.models.page = Some(Arc::new(fixture::models(Range::All)));
+}
+
+fn card_scene(s: &mut State, range: Range, layers: bool, hover: Option<usize>) {
+    models_scene(s, Measure::Tokens);
+    let card = fixture::model_card_for(range);
+    s.open_card(card.model.clone());
+    if let Some(ui) = s.models.card.as_mut() {
+        ui.range = range;
+        ui.running_total = layers;
+        ui.rolling = layers;
+        ui.hover = hover;
+    }
+    s.models.snap = Some(state::CardSnap { model: card.model.clone(), range, card: Some(Arc::new(card)) });
+}
 
 #[cfg(test)]
 mod tests {
@@ -168,6 +234,165 @@ mod tests {
         rt.state.hover = Some(140);
         assert!(state::land(&mut rt.state, Ok(fixture::overview(Range::D30))));
         assert_eq!(rt.state.hover, None);
+    }
+
+    fn models_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Models;
+        s.models.page = Some(Arc::new(fixture::models(Range::All)));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn a_row_opens_its_card_and_back_finds_the_list_as_it_was() {
+        let mut rt = models_runtime();
+        click(&mut rt, "models/measure/cost");
+        click(&mut rt, "feed/2026-12-15/group/gpt-6.3-astra/line");
+        assert_eq!(rt.state.models.measure, Measure::Cost);
+        assert!(rt.state.models.open.contains("2026-12-15/group/gpt-6.3-astra"), "the group opened");
+
+        // Scroll the list down a long way, then open the first row in view.
+        let (x, y) = rt.find("models/head").unwrap();
+        for _ in 0..12 {
+            rt.wheel_xy(x, y, 0.0, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let scrolled = rt.scroll_offset_f64("page/models").unwrap().1;
+        assert!(scrolled > 400.0, "the list scrolled ({scrolled})");
+        assert!((rt.state.models.list_offset.get() as f64 - scrolled).abs() < 1.0, "and the state saw where to");
+
+        let row = "models/row/claude-opus-4-6";
+        click(&mut rt, row);
+        let card = rt.state.models.card.as_ref().expect("the row opened its card");
+        assert_eq!(card.model, "claude-opus-4-6");
+        assert_eq!(card.range, Range::All, "the card opens at the list's range");
+        assert_eq!(state::scroll_key(&rt.state), "page/models/card/claude-opus-4-6");
+
+        // The card's back link: the list returns where it was, as it was.
+        rt.update(|s, _| {
+            s.models.snap = Some(state::CardSnap {
+                model: "claude-opus-4-6".into(),
+                range: Range::All,
+                card: Some(Arc::new(fixture::model_card_for(Range::All))),
+            })
+        });
+        settle(&mut rt);
+        click(&mut rt, "card/back");
+        settle(&mut rt);
+        assert!(rt.state.models.card.is_none());
+        assert_eq!(rt.state.models.measure, Measure::Cost);
+        assert!(rt.state.models.open.contains("2026-12-15/group/gpt-6.3-astra"));
+        let back = rt.scroll_offset_f64("page/models").unwrap().1;
+        assert!((back - scrolled).abs() < 1.0, "back at {scrolled}, not {back}");
+    }
+
+    #[test]
+    fn escape_the_back_button_and_the_nav_word_leave_a_card() {
+        let mut rt = models_runtime();
+        rt.update(|s, _| s.open_card("gpt-6.3-astra".into()));
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.models.card.is_none(), "Escape closed the card");
+
+        rt.update(|s, _| s.open_card("gpt-6.3-astra".into()));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "nav/models");
+        assert!(rt.state.models.card.is_none(), "the models word went back to the list");
+        assert_eq!(rt.state.page, Page::Models);
+
+        // So does the mouse's back button.
+        rt.update(|s, _| s.open_card("gpt-6.3-astra".into()));
+        rt.frame(1.0 / 60.0);
+        rt.button_down(600.0, 400.0, rune::PointerButton::Back);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.models.card.is_none(), "the back button closed the card");
+
+        // On the list, Escape clears a search.
+        rt.update(|s, _| s.models.search = rune::TextEdit::new("claude"));
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.models.search.text.is_empty());
+    }
+
+    #[test]
+    fn a_search_filters_the_table_and_keeps_true_ranks() {
+        let mut rt = models_runtime();
+        rt.update(|s, _| s.models.search = rune::TextEdit::new("gemini"));
+        settle(&mut rt);
+        assert!(rt.find("models/row/gemini-4-argon").is_some());
+        assert!(rt.find("models/row/claude-opus-5-5").is_none(), "other models are filtered out");
+        // A measure switch re-sorts what is already there: the query key holds
+        // only the range and the data's generation.
+        click(&mut rt, "models/measure/calls");
+        assert_eq!(rt.state.models.measure, Measure::Calls);
+        assert!(rt.find("models/row/gemini-4-argon").is_some());
+    }
+
+    #[test]
+    fn overview_bars_open_cards() {
+        let mut rt = runtime();
+        let model = rt.state.overview.as_ref().unwrap().top_models[0].model.clone();
+        click(&mut rt, &format!("model/{model}"));
+        assert_eq!(rt.state.page, Page::Models);
+        assert_eq!(rt.state.models.card.as_ref().map(|c| c.model.as_str()), Some(model.as_str()));
+    }
+
+    #[test]
+    fn a_card_refresh_keeps_its_hover_and_an_identical_one_lands_nothing() {
+        let mut rt = models_runtime();
+        let card = fixture::model_card_for(Range::All);
+        let landed = card.clone();
+        rt.update(move |s, _| {
+            s.open_card(landed.model.clone());
+            assert!(state::land_card(s, (landed.model.clone(), Range::All, Ok(Some(landed)))));
+        });
+        settle(&mut rt);
+        let (x, y) = rt.find("daily/hover").expect("the chart's pointer layer");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        let hovered = rt.state.models.card.as_ref().unwrap().hover;
+        assert!(hovered.is_some());
+        assert!(rt.find("daily/tip").is_some(), "the tooltip opened");
+
+        let before = Arc::clone(rt.state.models.snap.as_ref().unwrap().card.as_ref().unwrap());
+        assert!(!state::land_card(&mut rt.state, (card.model.clone(), Range::All, Ok(Some(card.clone())))));
+        assert!(Arc::ptr_eq(&before, rt.state.models.snap.as_ref().unwrap().card.as_ref().unwrap()));
+
+        let mut more = card.clone();
+        more.tokens += 5_000;
+        more.days.last_mut().unwrap().tokens += 5_000;
+        let name = card.model.clone();
+        rt.update(move |s, _| assert!(state::land_card(s, (name, Range::All, Ok(Some(more))))));
+        settle(&mut rt);
+        assert_eq!(rt.state.models.card.as_ref().unwrap().hover, hovered, "hover survives the refresh");
+        assert!(rt.find("daily/tip").is_some());
+
+        // A card for a model that has since closed is kept for when it opens
+        // again, but changes nothing on screen.
+        rt.update(|s, tx| s.close_card(tx));
+        assert!(!state::land_card(&mut rt.state, (card.model.clone(), Range::All, Ok(Some(card.clone())))));
+        assert_eq!(rt.state.models.snap.as_ref().and_then(|s| s.card.as_deref()), Some(&card));
     }
 
     #[test]

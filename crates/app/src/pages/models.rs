@@ -1,0 +1,410 @@
+//! Models: who led the range and by how much, the top six, the leaderboard's
+//! moves, then every model in one table that sorts by the page's measure,
+//! filters as you type and keeps its column header pinned once it reaches the
+//! top. A row (or a bar, or a leaderboard line) opens that model's card.
+
+use rune::{Align, Color, Cursor, Cx, El, GridTrack, Spring, col, row, text, text_input};
+use rune_kit::{Kit, RollingText};
+use tt_core::pages::models::{ModelRow, ModelsPage};
+use tt_core::pages::overview::Range;
+
+use crate::format;
+use crate::pages::overview::waiting;
+use crate::shell::nav_word;
+use crate::state::{MODEL_RANGES, Measure, State};
+use crate::theme::{self, GUTTER};
+use crate::widgets::marks::{self, Tints};
+use crate::widgets::share_bars::{self, Bar};
+use crate::widgets::{feed, glyphs, sparkline};
+
+const ROLL: Spring = Spring::new(0.6, 0.0);
+
+pub fn range_text(r: Range) -> &'static str {
+    match r {
+        Range::D7 => "last 7 days",
+        Range::D30 => "last 30 days",
+        Range::D90 => "last 90 days",
+        Range::Y1 => "last year",
+        Range::All => "all time",
+    }
+}
+
+pub fn value(r: &ModelRow, m: Measure) -> f64 {
+    match m {
+        Measure::Tokens => r.tokens as f64,
+        Measure::Cost => r.cost_usd.unwrap_or(0.0),
+        Measure::Calls => r.calls as f64,
+    }
+}
+
+pub fn show(v: f64, m: Measure) -> String {
+    match m {
+        Measure::Tokens => format::tokens(v as i64),
+        Measure::Cost => format::cost(Some(v)),
+        Measure::Calls => format::grouped(v as i64),
+    }
+}
+
+/// The rows in order under the measure: biggest first, ties by tokens, then
+/// by name so the order never flickers.
+pub fn sorted(page: &ModelsPage, m: Measure) -> Vec<&ModelRow> {
+    let mut rows: Vec<&ModelRow> = page.rows.iter().collect();
+    rows.sort_by(|a, b| {
+        value(b, m).total_cmp(&value(a, m)).then(b.tokens.cmp(&a.tokens)).then_with(|| a.model.cmp(&b.model))
+    });
+    rows
+}
+
+/// The colour a model page washes its corner in: the open card's model, or
+/// the list's leader under its measure.
+pub fn wash(s: &State) -> Option<Color> {
+    if s.page != crate::state::Page::Models {
+        return None;
+    }
+    let page = s.models.page.as_deref();
+    let tints = Tints::new(page.into_iter().flat_map(|p| p.rows.iter().map(|r| r.model.as_str())));
+    match s.models.card.as_ref() {
+        Some(card) => Some(tints.color(&card.model)),
+        None => sorted(page?, s.models.measure).first().map(|r| tints.color(&r.model)),
+    }
+}
+
+pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    let Some(page) = s.models.page.as_deref() else {
+        return waiting(s);
+    };
+    let m = s.models.measure;
+    let kit = Kit::neutral(true);
+    let tints = Tints::new(page.rows.iter().map(|r| r.model.as_str()));
+    let rows = sorted(page, m);
+    let total: f64 = rows.iter().map(|r| value(r, m)).sum();
+    col()
+        .key("models")
+        .w_full()
+        .child(head(s, page, &rows, total, &tints, &kit))
+        .child(
+            row()
+                .key("models/mid")
+                .w_full()
+                .px(GUTTER)
+                .pt(42.0)
+                .gap(72.0)
+                .items_start()
+                .child(
+                    col()
+                        .key("models/share")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(format!(
+                                "{} share — top 6",
+                                match m {
+                                    Measure::Tokens => "token",
+                                    Measure::Cost => "cost",
+                                    Measure::Calls => "call",
+                                }
+                            ))
+                            .font(theme::CAPTION)
+                            .color(theme::dim())
+                            .mb(16.0),
+                        )
+                        .child(share_bars::view(
+                            &rows
+                                .iter()
+                                .take(6)
+                                .map(|r| Bar { model: &r.model, value: value(r, m), label: show(value(r, m), m) })
+                                .collect::<Vec<_>>(),
+                            total,
+                            &tints,
+                        )),
+                )
+                .child(
+                    col()
+                        .key("models/feed")
+                        .grow(1.2)
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(10.0)
+                                .mb(8.0)
+                                // A steady glow, not the mockup's pulse: nothing animates at rest.
+                                .child(theme::glow(crate::shell::dot(6.0, theme::live()), theme::live(), 10.0))
+                                .child(text("leaderboard").font(theme::CAPTION).color(theme::text()))
+                                .child(text(format!("· {}", range_text(s.models.range))).font(theme::CAPTION).color(theme::dim())),
+                        )
+                        .child(feed::view(&page.feed, &tints, &s.models.open)),
+                ),
+        )
+        .child(table(s, page, &rows, &tints))
+}
+
+fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints, kit: &Kit) -> El {
+    let m = s.models.measure;
+    let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
+    let note = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(6.0);
+    let mut stats = row().key("models/stats").gap(48.0).items_start();
+    if let Some(lead) = rows.first() {
+        let (family, rank) = tints.of(&lead.model);
+        let color = theme::family_color(family, rank);
+        stats = stats.child(
+            col()
+                .key("stat/lead")
+                .max_w(220.0)
+                .child(label("top model"))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .mt(8.0)
+                        .child(glyphs::crown(color, 15.0))
+                        .child(
+                            text(lead.model.clone())
+                                .font(theme::NAME_STAT)
+                                .color(theme::family_text(family, rank))
+                                .text_shadow(0.0, 0.0, 18.0, color)
+                                .truncate(),
+                        ),
+                )
+                .child(note(format!(
+                    "{:.1}% of {}",
+                    if total > 0.0 { value(lead, m) / total * 100.0 } else { 0.0 },
+                    m.label()
+                ))),
+        );
+    }
+    if let Some(dear) = page.rows.iter().filter(|r| r.cost_usd.is_some()).max_by(|a, b| {
+        a.cost_usd.unwrap_or(0.0).total_cmp(&b.cost_usd.unwrap_or(0.0))
+    }) {
+        stats = stats.child(
+            col()
+                .key("stat/dear")
+                .max_w(210.0)
+                .child(label("costliest"))
+                .child(text(dear.model.clone()).font(theme::NAME_STAT).color(tints.text(&dear.model)).mt(8.0).truncate())
+                .child(note(format!("{} est.", format::cost(dear.cost_usd)))),
+        );
+    }
+    let figure = |key: &str, v: f64, shown: String| {
+        RollingText::new(format!("stat/{key}/value"), shown)
+            .value(v)
+            .font(theme::SMALL_STAT)
+            .color(theme::bright())
+            .spring(ROLL)
+            .build(kit)
+            .mt(8.0)
+    };
+    let avg = if page.active_days > 0 { page.tokens / page.active_days } else { 0 };
+    stats = stats
+        .child(
+            col()
+                .key("stat/cost")
+                .child(label("est. cost"))
+                .child(figure("cost", page.cost_usd.unwrap_or(0.0), format::cost(page.cost_usd)))
+                .child(note(format!("{} tokens", format::tokens(page.tokens)))),
+        )
+        .child(
+            col()
+                .key("stat/avg")
+                .child(label("avg tokens / day"))
+                .child(figure("avg", avg as f64, format::tokens(avg)))
+                .child(note(format!("{} active days", page.active_days))),
+        );
+
+    let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
+        nav_word(format!("models/range/{}", r.label()), r.label(), s.models.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
+            s.models.range = r;
+        })
+    }));
+    let measures = row().gap(10.0).children(Measure::ALL.map(|x| {
+        nav_word(format!("models/measure/{}", x.label()), x.label(), m == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
+            s.models.measure = x;
+        })
+    }));
+
+    row()
+        .key("models/head")
+        .w_full()
+        .px(GUTTER)
+        .pt(40.0)
+        .items_end()
+        .justify_between()
+        .gap(48.0)
+        .child(
+            col()
+                .child(
+                    text("models")
+                        .font(theme::TITLE)
+                        .color(theme::bright())
+                        .text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)),
+                )
+                .child(
+                    text(format!(
+                        "{} models · {} calls · {}",
+                        page.rows.len(),
+                        format::grouped(page.calls),
+                        range_text(s.models.range)
+                    ))
+                    .font(theme::CAPTION)
+                    .color(theme::soft())
+                    .mt(10.0),
+                ),
+        )
+        .child(stats)
+        .child(col().items_end().gap(4.0).child(ranges).child(measures))
+}
+
+/// The table's columns: rank, model, harnesses, tokens, calls, avg/day,
+/// trend, est. cost (the mockup's widths).
+fn columns() -> [GridTrack; 8] {
+    [5.0, 21.0, 25.0, 13.0, 8.0, 8.0, 11.0, 9.0].map(|w| GridTrack::new(0.0, w))
+}
+
+fn cell() -> El {
+    row().px(10.0).py(10.5).items_center().min_w(0.0)
+}
+
+fn figure(shown: String, lead: bool) -> El {
+    let t = text(shown).align(Align::End).w_full();
+    if lead { t.font(theme::MONO_LEAD).color(theme::bright()) } else { t.font(theme::MONO_SM).color(theme::dim()) }
+}
+
+fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El {
+    let m = s.models.measure;
+    let query = s.models.search.text.trim().to_lowercase();
+    let shown: Vec<(usize, &ModelRow)> =
+        rows.iter().copied().enumerate().filter(|(_, r)| query.is_empty() || r.model.to_lowercase().contains(&query)).collect();
+
+    let heading = |label: &str, on: Option<Measure>, align: Align| {
+        let active = on == Some(m);
+        let mut t = cell().child(
+            text(label.to_string())
+                .font(theme::LABEL)
+                .color(if active { theme::text() } else { theme::axis() })
+                .align(align)
+                .w_full(),
+        );
+        if let Some(x) = on {
+            t = t.cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.models.measure = x);
+        }
+        t.pt(0.0).pb(10.0)
+    };
+    let header = row()
+        .key("models/table/head")
+        .w_full()
+        .grid_columns(&columns())
+        // Pinned, it hides the rows passing under it and fades out at its
+        // foot: no hard edge.
+        .linear_gradient(std::f32::consts::PI, [(0.0, theme::bg()), (0.66, theme::bg()), (1.0, Color::TRANSPARENT)])
+        .pb(16.0)
+        .sticky_top(0.0)
+        .child(heading("#", None, Align::Start))
+        .child(heading("model", None, Align::Start))
+        .child(heading("harnesses", None, Align::Start))
+        .child(heading("tokens", Some(Measure::Tokens), Align::End))
+        .child(heading("calls", Some(Measure::Calls), Align::End))
+        .child(heading("avg / day", None, Align::End))
+        .child(heading("90d trend", None, Align::Start))
+        .child(heading("est. cost", Some(Measure::Cost), Align::End));
+
+    let mut body = col().key("models/table/rows").w_full();
+    for (rank, r) in &shown {
+        body = body.child(model_row(*rank, r, m, tints));
+    }
+    if shown.is_empty() {
+        body = body.child(text(format!("no model matches “{}”", s.models.search.text.trim())).font(theme::CAPTION).color(theme::dim()).px(10.0).py(14.0));
+    }
+
+    let count = if query.is_empty() { page.rows.len().to_string() } else { format!("{} of {}", shown.len(), page.rows.len()) };
+    col()
+        .key("models/table")
+        .w_full()
+        .px(GUTTER)
+        .pt(40.0)
+        .pb(52.0)
+        .child(
+            row()
+                .key("models/table/bar")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .mb(16.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(text("all models").font(theme::CAPTION).color(theme::dim()))
+                        .child(text(count).font(theme::MONO_SM).color(theme::figure())),
+                )
+                .child(search_field(&s.models.search, "find a model", "models/search", |s: &mut State| &mut s.models.search)),
+        )
+        .child(header)
+        .child(body)
+}
+
+fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
+    let (family, frank) = tints.of(&r.model);
+    let color = theme::family_color(family, frank);
+    // The two biggest, then how many more: every row stays one line tall.
+    const SHOWN: usize = 2;
+    let mut harnesses = row().gap(6.0).items_center().children(r.harnesses.iter().take(SHOWN).map(|(source, tokens)| {
+        marks::capsule(source, (r.tokens > 0).then(|| *tokens as f64 / r.tokens as f64))
+    }));
+    if r.harnesses.len() > SHOWN {
+        harnesses = harnesses.child(text(format!("+{}", r.harnesses.len() - SHOWN)).font(theme::MONO_XS).color(theme::dim()));
+    }
+    let avg = if r.active_days > 0 { r.tokens / r.active_days } else { 0 };
+    let model = r.model.clone();
+    row()
+        // Keyed by name: a measure switch slides each row to its new place.
+        .key(format!("models/row/{}", r.model))
+        .w_full()
+        .grid_columns(&columns())
+        .radius(12.0)
+        .hover_fill(Color::WHITE.alpha(0.04))
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(r.model.clone())
+        .on_press(move |s: &mut State| s.open_card(model.clone()))
+        .child(cell().child(marks::rank_tile(rank + 1, family, frank)))
+        .child(cell().child(
+            text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(theme::family_text(family, frank)).truncate(),
+        ))
+        .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))
+        .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens)))
+        .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
+        .child(cell().child(figure(format::tokens(avg), false)))
+        .child(cell().child(sparkline::view(&r.trend, color)))
+        .child(cell().child(figure(format::cost(r.cost_usd), m == Measure::Cost)))
+}
+
+/// The void's search field: a soft capsule that brightens when focused, with
+/// a steady caret (a blinking one would keep frames running).
+pub fn search_field(
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    key: &str,
+    lens: impl for<'a> Fn(&'a mut State) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    let focused = edit.focused;
+    row()
+        .key(format!("{key}/box"))
+        .w(180.0)
+        .h(30.0)
+        .px(12.0)
+        .radius(15.0)
+        .items_center()
+        .fill(Color::WHITE.alpha(if focused { 0.08 } else { 0.05 }))
+        .border(1.0, Color::WHITE.alpha(if focused { 0.14 } else { 0.0 }))
+        .child(
+            text_input(edit, theme::CAPTION)
+                .key(key.to_string())
+                .label(placeholder.to_string())
+                .color(theme::text())
+                .placeholder(placeholder.to_string(), theme::axis())
+                .single_line()
+                .caret_blink(false)
+                .w_full()
+                .on_edit(lens),
+        )
+}

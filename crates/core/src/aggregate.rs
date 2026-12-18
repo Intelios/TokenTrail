@@ -768,8 +768,18 @@ pub struct ModelDetail {
     pub peak_day_tokens: i64,
     pub by_source: Vec<SourceTotals>,
     pub by_project: Vec<ProjectRow>,
-    pub daily: Vec<HeatmapCell>,
+    pub daily: Vec<ModelDay>,
     pub total_window_tokens: i64,
+}
+
+/// One UTC day of one model: what its card's chart and tooltip show.
+#[derive(Debug, Serialize, Clone, PartialEq)]
+pub struct ModelDay {
+    pub date: String,
+    pub tokens: i64,
+    pub events: i64,
+    /// `None` when nothing that day is priced.
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1220,6 +1230,38 @@ pub fn model_stats(store: &Store, days: i64) -> DbResult<Vec<ModelStatsRow>> {
     Ok(rows)
 }
 
+/// Tokens per (display model, harness) since `days` ago, most first within each
+/// model: the Models table's harness shares. Hidden models are left out.
+pub fn model_harnesses(store: &Store, days: i64) -> DbResult<Vec<(String, String, i64)>> {
+    let sql = format!(
+        "SELECT COALESCE(a.canonical, u.model, 'unknown'), u.source, COALESCE(SUM({T}),0)
+         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// A display model's first and last visible call, all time (epoch ms): the
+/// card's "since" and "last used", whatever range it shows.
+pub fn model_span(store: &Store, model: &str) -> DbResult<(Option<i64>, Option<i64>)> {
+    let sql = format!(
+        "SELECT MIN(u.min_ts), MAX(u.max_ts)
+         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         WHERE {SHOWS_AS_1} AND {H}",
+        rows = usage_rows_where(None, &model_rows(1)),
+        H = NOT_HIDDEN
+    );
+    store.read_conn().query_row(&sql, [model], |r| Ok((r.get(0)?, r.get(1)?)))
+}
+
 /// Full detail card for a single model, keyed by display name, filtered by range in days.
 /// Returns `None` when the model has no visible usage events.
 pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<ModelDetail>> {
@@ -1331,9 +1373,9 @@ pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<Mo
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // daily series → active days, streaks, peak day
+    // daily series → active days, streaks, peak day, and the card's chart
     let sql_daily = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
+        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
          FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
          WHERE {SHOWS_AS_2} AND {H}
          GROUP BY d ORDER BY d",
@@ -1341,9 +1383,9 @@ pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<Mo
         H = NOT_HIDDEN
     );
     let mut stmt_daily = conn.prepare(&sql_daily)?;
-    let daily: Vec<HeatmapCell> = stmt_daily
+    let daily: Vec<ModelDay> = stmt_daily
         .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
+            Ok(ModelDay { date: r.get(0)?, tokens: r.get(1)?, events: r.get(2)?, cost_usd: r.get(3)? })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 

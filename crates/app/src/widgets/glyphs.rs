@@ -1,0 +1,165 @@
+//! The void mockups' small drawn glyphs, in place of chips and badges: the
+//! leader's crown, the leaderboard's five kinds of move, a card's record
+//! facts, its share ring and its achievement medallions. Paths are the
+//! mockups' own SVG paths, drawn with `canvas` in the model's colour.
+
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use rune::{Color, El, LineCap, LineJoin, Path, Shape, StrokeStyle, canvas, col, el};
+
+use crate::theme;
+
+fn round() -> StrokeStyle {
+    StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round)
+}
+
+fn dashed(dashes: [f32; 2]) -> StrokeStyle {
+    round().with_dash_array(dashes)
+}
+
+fn disc(shape: Shape, c: [f32; 2], r: f32, color: Color) -> Shape {
+    shape.fill_path(&Path::arc(c, r, 0.0, TAU).close(), color)
+}
+
+/// `shape`, laid out in a `vw`×`vh` view box and drawn `w`×`h` points.
+fn glyph(shape: Shape, vw: f32, vh: f32, w: f32, h: f32) -> El {
+    canvas(shape.view_box(vw, vh)).size(w, h)
+}
+
+/// The leader's crown, `w` points wide.
+pub fn crown(color: Color, w: f32) -> El {
+    let shape = Shape::new().fill_svg("M1 12h14l1-8.5-4.5 3L8 1 4.5 6.5 0 3.5z", color);
+    theme::glow(glyph(shape, 16.0, 13.0, w, w * 13.0 / 16.0), color, 4.0)
+}
+
+/// What a leaderboard line tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Overtake,
+    Up,
+    Down,
+    Record,
+    Seen,
+}
+
+/// A leaderboard move, 28×16: `a` is the model that moved, `b` the one it
+/// moved past (only the overtake draws it).
+pub fn feed(kind: Move, a: Color, b: Color) -> El {
+    let rule = |s: Shape| s.stroke_svg_styled("M1 8 H27", 1.0, &dashed([2.0, 2.0]), Color::WHITE.alpha(0.3));
+    let shape = match kind {
+        Move::Overtake => {
+            let s = Shape::new().stroke_svg_styled("M3 12 Q13 -1 21 6", 1.4, &dashed([2.0, 2.5]), a.alpha(0.75));
+            disc(disc(s, [13.0, 11.0], 3.0, b.alpha(0.7)), [22.0, 6.5], 3.6, a)
+        }
+        Move::Up => disc(rule(Shape::new()).stroke_svg("M14 15 V7", 1.4, LineCap::Round, a.alpha(0.45)), [14.0, 4.2], 3.4, a),
+        Move::Down => {
+            disc(rule(Shape::new()).stroke_svg("M14 1 V9", 1.4, LineCap::Round, a.alpha(0.35)), [14.0, 12.4], 3.0, a.alpha(0.55))
+        }
+        Move::Record => {
+            let s = Shape::new().stroke_svg_styled("M1 13 L6 10 L10 12 L15 3.5 L19 9 L23 8 L27 10", 1.4, &round(), a.alpha(0.7));
+            disc(disc(s, [15.0, 3.5], 2.8, a), [15.0, 3.5], 1.1, Color::WHITE)
+        }
+        Move::Seen => {
+            let ring = Path::arc([14.0, 8.0], 6.6, 0.0, TAU).close();
+            disc(Shape::new().stroke_path(&ring, 1.0, LineCap::Round, a.alpha(0.45)), [14.0, 8.0], 3.0, a)
+        }
+    };
+    theme::glow(glyph(shape, 28.0, 16.0, 28.0, 16.0), a, 4.0)
+}
+
+/// Which record fact a card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fact {
+    FirstRecorded,
+    LastUsed,
+    Streak,
+    /// Whether it holds a Big 6 seat now: the dot sits above the line if so.
+    Big6(bool),
+    PeakDay,
+}
+
+/// A record fact's glyph, 28×16: a stroke and a dot in the model's colour.
+pub fn fact(kind: Fact, color: Color) -> El {
+    let (d, dot) = match kind {
+        Fact::FirstRecorded => ("M3 8 H11", [16.0, 8.0]),
+        Fact::LastUsed => ("M1 8 H20", [24.0, 8.0]),
+        Fact::Streak => ("M2 12 Q8 12 10 8 T18 6", [22.0, 5.0]),
+        Fact::Big6(seated) => ("M1 8 H27", [14.0, if seated { 4.0 } else { 12.0 }]),
+        Fact::PeakDay => ("M1 13 L6 10 L10 12 L15 4 L19 9 L23 8 L27 10", [15.0, 4.0]),
+    };
+    let shape = disc(Shape::new().stroke_svg_styled(d, 1.5, &round(), color), dot, 3.0, color);
+    theme::glow(glyph(shape, 28.0, 16.0, 28.0, 16.0), color, 4.0)
+}
+
+/// A small ring, 34 points, filled clockwise from the top to `share`.
+pub fn share_ring(share: f64, color: Color) -> El {
+    let c = [17.0, 17.0];
+    let track = Path::arc(c, 14.0, 0.0, TAU).close();
+    let mut shape = Shape::new().stroke_path(&track, 3.0, LineCap::Round, Color::WHITE.alpha(0.08));
+    let sweep = (share.clamp(0.0, 1.0) as f32) * TAU;
+    if sweep > 0.01 {
+        shape = shape.stroke_path(&Path::arc(c, 14.0, -FRAC_PI_2, -FRAC_PI_2 + sweep), 3.0, LineCap::Round, color);
+    }
+    theme::glow(glyph(shape, 34.0, 34.0, 34.0, 34.0), color, 5.0)
+}
+
+/// An achievement's icon path (24-point grid) and colour, by kind and tier.
+fn achievement_icon(kind: &str, tier: Option<&str>) -> (&'static str, u32) {
+    const ORG: u32 = 0xff4d00;
+    const CYN: u32 = 0x00c2c2;
+    const ACD: u32 = 0xc8e600;
+    const MAG: u32 = 0xff1f6f;
+    const VIO: u32 = 0x7c5cff;
+    const BLU: u32 = 0x3d8eff;
+    const DIM: u32 = 0xa3a3a3;
+    match kind {
+        "peak_day" => ("m8 3 4 8 5-5 5 15H2L8 3z M4.14 15.08 9.5 13l2.5 3.5", ORG),
+        "longest_streak" => (
+            "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z",
+            ACD,
+        ),
+        "multi_harness" => (
+            "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+            BLU,
+        ),
+        "family_champion" => ("m2 4 3 12h14l3-12-6 7-4-7-4 7-6-7z M5 20h14", MAG),
+        "token_milestone" => (
+            "M18 20V10 M12 20V4 M6 20v-6",
+            match tier {
+                Some("100m") => CYN,
+                Some("500m") => VIO,
+                _ => ORG,
+            },
+        ),
+        "big_spender" => (
+            "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0 M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8 M12 6v12",
+            match tier {
+                Some("100") => DIM,
+                Some("500") => CYN,
+                _ => ORG,
+            },
+        ),
+        "project_explorer" => (
+            "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0 M2 12h20 M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+            VIO,
+        ),
+        _ => ("M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z", CYN),
+    }
+}
+
+/// An achievement medallion: its icon in a soft halo of its colour, 72 points.
+pub fn medallion(kind: &str, tier: Option<&str>) -> El {
+    let (d, hex) = achievement_icon(kind, tier);
+    let color = Color::srgb(hex);
+    let icon = theme::glow(glyph(Shape::new().stroke_svg_styled(d, 1.6, &round(), color), 24.0, 24.0, 28.0, 28.0), color, 6.0);
+    col()
+        .size(72.0, 72.0)
+        .center()
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(72.0, 72.0)
+                .radius(36.0)
+                .radial_gradient([0.5, 0.5], 36.0, [(0.0, color.alpha(0.19)), (0.68, Color::TRANSPARENT)]),
+        )
+        .child(icon)
+}

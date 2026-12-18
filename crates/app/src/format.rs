@@ -60,6 +60,12 @@ pub fn percent(f: f64) -> String {
     format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0))
 }
 
+/// A share as a whole percent, with a sliver that rounds to nothing shown
+/// as "<1%" rather than "0%".
+pub fn share(f: f64) -> String {
+    if f > 0.0 && f < 0.005 { "<1%".into() } else { percent(f) }
+}
+
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
@@ -97,6 +103,63 @@ pub fn clock(ms: i64) -> String {
     }
 }
 
+/// "4 mar" from a `YYYY-MM-DD` date.
+pub fn short_date(date: &str) -> String {
+    match date.parse::<jiff::civil::Date>() {
+        Ok(d) => format!("{} {}", d.day(), MONTHS[d.month() as usize - 1]),
+        Err(_) => date.to_string(),
+    }
+}
+
+/// "mar" from a `YYYY-MM-DD` date.
+pub fn month(date: &str) -> &'static str {
+    date.parse::<jiff::civil::Date>().map(|d| MONTHS[d.month() as usize - 1]).unwrap_or("")
+}
+
+fn local(ms: i64) -> Option<jiff::Zoned> {
+    jiff::Timestamp::from_millisecond(ms).ok().map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+}
+
+/// "4 mar 2025, 09:12", local time.
+pub fn moment(ms: i64) -> String {
+    match local(ms) {
+        Some(z) => format!("{} {} {}, {}", z.day(), MONTHS[z.month() as usize - 1], z.year(), z.strftime("%H:%M")),
+        None => "—".into(),
+    }
+}
+
+/// A day for a short label: "4 mar" this year, "mar 2025" before it.
+pub fn day_or_month(ms: i64, now: i64) -> String {
+    let (Some(then), Some(today)) = (local(ms), local(now)) else { return "—".into() };
+    if then.year() == today.year() {
+        format!("{} {}", then.day(), MONTHS[then.month() as usize - 1])
+    } else {
+        format!("{} {}", MONTHS[then.month() as usize - 1], then.year())
+    }
+}
+
+/// How long ago `ms` was, by local calendar day: "today, 14:02",
+/// "yesterday", "3 days ago".
+pub fn ago(ms: i64, now: i64) -> String {
+    let (Some(then), Some(today)) = (local(ms), local(now)) else { return "—".into() };
+    let days = then.date().until(today.date()).map(|s| s.get_days()).unwrap_or(0);
+    match days {
+        ..=0 => format!("today, {}", then.strftime("%H:%M")),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
+/// A day in a list: "today", "yesterday", or "4 mar".
+pub fn day_ago(ms: i64, now: i64) -> String {
+    let (Some(then), Some(today)) = (local(ms), local(now)) else { return "—".into() };
+    match then.date().until(today.date()).map(|s| s.get_days()).unwrap_or(0) {
+        ..=0 => "today".into(),
+        1 => "yesterday".into(),
+        _ => format!("{} {}", then.day(), MONTHS[then.month() as usize - 1]),
+    }
+}
+
 /// "weekday evenings, 21:00–23:00".
 pub fn busiest(weekend: bool, start_hour: u8, hours: u8) -> String {
     let part = match start_hour {
@@ -129,5 +192,7 @@ mod tests {
         assert_eq!(grouped(254_388), "254,388");
         assert_eq!(day_label("2026-12-15"), "tue 15 dec");
         assert_eq!(busiest(false, 21, 3), "weekday evenings, 21:00–23:00");
+        assert_eq!(short_date("2026-03-04"), "4 mar");
+        assert_eq!(month("2026-11-30"), "nov");
     }
 }

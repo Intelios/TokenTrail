@@ -20,8 +20,12 @@ pub fn view(models: &[ModelShare]) -> El {
         }
         stops.push((1.0, Color::TRANSPARENT));
         let glow_color = theme::family_color(m.family, rank);
+        let model = m.model.clone();
         col()
             .key(format!("model/{}", m.model))
+            .cursor(rune::Cursor::Pointer)
+            .role("button")
+            .on_press(move |s: &mut crate::state::State| s.open_card(model.clone()))
             .child(
                 row()
                     .justify_between()

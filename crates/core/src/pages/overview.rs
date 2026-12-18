@@ -6,6 +6,7 @@ use jiff::Timestamp;
 
 use crate::aggregate::{self, cutoff, usage_rows, DbResult, NOT_HIDDEN, TOKENS};
 use crate::families;
+use crate::pages::{next_date, utc_date};
 use crate::store::Store;
 
 /// The overview's time windows. All time is the default: it is the view the
@@ -260,19 +261,6 @@ fn busiest(work: &[[i64; 24]; 7]) -> Option<Busiest> {
     Some(Busiest { start_hour: start as u8, hours: BUSIEST_HOURS as u8, weekend: weekend > weekday })
 }
 
-fn utc_date(ms: i64) -> String {
-    Timestamp::from_millisecond(ms)
-        .map(|t| t.strftime("%Y-%m-%d").to_string())
-        .unwrap_or_else(|_| "1970-01-01".into())
-}
-
-fn next_date(date: &str) -> String {
-    date.parse::<jiff::civil::Date>()
-        .ok()
-        .and_then(|d| d.tomorrow().ok())
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "9999-12-31".into())
-}
 
 #[cfg(test)]
 mod tests {

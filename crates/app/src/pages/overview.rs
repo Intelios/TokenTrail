@@ -64,7 +64,7 @@ fn range_text(r: Range) -> &'static str {
 
 fn hero(s: &State, page: &OverviewPage, kit: &Kit) -> El {
     let ranges = row().gap(10.0).children(Range::ALL.map(|r| {
-        nav_word(format!("range/{}", r.label()), r.label(), s.range == r, theme::NAV_SM, move |s: &mut State| {
+        nav_word(format!("range/{}", r.label()), r.label(), s.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             s.set_range(r)
         })
     }));
@@ -177,7 +177,7 @@ fn section(title: &str, body: El) -> El {
 }
 
 /// Before the first snapshot: a quiet line where the numbers will be.
-fn waiting(s: &State) -> El {
+pub fn waiting(s: &State) -> El {
     let line = match &s.status {
         Status::Importing => "bringing over your tokentrail history…".to_string(),
         Status::Upgrading => "updating your history…".to_string(),

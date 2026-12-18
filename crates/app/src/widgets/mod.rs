@@ -1,4 +1,10 @@
 pub mod bars;
+pub mod daily_bars;
+pub mod feed;
+pub mod glyphs;
+pub mod marks;
 pub mod glow_chart;
 pub mod ring;
+pub mod share_bars;
+pub mod sparkline;
 pub mod work_grid;

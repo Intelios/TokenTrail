@@ -12,6 +12,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use tt_core::aggregate as agg;
+use tt_core::pages::model_card::model_card;
+use tt_core::pages::models::models_page;
 use tt_core::pages::overview::{overview_page, Range};
 use tt_core::store::Store;
 
@@ -32,6 +34,14 @@ fn main() {
     for range in Range::ALL {
         time(&format!("overview_page {}", range.label()), || overview_page(&store, range).map(|_| ()));
     }
+    for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+        time(&format!("models_page {}", range.label()), || models_page(&store, range).map(|_| ()));
+    }
+    if let Some(m) = &model {
+        for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+            time(&format!("model_card top {}", range.label()), || model_card(&store, m, range).map(|_| ()));
+        }
+    }
     time("overview", || agg::overview(&store).map(|_| ()));
     time("daily all", || agg::daily(&store, 0).map(|_| ()));
     time("by_model all", || agg::by_model(&store, 0).map(|_| ()));
@@ -42,9 +52,16 @@ fn main() {
     time("peak_days all", || agg::peak_days(&store, 0).map(|_| ()));
     time("leaderboard_events all", || agg::leaderboard_events(&store, 0).map(|_| ()));
     time("wackcode_detail all", || agg::wackcode_detail(&store, 0).map(|_| ()));
+    time("model_stats all", || agg::model_stats(&store, 0).map(|_| ()));
+    time("model_stats 30d", || agg::model_stats(&store, 30).map(|_| ()));
+    time("daily_by_model 90d", || agg::daily_by_model(&store, 90).map(|_| ()));
+    time("leaderboard_events 30d", || agg::leaderboard_events(&store, 30).map(|_| ()));
+    time("active_days all", || agg::active_days_for_range(&store, 0).map(|_| ()));
     if let Some(m) = &model {
         time("model_detail top all", || agg::model_detail(&store, m, 0).map(|_| ()));
         time("model_detail top 30d", || agg::model_detail(&store, m, 30).map(|_| ()));
+        time("model_achievements top", || agg::model_achievements(&store, m).map(|_| ()));
+        time("model_big6 top", || agg::model_big6(&store, m).map(|_| ()));
     }
     if let Some(f) = &family {
         time("family_detail top all", || agg::family_detail(&store, f, 0).map(|_| ()));

@@ -3,7 +3,7 @@
 
 use std::f32::consts::PI;
 
-use rune::{Color, Cursor, Cx, El, Spring, TextStyle, col, el, row, text};
+use rune::{Color, Cursor, Cx, El, Spring, TextStyle, Tx, col, el, row, text};
 
 use crate::format;
 use crate::service::Status;
@@ -14,12 +14,24 @@ use crate::theme::{self, GUTTER};
 pub const NAV_SPRING: Spring = Spring::new(0.45, 0.0);
 
 pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .fill(theme::bg())
-        .child(header(s, cx))
-        .child(body)
+    let mut root = col().w_full().h_full().fill(theme::bg()).child(header(s, cx)).child(body);
+    // A model page glows faintly from the top-left corner in its model's
+    // colour (the leader's, on the list), springing to a new one as it changes.
+    // It lies over everything, screened: black takes the tint, white stays
+    // white, and whatever scrolls or pins under it is tinted alike, so no
+    // band ever shows an edge against it.
+    if let Some(c) = crate::pages::models::wash(s) {
+        root = root.child(
+            el().key("wash")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(640.0)
+                .inert()
+                .blend_mode(rune::BlendMode::Screen)
+                .radial_gradient([0.08, 0.0], [900.0, 560.0], [(0.0, c.alpha(0.18)), (0.72, Color::TRANSPARENT)]),
+        );
+    }
+    root
 }
 
 fn header(s: &State, _cx: &mut Cx<State>) -> El {
@@ -37,7 +49,7 @@ fn header(s: &State, _cx: &mut Cx<State>) -> El {
             page.label(),
             s.page == page,
             theme::NAV,
-            move |s: &mut State| s.page = page,
+            move |s: &mut State, tx: &mut Tx| s.go(page, tx),
         )
     }));
 
@@ -89,7 +101,7 @@ pub fn nav_word(
     label: &str,
     on: bool,
     font: TextStyle,
-    pick: impl Fn(&mut State) + 'static,
+    pick: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let word = text(label.to_string())
         .font(font)

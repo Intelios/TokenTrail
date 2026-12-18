@@ -1,9 +1,14 @@
 //! App state and the per-frame `poll` that brings background results in.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use rune::{Latest, Tx};
+use rune::{Latest, TextEdit, Tx};
+use tt_core::pages::model_card::{model_card, ModelCard};
+use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 
 use crate::service::{Shared, Status};
@@ -49,6 +54,125 @@ impl Page {
     }
 }
 
+/// What the Models page ranks and measures by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Measure {
+    #[default]
+    Tokens,
+    Cost,
+    Calls,
+}
+
+impl Measure {
+    pub const ALL: [Measure; 3] = [Measure::Tokens, Measure::Cost, Measure::Calls];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Measure::Tokens => "tokens",
+            Measure::Cost => "cost",
+            Measure::Calls => "calls",
+        }
+    }
+}
+
+/// How a card's project list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSort {
+    #[default]
+    Tokens,
+    Recent,
+}
+
+/// The ranges the Models page and its cards offer (no year view, as designed).
+pub const MODEL_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
+
+/// The open model card's own view state. Its data lives in `ModelsUi::snap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardUi {
+    pub model: String,
+    pub range: Range,
+    pub running_total: bool,
+    pub rolling: bool,
+    /// The day under the pointer on the card's chart.
+    pub hover: Option<usize>,
+    pub sort: ProjectSort,
+}
+
+/// The last card snapshot that landed, and which model and range it is for.
+/// Kept apart from `CardUi` so a card closed and opened again shows at once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardSnap {
+    pub model: String,
+    pub range: Range,
+    /// `None` when the model has no visible usage.
+    pub card: Option<Arc<ModelCard>>,
+}
+
+type CardResult = (String, Range, Result<Option<ModelCard>, String>);
+
+/// The Models page and its cards.
+pub struct ModelsUi {
+    pub range: Range,
+    pub measure: Measure,
+    pub search: TextEdit,
+    /// Leaderboard group lines that are open, by `FeedItem::key`.
+    pub open: HashSet<String>,
+    pub page: Option<Arc<ModelsPage>>,
+    pub error: Option<String>,
+    pub card: Option<CardUi>,
+    pub snap: Option<CardSnap>,
+    pub project_search: TextEdit,
+    /// Where the list is scrolled to, written by its viewport as it moves, so
+    /// coming back from a card puts it where it was.
+    pub list_offset: Rc<Cell<f32>>,
+    query: Latest<Result<ModelsPage, String>>,
+    card_query: Latest<CardResult>,
+}
+
+impl Default for ModelsUi {
+    fn default() -> Self {
+        ModelsUi {
+            range: Range::All,
+            measure: Measure::Tokens,
+            search: TextEdit::default(),
+            open: HashSet::new(),
+            page: None,
+            error: None,
+            card: None,
+            snap: None,
+            project_search: TextEdit::default(),
+            list_offset: Rc::new(Cell::new(0.0)),
+            query: Latest::default(),
+            card_query: Latest::default(),
+        }
+    }
+}
+
+impl ModelsUi {
+    /// The open card's snapshot, if one has landed for its model. A range
+    /// switch keeps the previous range's numbers up until the new ones land.
+    pub fn card_page(&self) -> Option<&ModelCard> {
+        let (ui, snap) = (self.card.as_ref()?, self.snap.as_ref()?);
+        if snap.model == ui.model { snap.card.as_deref() } else { None }
+    }
+
+    /// Whether the open card's model turned out to have no visible usage.
+    pub fn card_missing(&self) -> bool {
+        match (self.card.as_ref(), self.snap.as_ref()) {
+            (Some(ui), Some(snap)) => snap.model == ui.model && snap.range == ui.range && snap.card.is_none(),
+            _ => false,
+        }
+    }
+}
+
+/// The key of the page's scroll viewport: each view keeps its own position.
+pub fn scroll_key(s: &State) -> String {
+    match (s.page, s.models.card.as_ref()) {
+        (Page::Models, Some(card)) => format!("page/models/card/{}", card.model),
+        (page, _) => format!("page/{}", page.label()),
+    }
+}
+
 pub struct State {
     pub shared: Arc<Shared>,
     pub page: Page,
@@ -61,6 +185,7 @@ pub struct State {
     pub synced_at: i64,
     pub status: Status,
     pub error: Option<String>,
+    pub models: ModelsUi,
     overview_query: Latest<Result<OverviewPage, String>>,
 }
 
@@ -75,12 +200,15 @@ impl State {
             synced_at: 0,
             status: Status::Opening,
             error: None,
+            models: ModelsUi::default(),
             overview_query: Latest::default(),
         }
     }
 
     pub fn set_waker(&mut self, waker: rune::Waker) {
         self.overview_query.set_waker(waker.clone());
+        self.models.query.set_waker(waker.clone());
+        self.models.card_query.set_waker(waker.clone());
         self.shared.set_waker(waker);
     }
 
@@ -90,6 +218,93 @@ impl State {
             self.hover = None;
         }
     }
+
+    /// Show `page`. Picking Models while a card is open goes back to the list.
+    pub fn go(&mut self, page: Page, tx: &mut Tx) {
+        if page == Page::Models && self.page == Page::Models && self.models.card.is_some() {
+            self.close_card(tx);
+        }
+        self.page = page;
+    }
+
+    /// Open `model`'s card at the list's range, from anywhere in the app.
+    pub fn open_card(&mut self, model: String) {
+        let range = self.models.range;
+        self.page = Page::Models;
+        self.models.project_search = TextEdit::default();
+        self.models.card = Some(CardUi {
+            model,
+            range,
+            running_total: false,
+            rolling: false,
+            hover: None,
+            sort: ProjectSort::Tokens,
+        });
+    }
+
+    /// Back to the list, as it was left: scrolled to the same place, with its
+    /// measure, search and open leaderboard lines untouched.
+    pub fn close_card(&mut self, tx: &mut Tx) {
+        if self.models.card.take().is_some() {
+            tx.scroll_to_instant("page/models", 0.0, self.models.list_offset.get());
+        }
+    }
+}
+
+/// Take in a Models snapshot. As `land`: an identical one changes nothing.
+pub fn land_models(s: &mut State, result: Result<ModelsPage, String>) -> bool {
+    let m = &mut s.models;
+    match result {
+        Ok(page) => {
+            if m.page.as_deref() == Some(&page) {
+                return false;
+            }
+            m.page = Some(Arc::new(page));
+            m.error = None;
+            true
+        }
+        Err(e) => {
+            if m.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            m.error = Some(e);
+            true
+        }
+    }
+}
+
+/// Take in a card snapshot. One for a card that has since closed is kept (it
+/// shows at once if that card opens again); an identical one changes nothing;
+/// hover survives unless its day is gone.
+pub fn land_card(s: &mut State, (model, range, result): CardResult) -> bool {
+    let m = &mut s.models;
+    let card = match result {
+        Ok(card) => card,
+        Err(e) => {
+            if m.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            m.error = Some(e);
+            return true;
+        }
+    };
+    if let Some(snap) = &m.snap
+        && snap.model == model
+        && snap.range == range
+        && snap.card.as_deref() == card.as_ref()
+    {
+        return false;
+    }
+    if let (Some(ui), Some(c)) = (m.card.as_mut(), card.as_ref())
+        && (ui.hover.is_some_and(|h| h >= c.days.len()) || ui.range != range)
+    {
+        ui.hover = None;
+    }
+    // Only a snapshot for the open card changes what is on screen.
+    let shown = m.card.as_ref().is_some_and(|ui| ui.model == model);
+    m.snap = Some(CardSnap { model, range, card: card.map(Arc::new) });
+    m.error = None;
+    shown
 }
 
 /// Take in a snapshot (or a failure) from the overview query. Returns whether
@@ -128,6 +343,12 @@ pub fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
     if let Some(result) = s.overview_query.take() {
         changed |= land(s, result);
     }
+    if let Some(result) = s.models.query.take() {
+        changed |= land_models(s, result);
+    }
+    if let Some(result) = s.models.card_query.take() {
+        changed |= land_card(s, result);
+    }
 
     if s.shared.running.load(Ordering::SeqCst) {
         let synced = s.shared.synced_at.load(Ordering::SeqCst);
@@ -145,11 +366,28 @@ pub fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
     // Ask for the snapshot this range and this generation of data would show;
     // a no-op while that is what was asked for last. Latest-wins: an answer
     // for an older range or generation never lands over a newer one.
+    // Only what is on screen is asked for.
     if let Some(store) = s.shared.store.get() {
-        let key = (s.range, s.shared.generation.load(Ordering::SeqCst));
+        let generation = s.shared.generation.load(Ordering::SeqCst);
         let store = Arc::clone(store);
-        s.overview_query
-            .request_if_changed(&key, move |(range, _)| overview_page(&store, range).map_err(|e| e.to_string()));
+        match (s.page, s.models.card.as_ref()) {
+            (Page::Overview, _) => s.overview_query.request_if_changed(&(s.range, generation), move |(range, _)| {
+                overview_page(&store, range).map_err(|e| e.to_string())
+            }),
+            (Page::Models, None) => {
+                s.models.query.request_if_changed(&(s.models.range, generation), move |(range, _)| {
+                    models_page(&store, range).map_err(|e| e.to_string())
+                })
+            }
+            (Page::Models, Some(card)) => s.models.card_query.request_if_changed(
+                &(card.model.clone(), card.range, generation),
+                move |(model, range, _)| {
+                    let result = model_card(&store, &model, range).map_err(|e| e.to_string());
+                    (model, range, result)
+                },
+            ),
+            _ => {}
+        }
     }
 
     changed
