@@ -33,7 +33,7 @@ fn sweeps(shares: &[f64]) -> Vec<f32> {
     raw.iter().map(|&r| if r < floor { floor } else { r * scale }).collect()
 }
 
-pub fn view(sources: &[SourceShare]) -> El {
+pub fn view(sources: &[SourceShare], st: &crate::state::State) -> El {
     let shown: Vec<&SourceShare> = sources.iter().filter(|s| s.share > 0.0).collect();
     let gap = if shown.len() > 1 { GAP } else { 0.0 };
     let mut ring = el().key("ring").size(SIZE, SIZE);
@@ -67,7 +67,7 @@ pub fn view(sources: &[SourceShare]) -> El {
             .justify_between()
             .gap(12.0)
             .child(text(theme::source_label(&s.source)).font(theme::CAPTION).color(theme::soft()).truncate())
-            .child(text(format::share(s.share)).font(theme::MONO).color(theme::text()))
+            .child(text(format::share(st.counted(&format!("source/{}", s.source), s.share))).font(theme::MONO).color(theme::text()))
     }));
 
     row().items_center().gap(32.0).child(ring).child(list)

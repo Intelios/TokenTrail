@@ -9,7 +9,7 @@ use tt_core::pages::overview::ModelShare;
 use crate::format;
 use crate::theme;
 
-pub fn view(models: &[ModelShare]) -> El {
+pub fn view(models: &[ModelShare], s: &crate::state::State) -> El {
     let max = models.iter().map(|m| m.tokens).max().unwrap_or(0).max(1) as f32;
     col().gap(18.0).children(models.iter().enumerate().map(|(rank, m)| {
         let mut stops: Vec<(f32, Color)> = Vec::new();
@@ -31,7 +31,11 @@ pub fn view(models: &[ModelShare]) -> El {
                     .justify_between()
                     .gap(12.0)
                     .child(text(m.model.clone()).font(theme::BODY).color(theme::text()).truncate())
-                    .child(text(format::tokens(m.tokens)).font(theme::MONO).color(theme::figure())),
+                    .child(
+                        text(format::tokens(s.counted(&format!("model/{}", m.model), m.tokens as f64).round() as i64))
+                            .font(theme::MONO)
+                            .color(theme::figure()),
+                    ),
             )
             .child(theme::glow(
                 el().key(format!("model/{}/bar", m.model))

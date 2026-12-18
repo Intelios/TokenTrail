@@ -1,0 +1,376 @@
+//! Daily columns, as TT1 drew them, in the void. Shared by the Overview's
+//! chart (harnesses stacked) and a model card's (one colour).
+//!
+//! What TT1 got right, kept: solid bars on a value axis whose top is the
+//! first round step at or above the peak, so the busiest day stands full
+//! height and every drop reads; gridlines at each step over a grounded
+//! baseline; a spine from the first active day to the last with idle runs
+//! of three days or more folded into one quiet column (`pages::fold_quiet`);
+//! bars growing in from the left; a band that glides to the hovered column.
+//! What the void adds: the glow, soft-ended lines, a frosted tooltip.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use rune::{Align, Color, Edge, El, Spring, Transition, col, el, text};
+use tt_core::pages::Column;
+
+use crate::format;
+use crate::state::State;
+use crate::theme;
+
+/// The width the charts' canvases draw in; layouts work in fractions of it.
+pub const VW: f32 = 1000.0;
+pub const HOVER_SPRING: Spring = Spring::new(0.18, 0.0);
+/// A folded run is a little wider than a day, so its label has room.
+const QUIET_W: f32 = 1.5;
+/// TT1's columns: bars fill 72 % of their slot, never wider than 40 pt.
+const BAR_FILL: f32 = 0.72;
+const BAR_MAX: f32 = 40.0;
+/// The rise: 8 ms a bar, the whole sweep never longer than this.
+const SWEEP: f32 = 0.45;
+
+/// Where each column sits, as fractions of the plot's width.
+pub struct Geometry {
+    pub cols: Vec<Column>,
+    pub x: Vec<f32>,
+    pub w: Vec<f32>,
+}
+
+impl Geometry {
+    pub fn new(cols: Vec<Column>) -> Geometry {
+        let weight = |c: &Column| if matches!(c, Column::Quiet { .. }) { QUIET_W } else { 1.0 };
+        let total: f32 = cols.iter().map(weight).sum::<f32>().max(1.0);
+        let mut x = Vec::with_capacity(cols.len());
+        let mut w = Vec::with_capacity(cols.len());
+        let mut at = 0.0;
+        for c in &cols {
+            x.push(at / total);
+            w.push(weight(c) / total);
+            at += weight(c);
+        }
+        Geometry { cols, x, w }
+    }
+
+    /// A column's middle, in `VW` units.
+    pub fn center(&self, k: usize) -> f32 {
+        (self.x[k] + self.w[k] / 2.0) * VW
+    }
+
+    /// The last calendar day a column stands for.
+    pub fn last_day(&self, k: usize) -> usize {
+        match self.cols[k] {
+            Column::Day(i) => i,
+            Column::Quiet { first, days } => first + days - 1,
+        }
+    }
+
+    /// The column of a day, if it has one of its own.
+    pub fn of_day(&self, i: usize) -> Option<usize> {
+        self.cols.iter().position(|c| *c == Column::Day(i))
+    }
+}
+
+/// TT1's value axis: a round step that gives four to six gridlines, the top
+/// the first step at or above the peak.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale {
+    pub step: f64,
+    pub top: f64,
+}
+
+impl Scale {
+    pub fn new(max: f64) -> Scale {
+        let max = max.max(1.0);
+        let mag = 10f64.powf((max / 5.0).log10().floor());
+        let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| max / s <= 6.0).unwrap_or(mag * 10.0).max(1.0);
+        Scale { step, top: (max / step).ceil().max(1.0) * step }
+    }
+
+    /// Height of `v` above the baseline, in points of a plot `h` tall.
+    pub fn y(&self, v: f64, h: f32) -> f32 {
+        h - (v / self.top) as f32 * h
+    }
+
+    fn levels(&self) -> Vec<f64> {
+        let n = (self.top / self.step).round() as usize;
+        (0..=n).map(|k| k as f64 * self.step).collect()
+    }
+}
+
+/// A line that fades out at both ends: the void has no hard edges.
+fn soft_line(alpha: f32) -> El {
+    el().w_full().linear_gradient(
+        PI / 2.0,
+        [(0.0, Color::TRANSPARENT), (0.06, Color::WHITE.alpha(alpha)), (0.94, Color::WHITE.alpha(alpha)), (1.0, Color::TRANSPARENT)],
+    )
+}
+
+/// Gridlines at each step, and the baseline brighter under them all.
+pub fn grid(key: &str, scale: &Scale, h: f32) -> El {
+    let mut layer = el().key(format!("{key}/grid")).absolute(0.0, 0.0).w_full().h(h);
+    for (k, v) in scale.levels().into_iter().enumerate() {
+        let y = scale.y(v, h);
+        layer = layer.child(if v == 0.0 {
+            soft_line(0.3).key(format!("{key}/grid/base")).h(1.5).absolute(0.0, y - 0.75)
+        } else {
+            soft_line(0.075).key(format!("{key}/grid/{k}")).h(1.0).absolute(0.0, y)
+        });
+    }
+    layer
+}
+
+/// The value labels beside the grid, each level with its line.
+pub fn ticks(key: &str, scale: &Scale, h: f32, color: Color, align: Align) -> El {
+    let w = 44.0;
+    let mut labels = el().key(format!("{key}/ticks")).w(w).h(h);
+    for (k, v) in scale.levels().into_iter().enumerate() {
+        let label = if v == 0.0 { "0".to_string() } else { tick(v) };
+        labels = labels.child(
+            text(label)
+                .key(format!("{key}/tick/{k}"))
+                .font(theme::MONO_XS)
+                .color(color)
+                .align(align)
+                .w(w)
+                .absolute(0.0, scale.y(v, h) - 7.0),
+        );
+    }
+    labels
+}
+
+/// An axis level: whole steps read "8M", not "8.0M".
+fn tick(v: f64) -> String {
+    let t = format::tokens(v.round() as i64);
+    match t.find(".0") {
+        Some(i) if t[i + 2..].starts_with(|c: char| c.is_alphabetic()) => format!("{}{}", &t[..i], &t[i + 2..]),
+        _ => t,
+    }
+}
+
+/// How the bars glow: in one colour, or each column in its biggest part's.
+pub enum Glow {
+    One(Color),
+    ByColumn,
+}
+
+/// The bars: each day column's parts stacked from the baseline (first part
+/// lowest), solid, in a slot centred in its column. They rise in from the
+/// left, out of a baseline that clips them, when they first show.
+#[allow(clippy::too_many_arguments)]
+pub fn bars(
+    key: &str,
+    geo: &Geometry,
+    h: f32,
+    scale: &Scale,
+    dates: &[String],
+    stack: &dyn Fn(usize) -> Vec<(f64, Color)>,
+    lit: Option<usize>,
+    glow: Glow,
+) -> El {
+    let spread = (geo.cols.len() as f32 * 0.008).min(SWEEP);
+    let mut layer = el().key(format!("{key}/bars")).absolute(0.0, 0.0).w_full().h(h).clip_y();
+    for (k, c) in geo.cols.iter().enumerate() {
+        let Column::Day(i) = *c else { continue };
+        let parts: Vec<(f64, Color)> = stack(i).into_iter().filter(|(v, _)| *v > 0.0).collect();
+        let total: f64 = parts.iter().map(|(v, _)| v).sum();
+        if total <= 0.0 {
+            continue;
+        }
+        let bar_h = (h - scale.y(total, h)).max(2.0);
+        let on = lit == Some(k);
+        let r = 2.5;
+        let mut bar = col()
+            .key(format!("{key}/bar/{}", dates[i]))
+            .w_frac(BAR_FILL)
+            .max_w(BAR_MAX)
+            .min_w(1.0)
+            .h(bar_h)
+            .corners([r, r, 0.0, 0.0])
+            .clip_corners([r, r, 0.0, 0.0]);
+        for (v, color) in parts.iter().rev() {
+            bar = bar.child(el().w_full().h(bar_h * (*v / total) as f32).fill(if on { color.mix(Color::WHITE, 0.28) } else { *color }));
+        }
+        let mut slot = col()
+            .key(format!("{key}/slot/{}", dates[i]))
+            .absolute_frac(geo.x[k], 0.0)
+            .w_frac(geo.w[k])
+            .h(h)
+            .justify_end()
+            .items_center()
+            .child(bar.transition(Transition::move_edge(Edge::Bottom)).enter_delay(spread * k as f32 / geo.cols.len() as f32));
+        if let Glow::ByColumn = glow
+            && let Some((_, c)) = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            slot = slot.drop_shadow(0.0, 0.0, 7.0, c.alpha(0.4));
+        }
+        layer = layer.child(slot);
+    }
+    match glow {
+        Glow::One(c) => theme::glow(layer, c.alpha(0.4), 7.0),
+        Glow::ByColumn => layer,
+    }
+}
+
+/// About how wide a plot is, in points, for deciding what fits in it.
+const PLOT_PT: f32 = 1060.0;
+
+/// Quiet runs: a faint band each, the run's length standing up in it. A
+/// band too narrow for its label, or too near the last one labelled, keeps
+/// it for its tooltip, so sparse months never stack labels on each other.
+pub fn quiet(key: &str, geo: &Geometry, h: f32, dates: &[String]) -> Vec<El> {
+    let mut last_label = f32::NEG_INFINITY;
+    geo.cols
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| {
+            let Column::Quiet { first, days } = *c else { return None };
+            let at = geo.center(k) / VW * PLOT_PT;
+            let labelled = geo.w[k] * PLOT_PT >= 11.0 && at - last_label >= 16.0;
+            if labelled {
+                last_label = at;
+            }
+            let band = col()
+                .key(format!("{key}/quiet/{}", dates[first]))
+                .absolute_frac(geo.x[k], 0.0)
+                .w_frac(geo.w[k])
+                .h(h)
+                .center()
+                .radius(4.0)
+                .linear_gradient(PI, [(0.0, Color::WHITE.alpha(0.0)), (0.55, Color::WHITE.alpha(0.012)), (1.0, Color::WHITE.alpha(0.03))]);
+            Some(if labelled {
+                band.child(
+                    text(format!("{days} quiet {}", if days == 1 { "day" } else { "days" }))
+                        .font(theme::MONO_XXS)
+                        .color(theme::axis())
+                        .w(110.0)
+                        .align(Align::Center)
+                        .rotate(-FRAC_PI_2),
+                )
+            } else {
+                band
+            })
+        })
+        .collect()
+}
+
+/// The band behind the hovered column; it glides from one to the next.
+pub fn band(key: &str, geo: &Geometry, h: f32, k: usize) -> El {
+    el().key(format!("{key}/band"))
+        .absolute_frac(geo.x[k], 0.0)
+        .w_frac(geo.w[k])
+        .h(h)
+        .radius(6.0)
+        .linear_gradient(PI, [(0.0, Color::WHITE.alpha(0.0)), (0.35, Color::WHITE.alpha(0.05)), (1.0, Color::WHITE.alpha(0.07))])
+        .motion(HOVER_SPRING)
+}
+
+/// The layer that reads which column is under the pointer and hands it to
+/// `set` (`None` when the pointer leaves).
+pub fn pointer(key: &str, geo: &Geometry, h: f32, set: fn(&mut State, Option<usize>)) -> El {
+    let x = geo.x.clone();
+    let n = geo.cols.len();
+    el().key(format!("{key}/hover"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h(h)
+        .on_pointer_move_local(move |s: &mut State, e, _tx| {
+            if n == 0 || e.w <= 0.0 {
+                return;
+            }
+            let f = (e.x / e.w).clamp(0.0, 0.9999);
+            set(s, Some(x.partition_point(|&x| x <= f).saturating_sub(1).min(n - 1)));
+        })
+        .on_hover_change(move |s: &mut State, inside, _tx| {
+            if !inside {
+                set(s, None);
+            }
+        })
+}
+
+/// The frosted box a tooltip sits in.
+pub fn tip(key: &str, w: f32) -> El {
+    col()
+        .key(format!("{key}/tip"))
+        .w(w)
+        .px(15.0)
+        .py(13.0)
+        .radius(14.0)
+        .fill(Color::srgba(0x0e0e0ed1))
+        .backdrop_blur(14.0)
+        .drop_shadow(0.0, 0.0, 44.0, Color::BLACK.alpha(0.9))
+        .motion(HOVER_SPRING)
+}
+
+/// A tooltip beside column `k`, on whichever side has room.
+pub fn place(tip: El, geo: &Geometry, k: usize, w: f32) -> El {
+    let fx = geo.center(k) / VW;
+    let side = geo.w[k] * VW / 2.0;
+    if fx > 0.55 { tip.absolute_frac(fx, 0.0).ml(-w - 14.0 - side) } else { tip.absolute_frac(fx, 0.0).ml(14.0 + side) }
+}
+
+/// Dates under the day columns: about ten, evenly spread, or months once the
+/// spine runs past four months. Quiet columns carry their own label.
+pub fn x_axis(key: &str, geo: &Geometry, dates: &[String]) -> El {
+    let mut axis = el().key(format!("{key}/x")).w_full().h(14.0).mt(10.0);
+    let day_cols: Vec<(usize, usize)> =
+        geo.cols.iter().enumerate().filter_map(|(k, c)| if let Column::Day(i) = c { Some((k, *i)) } else { None }).collect();
+    let (Some(&(_, first)), Some(&(_, last))) = (day_cols.first(), day_cols.last()) else { return axis };
+    let mut marks: Vec<(usize, String)> = Vec::new();
+    if last - first > 120 {
+        let mut seen: Option<&str> = None;
+        for &(k, i) in &day_cols {
+            let month = &dates[i][..7];
+            if seen != Some(month) {
+                if seen.is_some() {
+                    let d = &dates[i];
+                    marks.push((k, if &d[5..7] == "01" { d[..4].to_string() } else { format::month(d).to_string() }));
+                }
+                seen = Some(month);
+            }
+        }
+        let every = marks.len().div_ceil(12).max(1);
+        marks = marks.into_iter().enumerate().filter(|(n, _)| n % every == 0).map(|(_, t)| t).collect();
+    } else {
+        let every = day_cols.len().div_ceil(10).max(1);
+        marks = day_cols.iter().step_by(every).map(|&(k, i)| (k, format::short_date(&dates[i]))).collect();
+    }
+    for (n, (k, label)) in marks.into_iter().enumerate() {
+        axis = axis.child(
+            text(label)
+                .key(format!("{key}/x/{n}"))
+                .font(theme::MONO_XS)
+                .color(theme::axis())
+                .absolute_frac(geo.center(k) / VW, 0.0)
+                .w(60.0)
+                .ml(-30.0)
+                .align(Align::Center),
+        );
+    }
+    axis
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_steps_drop_their_point_zero() {
+        assert_eq!(tick(8e6), "8M");
+        assert_eq!(tick(2.5e6), "2.5M");
+        assert_eq!(tick(1e9), "1B");
+        assert_eq!(tick(6e8), "600M");
+    }
+
+    #[test]
+    fn the_axis_tops_out_at_the_first_round_step_over_the_peak() {
+        // TT1's 600M top for a 599M peak, in 100M steps.
+        assert_eq!(Scale::new(599e6), Scale { step: 1e8, top: 6e8 });
+        assert_eq!(Scale::new(1.6e6), Scale { step: 5e5, top: 2e6 });
+        assert_eq!(Scale::new(2.3e9), Scale { step: 5e8, top: 2.5e9 });
+        for max in [3.0, 47.0, 999.0, 1e4, 7.3e7, 4.2e10] {
+            let s = Scale::new(max);
+            let lines = (s.top / s.step).round() as usize;
+            assert!(s.top >= max && (2..=6).contains(&lines), "{max}: {s:?}");
+        }
+    }
+}

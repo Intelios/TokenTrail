@@ -13,6 +13,16 @@ use crate::theme::{self, GUTTER};
 /// The nav bar's travel: quick, no overshoot.
 pub const NAV_SPRING: Spring = Spring::new(0.45, 0.0);
 
+/// A figure that counts where it stands (`State::counted`): its settled
+/// value, drawn invisibly, holds the width, and the count is drawn over it
+/// from the same left edge, so nothing beside it moves while it runs.
+pub fn figure(key: impl Into<String>, shown: String, settled: String, font: TextStyle, color: Color) -> El {
+    col()
+        .key(key.into())
+        .child(text(settled).font(font).color(Color::TRANSPARENT))
+        .child(text(shown).font(font).color(color).absolute(0.0, 0.0))
+}
+
 /// How a page's sections arrive: TT1's rise, 10 pt up out of nothing on a
 /// half-second ease, each 60 ms after the one above. They leave at once, so
 /// a page switch answers the click in its own frame.

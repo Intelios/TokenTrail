@@ -59,6 +59,7 @@ fn main() {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.reduce_motion.set(cx.is_reduced_motion());
     let body = match (s.page, s.models.card.is_some()) {
         (Page::Overview, _) => pages::overview::view(s, cx),
         (Page::Models, false) => pages::models::view(s, cx),
@@ -153,9 +154,11 @@ const SCENES: &[Scene] = &[
     ("model-card-layers", |s| card_scene(s, Range::All, true, Some(104))),
     ("model-card-30d", |s| card_scene(s, Range::D30, false, Some(12))),
     // The development database, read headlessly: real history, no window.
+    // Models is loaded too, so a click across arrives as it does in the app.
     ("live", |s| {
         synced(s);
         s.overview = fixture::live(Range::All).map(Arc::new);
+        s.models.page = fixture::live_models(Range::All).map(|(page, _)| Arc::new(page));
     }),
     ("live-models", |s| {
         synced(s);
@@ -419,30 +422,84 @@ mod tests {
     #[test]
     fn a_measure_switch_counts_its_figures_then_rests() {
         let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Models;
         s.models.page = Some(Arc::new(fixture::models(Range::All)));
         let page = Arc::clone(s.models.page.as_ref().unwrap());
         let top = page.rows.iter().find(|r| r.cost_usd.is_some_and(|c| c > 0.0)).unwrap();
+        let key = format!("share/{}", top.model);
         let (tokens, cost) = (top.tokens as f64, top.cost_usd.unwrap());
-        s.models.set_measure(Measure::Cost);
+        s.set_measure(Measure::Cost);
         let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
 
         assert!(at(&mut s, 1.0), "the first frame starts the count");
-        assert_eq!(s.models.shown(top), tokens, "from the token figure");
+        assert_eq!(s.counted(&key, cost), tokens, "from the token figure");
         assert!(at(&mut s, 1.4));
-        let mid = s.models.shown(top);
+        let mid = s.counted(&key, cost);
         assert!(mid < tokens && mid > cost * 1000.0, "sweeping down through the billions: {mid}");
-        assert!(at(&mut s, 1.0 + state::COUNT_SECS));
-        assert!(s.models.count.is_none());
-        assert_eq!(s.models.shown(top), cost, "it lands on the cost");
+        assert!(at(&mut s, 1.0 + state::MEASURE_SECS));
+        assert!(s.counter.is_none());
+        assert_eq!(s.counted(&key, cost), cost, "it lands on the cost");
         assert!(!at(&mut s, 3.0), "and then the window rests");
 
         // Switching back mid-count starts from what is on screen.
-        s.models.set_measure(Measure::Tokens);
+        s.set_measure(Measure::Tokens);
         assert!(at(&mut s, 4.0));
         assert!(at(&mut s, 4.3));
-        s.models.set_measure(Measure::Calls);
-        let from = s.models.count.as_ref().unwrap().from[&top.model];
+        s.set_measure(Measure::Calls);
+        let from = s.counter.as_ref().unwrap().from[&key];
         assert!(from > cost && from < tokens, "{from}");
+    }
+
+    /// TT1's AnimatedNumber: a page that arrives with its numbers counts
+    /// each up from zero, where it stands, in 0.9 s; a sync that changes no
+    /// figure counts nothing; Reduce Motion shows the values at once.
+    #[test]
+    fn a_page_counts_its_figures_up_as_it_arrives() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        let overview = fixture::overview(Range::All);
+        let total = overview.total_tokens as f64;
+        s.overview = Some(Arc::new(overview.clone()));
+        s.models.page = Some(Arc::new(fixture::models(Range::All)));
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        let mut tx = rune::Tx::at(0.0);
+
+        s.go(Page::Models, &mut tx);
+        assert!(at(&mut s, 1.0));
+        assert_eq!(s.counted("stat/avg", 500.0), 0.0, "from zero");
+        assert!(at(&mut s, 1.3));
+        let mid = s.counted("stat/avg", 500.0);
+        assert!(mid > 100.0 && mid < 500.0, "a third of the way in, well along the ease-out: {mid}");
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS));
+        assert!(!at(&mut s, 2.5), "then rests");
+
+        // Overview's snapshot is already here: it counts on arrival too.
+        s.go(Page::Overview, &mut tx);
+        assert!(at(&mut s, 3.0));
+        assert_eq!(s.counted("hero/tokens", total), 0.0);
+        assert!(at(&mut s, 3.0 + state::ARRIVE_SECS));
+        assert!(!at(&mut s, 4.5));
+
+        // A sync whose figures match what is shown counts nothing; one that
+        // moves a figure counts it from what it showed.
+        let mut moved = overview.clone();
+        moved.busiest = None;
+        let from = s.figures();
+        assert!(state::land(&mut s, Ok(moved.clone())));
+        state::settle_count(&mut s, true, false, false, Some(from));
+        assert!(s.counter.is_none());
+        moved.total_tokens += 1_000_000;
+        let from = s.figures();
+        assert!(state::land(&mut s, Ok(moved)));
+        state::settle_count(&mut s, true, false, false, Some(from));
+        assert_eq!(s.counter.as_ref().map(|c| (c.secs, c.from["hero/tokens"])), Some((state::SYNC_SECS, total)));
+        assert!(at(&mut s, 4.6));
+        assert!(at(&mut s, 4.6 + state::SYNC_SECS));
+
+        s.reduce_motion.set(true);
+        s.go(Page::Models, &mut tx);
+        assert!(at(&mut s, 5.0), "the count is dropped");
+        assert!(s.counter.is_none());
+        assert_eq!(s.counted("stat/avg", 500.0), 500.0);
     }
 
     #[test]

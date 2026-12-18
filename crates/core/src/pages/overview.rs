@@ -6,7 +6,7 @@ use jiff::Timestamp;
 
 use crate::aggregate::{self, cutoff, usage_rows, DbResult, NOT_HIDDEN, TOKENS};
 use crate::families;
-use crate::pages::{next_date, utc_date};
+use crate::pages::{Column, fold_quiet, next_date, utc_date};
 use crate::store::Store;
 
 /// The overview's time windows. All time is the default: it is the view the
@@ -66,6 +66,14 @@ pub struct OverviewPage {
     /// Tokens by local weekday (Monday first) × local hour.
     pub work: [[i64; 24]; 7],
     pub busiest: Option<Busiest>,
+}
+
+impl OverviewPage {
+    /// The daily chart's columns: `days` from the first active one to the
+    /// last, idle runs of three days or more folded (`pages::fold_quiet`).
+    pub fn columns(&self) -> Vec<Column> {
+        fold_quiet(&self.days.iter().map(|d| d.total > 0).collect::<Vec<_>>())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

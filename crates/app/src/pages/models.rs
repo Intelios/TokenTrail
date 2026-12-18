@@ -3,8 +3,7 @@
 //! filters as you type and keeps its column header pinned once it reaches the
 //! top. A row (or a bar, or a leaderboard line) opens that model's card.
 
-use rune::{Align, Color, Cursor, Cx, El, GridTrack, Spring, col, row, text, text_input};
-use rune_kit::{Kit, RollingText};
+use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, row, text, text_input};
 use tt_core::pages::models::{ModelRow, ModelsPage};
 use tt_core::pages::overview::Range;
 
@@ -17,7 +16,6 @@ use crate::widgets::marks::{self, Tints};
 use crate::widgets::share_bars::{self, Bar};
 use crate::widgets::{feed, glyphs, sparkline};
 
-const ROLL: Spring = Spring::new(0.6, 0.0);
 
 pub fn range_text(r: Range) -> &'static str {
     match r {
@@ -45,6 +43,16 @@ pub fn show_exact(v: f64, m: Measure) -> String {
         Measure::Cost => format!("{} est.", format::cost_exact(v)),
         Measure::Calls => format!("{} calls", format::grouped(v as i64)),
     }
+}
+
+/// The figures that count when the list arrives or its measure switches, by
+/// key: its two stats and every model under the measure (any of them can be
+/// in the top six next).
+pub fn figures(page: &ModelsPage, m: Measure) -> Vec<(String, f64)> {
+    let avg = if page.active_days > 0 { page.tokens / page.active_days } else { 0 };
+    let mut f = vec![("stat/cost".to_string(), page.cost_usd.unwrap_or(0.0)), ("stat/avg".to_string(), avg as f64)];
+    f.extend(page.rows.iter().map(|r| (format!("share/{}", r.model), value(r, m))));
+    f
 }
 
 pub fn show(v: f64, m: Measure) -> String {
@@ -84,14 +92,13 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         return waiting(s);
     };
     let m = s.models.measure;
-    let kit = Kit::neutral(true);
     let tints = Tints::new(page.rows.iter().map(|r| r.model.as_str()));
     let rows = sorted(page, m);
     let total: f64 = rows.iter().map(|r| value(r, m)).sum();
     col()
         .key("models")
         .w_full()
-        .child(rise(head(s, page, &rows, total, &tints, &kit), 0))
+        .child(rise(head(s, page, &rows, total, &tints), 0))
         .child(rise(
             row()
                 .key("models/mid")
@@ -127,7 +134,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                                 .map(|r| Bar {
                                     model: &r.model,
                                     value: value(r, m),
-                                    label: show(s.models.shown(r), m),
+                                    label: show(s.counted(&format!("share/{}", r.model), value(r, m)), m),
                                     exact: show_exact(value(r, m), m),
                                 })
                                 .collect::<Vec<_>>(),
@@ -158,7 +165,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(rise(table(s, page, &rows, &tints), 2))
 }
 
-fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints, kit: &Kit) -> El {
+fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints) -> El {
     let m = s.models.measure;
     let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
     let note = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(6.0);
@@ -204,14 +211,9 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                 .child(note(format!("{} est.", format::cost(dear.cost_usd)))),
         );
     }
-    let figure = |key: &str, v: f64, shown: String| {
-        RollingText::new(format!("stat/{key}/value"), shown)
-            .value(v)
-            .font(theme::SMALL_STAT)
-            .color(theme::bright())
-            .spring(ROLL)
-            .build(kit)
-            .mt(8.0)
+    let figure = |key: &str, v: f64, show: fn(f64) -> String| {
+        let shown = show(s.counted(&format!("stat/{key}"), v));
+        crate::shell::figure(format!("stat/{key}/value"), shown, show(v), theme::SMALL_STAT, theme::bright()).mt(8.0)
     };
     let avg = if page.active_days > 0 { page.tokens / page.active_days } else { 0 };
     stats = stats
@@ -219,14 +221,18 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
             col()
                 .key("stat/cost")
                 .child(label("est. cost"))
-                .child(figure("cost", page.cost_usd.unwrap_or(0.0), format::cost(page.cost_usd)))
+                .child(if page.cost_usd.is_some() {
+                    figure("cost", page.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)))
+                } else {
+                    figure("cost", 0.0, |_| format::cost(None))
+                })
                 .child(note(format!("{} tokens", format::tokens(page.tokens)))),
         )
         .child(
             col()
                 .key("stat/avg")
                 .child(label("avg tokens / day"))
-                .child(figure("avg", avg as f64, format::tokens(avg)))
+                .child(figure("avg", avg as f64, |v| format::tokens(v.round() as i64)))
                 .child(note(format!("{} active days", page.active_days))),
         );
 
@@ -237,7 +243,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
     }));
     let measures = row().gap(10.0).children(Measure::ALL.map(|x| {
         nav_word(format!("models/measure/{}", x.label()), x.label(), m == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            s.models.set_measure(x);
+            s.set_measure(x);
         })
     }));
 
@@ -273,11 +279,22 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
         .child(col().items_end().gap(4.0).child(ranges).child(measures))
 }
 
-/// The table's columns: rank, model, harnesses, tokens, calls, avg/day,
-/// trend, est. cost. Harnesses fit two capsules; most models have one, so
-/// the trend takes the room they would leave blank.
+/// The table's columns: rank, model, harnesses, 90d trend, then the figures
+/// (tokens, calls, avg/day, est. cost) together at the right. The figures and
+/// harnesses are as wide as their content; the model's name and the trend
+/// share what is left, the trend most of it, so a wide window draws a longer
+/// line instead of opening gaps between columns.
 fn columns() -> [GridTrack; 8] {
-    [5.0, 19.0, 23.0, 12.0, 8.0, 8.0, 16.0, 9.0].map(|w| GridTrack::new(0.0, w))
+    [
+        GridTrack::fixed(50.0),
+        GridTrack::new(190.0, 0.6),
+        GridTrack::fixed(262.0),
+        GridTrack::new(150.0, 2.0),
+        GridTrack::fixed(96.0),
+        GridTrack::fixed(80.0),
+        GridTrack::fixed(84.0),
+        GridTrack::fixed(100.0),
+    ]
 }
 
 fn cell() -> El {
@@ -305,7 +322,7 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
                 .w_full(),
         );
         if let Some(x) = on {
-            t = t.cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.models.set_measure(x));
+            t = t.cursor(Cursor::Pointer).role("button").on_press(move |s: &mut State| s.set_measure(x));
         }
         t.pt(0.0).pb(10.0)
     };
@@ -321,10 +338,10 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
         .child(heading("#", None, Align::Start))
         .child(heading("model", None, Align::Start))
         .child(heading("harnesses", None, Align::Start))
+        .child(heading("90d trend", None, Align::Start))
         .child(heading("tokens", Some(Measure::Tokens), Align::End))
         .child(heading("calls", Some(Measure::Calls), Align::End))
         .child(heading("avg / day", None, Align::End))
-        .child(heading("90d trend", None, Align::Start))
         .child(heading("est. cost", Some(Measure::Cost), Align::End));
 
     let mut body = col().key("models/table/rows").w_full();
@@ -391,10 +408,10 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
             text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(theme::family_text(family, frank)).truncate(),
         ))
         .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))
+        .child(cell().pr(28.0).child(sparkline::view(&r.trend, color)))
         .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens)))
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
-        .child(cell().child(sparkline::view(&r.trend, color)))
         .child(cell().child(figure(format::cost(r.cost_usd), m == Measure::Cost)))
 }
 

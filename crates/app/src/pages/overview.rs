@@ -1,30 +1,25 @@
 //! The overview: the range's total as one huge number, its four companions,
 //! the glowing daily chart, then top models, harnesses and when you work.
 
-use rune::{Color, Cx, El, Spring, col, row, text};
-use rune_kit::{Kit, RollingText};
+use rune::{Color, Cx, El, col, row, text};
 use tt_core::pages::overview::{OverviewPage, Range};
 
 use crate::format;
 use crate::service::Status;
-use crate::shell::{dot, nav_word, rise};
+use crate::shell::{dot, figure, nav_word, rise};
 use crate::state::State;
 use crate::theme::{self, GUTTER};
-use crate::widgets::{bars, glow_chart, ring, work_grid};
-
-/// Numbers roll to new values on this: quick, no overshoot.
-const ROLL: Spring = Spring::new(0.6, 0.0);
+use crate::widgets::{bars, daily_stack, ring, work_grid};
 
 pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let Some(page) = s.overview.as_deref() else {
         return waiting(s);
     };
-    let kit = Kit::neutral(true);
     col()
         .key("overview")
         .w_full()
-        .child(rise(hero(s, page, &kit), 0))
-        .child(rise(glow_chart::view(page, s.hover), 1))
+        .child(rise(hero(s, page), 0))
+        .child(rise(daily_stack::view(page, s.hover), 1))
         .child(rise(legend(page), 2))
         .child(rise(
             row()
@@ -35,8 +30,8 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                 .pb(72.0)
                 .gap(72.0)
                 .items_start()
-                .child(section("top models", bars::view(&page.top_models)))
-                .child(section("harnesses", ring::view(&page.sources)))
+                .child(section("top models", bars::view(&page.top_models, s)))
+                .child(section("harnesses", ring::view(&page.sources, s)))
                 .child(section(
                     "when you work",
                     col().child(work_grid::view(&page.work)).child(
@@ -63,40 +58,27 @@ fn range_text(r: Range) -> &'static str {
     }
 }
 
-fn hero(s: &State, page: &OverviewPage, kit: &Kit) -> El {
+fn hero(s: &State, page: &OverviewPage) -> El {
     let ranges = row().gap(10.0).children(Range::ALL.map(|r| {
         nav_word(format!("range/{}", r.label()), r.label(), s.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             s.set_range(r)
         })
     }));
-    let (num, unit) = format::tokens_split(page.total_tokens);
+    let (num, unit) = format::tokens_split(s.counted("hero/tokens", page.total_tokens as f64).round() as i64);
+    let settled = format::tokens_split(page.total_tokens).0;
     let total = row()
         .key("hero/total")
         .items_end()
         .mt(10.0)
-        .child(theme::glow(
-            RollingText::new("hero/num", num)
-                .value(page.total_tokens as f64)
-                .font(theme::HERO)
-                .color(theme::bright())
-                .spring(ROLL)
-                .build(kit),
-            Color::WHITE.alpha(0.16),
-            48.0,
-        ))
+        .child(theme::glow(figure("hero/num", num, settled, theme::HERO, theme::bright()), Color::WHITE.alpha(0.16), 48.0))
         .child(text(unit).font(theme::HERO_UNIT).color(theme::dim()).ml(10.0).mb(14.0));
 
-    let stat = |key: &str, value: String, v: f64, label: &str| {
+    // Each figure counts where it stands (`State::counted`), in its format.
+    let stat = |key: &str, v: f64, show: fn(f64) -> String, label: &str| {
+        let shown = show(s.counted(&format!("stat/{key}"), v));
         col()
             .key(format!("stat/{key}"))
-            .child(
-                RollingText::new(format!("stat/{key}/value"), value)
-                    .value(v)
-                    .font(theme::STAT)
-                    .color(theme::bright())
-                    .spring(ROLL)
-                    .build(kit),
-            )
+            .child(figure(format!("stat/{key}/value"), shown, show(v), theme::STAT, theme::bright()))
             .child(text(label.to_string()).font(theme::LABEL).color(theme::dim()).mt(10.0))
     };
 
@@ -129,35 +111,41 @@ fn hero(s: &State, page: &OverviewPage, kit: &Kit) -> El {
                 .key("hero/stats")
                 .gap(56.0)
                 .pb(10.0)
-                .child(stat("cost", format::cost(page.cost_usd), page.cost_usd.unwrap_or(0.0), "est. cost"))
-                .child(stat("requests", format::grouped(page.requests), page.requests as f64, "requests"))
-                .child(stat("cache", format::percent(page.cache_served), page.cache_served, "cache served"))
-                .child(stat(
-                    "streak",
-                    format!("{}d", page.current_streak),
-                    page.current_streak as f64,
-                    "streak",
-                )),
+                .child(if page.cost_usd.is_some() {
+                    stat("cost", page.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)), "est. cost")
+                } else {
+                    stat("cost", 0.0, |_| format::cost(None), "est. cost")
+                })
+                .child(stat("requests", page.requests as f64, |v| format::grouped(v.round() as i64), "requests"))
+                .child(stat("cache", page.cache_served, format::percent, "cache served"))
+                .child(stat("streak", page.current_streak as f64, |v| format!("{}d", v.round() as i64), "streak")),
         )
 }
 
+/// The figures that count when the page arrives or moves, by key.
+pub fn figures(page: &OverviewPage) -> Vec<(String, f64)> {
+    let mut f = vec![
+        ("hero/tokens".to_string(), page.total_tokens as f64),
+        ("stat/cost".to_string(), page.cost_usd.unwrap_or(0.0)),
+        ("stat/requests".to_string(), page.requests as f64),
+        ("stat/cache".to_string(), page.cache_served),
+        ("stat/streak".to_string(), page.current_streak as f64),
+    ];
+    f.extend(page.top_models.iter().map(|m| (format!("model/{}", m.model), m.tokens as f64)));
+    f.extend(page.sources.iter().map(|x| (format!("source/{}", x.source), x.share)));
+    f
+}
+
+/// Every harness in the stack, in its order (the biggest first, lowest).
 fn legend(page: &OverviewPage) -> El {
-    let all = row()
-        .items_center()
-        .gap(8.0)
-        .child(theme::glow(
-            rune::el().w(14.0).h(2.0).radius(2.0).fill(Color::WHITE),
-            Color::WHITE,
-            8.0,
-        ))
-        .child(text("all").font(theme::LABEL).color(theme::dim()));
     row()
         .key("legend")
         .px(GUTTER)
-        .pt(14.0)
+        .ml(56.0)
+        .pt(16.0)
         .gap(26.0)
-        .child(all)
-        .children(page.sources.iter().take(glow_chart::MAX_LINES).map(|s| {
+        .flex_wrap()
+        .children(page.sources.iter().map(|s| {
             let color = theme::source_color(&s.source);
             row()
                 .key(format!("legend/{}", s.source))

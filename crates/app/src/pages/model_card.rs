@@ -4,21 +4,19 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Color, Cursor, Cx, El, GridTrack, Spring, col, el, row, text};
-use rune_kit::{Kit, RollingText};
+use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, el, row, text};
 use tt_core::pages::model_card::ModelCard;
 
 use crate::format;
-use crate::pages::models::{range_text, search_field};
+use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{nav_word, rise};
+use crate::shell::{figure, nav_word, rise};
 use crate::state::{CardUi, MODEL_RANGES, ProjectSort, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::daily_bars::{self, Layers};
 use crate::widgets::glyphs::{self, Fact};
 use crate::widgets::marks::{self, Tints};
 
-const ROLL: Spring = Spring::new(0.6, 0.0);
 const PROJECT_ROW: f32 = 36.0;
 
 pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
@@ -34,12 +32,11 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let (family, rank) = tints.of(&card.model);
     let color = theme::family_color(family, rank);
     let text_color = theme::family_text(family, rank);
-    let kit = Kit::neutral(true);
     col()
         .key("card")
         .w_full()
         .child(rise(head(ui, card, family, rank, color, text_color), 0))
-        .child(rise(numbers(ui, card, color, &kit), 1))
+        .child(rise(numbers(s, ui, card, color), 1))
         .child(rise(facts(card, color), 2))
         .child(rise(daily(ui, card, color, text_color), 3))
         .child(rise(
@@ -130,17 +127,34 @@ fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, 
         .child(ranges.pb(2.0))
 }
 
-fn numbers(ui: &CardUi, card: &ModelCard, color: Color, kit: &Kit) -> El {
-    let (num, unit) = format::tokens_split(card.tokens);
-    let avg = if card.active_days > 0 { card.tokens / card.active_days } else { 0 };
+/// The figures that count when the card opens or its range moves, by key.
+pub fn figures(card: &ModelCard) -> Vec<(String, f64)> {
+    vec![
+        ("card/tokens".to_string(), card.tokens as f64),
+        ("card/stat/cost".to_string(), card.cost_usd.unwrap_or(0.0)),
+        ("card/stat/calls".to_string(), card.calls as f64),
+        ("card/stat/avg".to_string(), avg_per_day(card) as f64),
+        ("card/stat/share".to_string(), card.share * 100.0),
+    ]
+}
+
+fn avg_per_day(card: &ModelCard) -> i64 {
+    if card.active_days > 0 { card.tokens / card.active_days } else { 0 }
+}
+
+fn numbers(s: &State, ui: &CardUi, card: &ModelCard, color: Color) -> El {
+    let (num, unit) = format::tokens_split(s.counted("card/tokens", card.tokens as f64).round() as i64);
+    let avg = avg_per_day(card);
     let per_m = match card.cost_usd {
         Some(c) if card.tokens > 0 => format!("{} per million", format::cost(Some(c / card.tokens as f64 * 1e6))),
         _ => "not priced".into(),
     };
-    let stat = |key: &str, v: f64, shown: String, label: String| {
+    // Each figure counts where it stands (`State::counted`), in its format.
+    let stat = |key: &str, v: f64, show: &dyn Fn(f64) -> String, label: String| {
+        let shown = show(s.counted(&format!("card/stat/{key}"), v));
         col()
             .key(format!("card/stat/{key}"))
-            .child(RollingText::new(format!("card/stat/{key}/value"), shown).value(v).font(theme::CARD_STAT).color(theme::bright()).spring(ROLL).build(kit))
+            .child(figure(format!("card/stat/{key}/value"), shown, show(v), theme::CARD_STAT, theme::bright()))
             .child(text(label).font(theme::LABEL).color(theme::dim()).mt(9.0))
     };
     row()
@@ -157,28 +171,31 @@ fn numbers(ui: &CardUi, card: &ModelCard, color: Color, kit: &Kit) -> El {
                 .child(
                     row()
                         .items_end()
-                        .child(
-                            RollingText::new("card/tokens/value", num)
-                                .value(card.tokens as f64)
-                                .font(theme::CARD_HERO)
-                                .color(theme::bright())
-                                .spring(ROLL)
-                                .build(kit),
-                        )
+                        .child(figure("card/tokens/value", num, format::tokens_split(card.tokens).0, theme::CARD_HERO, theme::bright()))
                         .child(text(unit).font(theme::CARD_UNIT).color(theme::soft()).ml(6.0).mb(6.0)),
                 )
                 .child(text(format!("tokens · {}", range_text(ui.range))).font(theme::LABEL).color(theme::dim()).mt(10.0)),
         )
-        .child(stat("cost", card.cost_usd.unwrap_or(0.0), format::cost(card.cost_usd), format!("est. cost · {per_m}")))
-        .child(stat("calls", card.calls as f64, format::grouped(card.calls), format!("calls · {} sessions", format::grouped(card.sessions))))
-        .child(stat("avg", avg as f64, format::tokens(avg), format!("a day · {} active days", card.active_days)))
+        .child(stat(
+            "cost",
+            card.cost_usd.unwrap_or(0.0),
+            &|v| format::cost(card.cost_usd.map(|_| v)),
+            format!("est. cost · {per_m}"),
+        ))
+        .child(stat(
+            "calls",
+            card.calls as f64,
+            &|v| format::grouped(v.round() as i64),
+            format!("calls · {} sessions", format::grouped(card.sessions)),
+        ))
+        .child(stat("avg", avg as f64, &|v| format::tokens(v.round() as i64), format!("a day · {} active days", card.active_days)))
         .child(
             row()
                 .key("card/share")
                 .items_center()
                 .gap(12.0)
                 .child(glyphs::share_ring(card.share, color))
-                .child(stat("share", card.share * 100.0, format!("{:.1}%", card.share * 100.0), "of all your tokens".into())),
+                .child(stat("share", card.share * 100.0, &|v| format!("{v:.1}%"), "of all your tokens".into())),
         )
 }
 
@@ -344,12 +361,10 @@ fn mix(card: &ModelCard) -> El {
         })))
 }
 
-/// The project rows in view order: sorted, then filtered by the search.
+/// The project rows in view order: most tokens first, or most recent.
 fn project_order(s: &State) -> Vec<usize> {
     let (Some(ui), Some(card)) = (s.models.card.as_ref(), s.models.card_page()) else { return Vec::new() };
-    let q = s.models.project_search.text.trim().to_lowercase();
-    let mut order: Vec<usize> =
-        (0..card.projects.len()).filter(|&i| q.is_empty() || card.projects[i].project.to_lowercase().contains(&q)).collect();
+    let mut order: Vec<usize> = (0..card.projects.len()).collect();
     if ui.sort == ProjectSort::Recent {
         order.sort_by(|&a, &b| card.projects[b].last_ts.cmp(&card.projects[a].last_ts));
     }
@@ -395,8 +410,7 @@ fn project_row(s: &State, i: usize) -> El {
 
 fn projects(s: &State, ui: &CardUi, card: &ModelCard) -> El {
     let order = project_order(s);
-    let q = s.models.project_search.text.trim();
-    let count = if q.is_empty() { card.projects.len().to_string() } else { format!("{} of {}", order.len(), card.projects.len()) };
+    let count = card.projects.len().to_string();
     let sorts = row().gap(8.0).children([(ProjectSort::Tokens, "by tokens"), (ProjectSort::Recent, "by recent")].map(|(sort, label)| {
         nav_word(format!("card/sort/{label}"), label, ui.sort == sort, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             if let Some(card) = s.models.card.as_mut() {
@@ -406,7 +420,7 @@ fn projects(s: &State, ui: &CardUi, card: &ModelCard) -> El {
     }));
     // Tells the list its keys are unchanged while nothing that orders it moved.
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&card.model, card.range.label(), ui.sort == ProjectSort::Recent, q, card.projects.len()).hash(&mut h);
+    (&card.model, card.range.label(), ui.sort == ProjectSort::Recent, card.projects.len()).hash(&mut h);
     let version = h.finish();
     let rows = col()
         .key("rows")
@@ -442,15 +456,7 @@ fn projects(s: &State, ui: &CardUi, card: &ModelCard) -> El {
                 .justify_between()
                 .mb(14.0)
                 .child(row().gap(8.0).child(heading("projects")).child(text(count).font(theme::MONO_SM).color(theme::figure())))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(20.0)
-                        .child(sorts)
-                        .child(search_field(&s.models.project_search, "find a project", "card/search", |s: &mut State| {
-                            &mut s.models.project_search
-                        })),
-                ),
+                .child(sorts),
         )
         .child(
             row()

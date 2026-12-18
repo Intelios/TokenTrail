@@ -91,15 +91,6 @@ pub fn day_label(date: &str) -> String {
     }
 }
 
-/// "dec 16" for an axis tick.
-pub fn axis_label(date: &str, with_year: bool) -> String {
-    match date.parse::<jiff::civil::Date>() {
-        Ok(d) if with_year => format!("{} {}", MONTHS[d.month() as usize - 1], d.year()),
-        Ok(d) => format!("{} {}", MONTHS[d.month() as usize - 1], d.day()),
-        Err(_) => date.to_string(),
-    }
-}
-
 pub fn weekday_short(i: usize) -> &'static str {
     DAYS[i % 7]
 }

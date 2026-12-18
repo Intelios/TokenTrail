@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::model_card::{model_card, ModelCard};
-use tt_core::pages::models::{models_page, ModelRow, ModelsPage};
+use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 
 use crate::service::{Shared, Status};
@@ -121,31 +121,39 @@ pub struct ModelsUi {
     pub error: Option<String>,
     pub card: Option<CardUi>,
     pub snap: Option<CardSnap>,
-    pub project_search: TextEdit,
     /// Where the list is scrolled to, written by its viewport as it moves, so
     /// coming back from a card puts it where it was.
     pub list_offset: Rc<Cell<f32>>,
-    /// The figures counting to a new measure, if one was just picked.
-    pub count: Option<Count>,
     /// The top-6 bar under the pointer, which shows its exact figure.
     pub share_hover: Option<String>,
     query: Latest<Result<ModelsPage, String>>,
     card_query: Latest<CardResult>,
 }
 
-/// How long a measure switch counts for (TT1's top-6 figures took 1.1 s).
-pub const COUNT_SECS: f64 = 1.1;
+/// A page arriving counts its figures up from zero (TT1's full sweep).
+pub const ARRIVE_SECS: f64 = 0.9;
+/// A measure switch (TT1's top-6 figures took 1.1 s).
+pub const MEASURE_SECS: f64 = 1.1;
+/// A new range.
+pub const CHANGE_SECS: f64 = 0.6;
+/// A sync that moved what is shown (TT1 re-swept in 0.3 s).
+pub const SYNC_SECS: f64 = 0.35;
 
-/// TT1's count: when the measure switches, each figure runs from what it
-/// showed to its new value on an ease-out, in the new measure's format, so
-/// tokens falling to dollars sweep down through the billions. `poll` drives
-/// it a frame at a time and drops it when it lands.
+/// TT1's AnimatedNumber, for every headline figure on screen, by key. A page
+/// that arrives counts each figure up from zero; a change counts each from
+/// what it showed to its new value on the same ease-out, in its own format,
+/// so tokens falling to dollars sweep down through the billions. `poll`
+/// drives it a frame at a time and drops it when it lands.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Count {
+pub struct Counter {
     /// When it began on the window's clock; `poll` sets it on its first frame.
     pub start: Option<f64>,
-    /// Each model's figure as it read when the switch came.
+    pub secs: f64,
+    /// Each figure as it read when the count began.
     pub from: HashMap<String, f64>,
+    /// A page's arrival: a figure missing from `from` counts up from zero
+    /// (otherwise it simply shows its value).
+    pub from_zero: bool,
     /// How far along, eased, 0..=1.
     pub progress: f64,
 }
@@ -161,9 +169,7 @@ impl Default for ModelsUi {
             error: None,
             card: None,
             snap: None,
-            project_search: TextEdit::default(),
             list_offset: Rc::new(Cell::new(0.0)),
-            count: None,
             share_hover: None,
             query: Latest::default(),
             card_query: Latest::default(),
@@ -172,26 +178,6 @@ impl Default for ModelsUi {
 }
 
 impl ModelsUi {
-    /// Switch the measure, counting every figure from what it shows now.
-    pub fn set_measure(&mut self, m: Measure) {
-        if m == self.measure {
-            return;
-        }
-        let from = self.page.as_ref().map(|p| p.rows.iter().map(|r| (r.model.clone(), self.shown(r))).collect());
-        self.measure = m;
-        self.count = from.map(|from| Count { start: None, from, progress: 0.0 });
-    }
-
-    /// A model's figure under the measure as it reads right now: part way
-    /// from its old figure while a switch counts, its value otherwise.
-    pub fn shown(&self, r: &ModelRow) -> f64 {
-        let to = crate::pages::models::value(r, self.measure);
-        match self.count.as_ref().and_then(|c| c.from.get(&r.model)) {
-            Some(&from) => from + (to - from) * self.count.as_ref().map_or(1.0, |c| c.progress),
-            None => to,
-        }
-    }
-
     /// The open card's snapshot, if one has landed for its model. A range
     /// switch keeps the previous range's numbers up until the new ones land.
     pub fn card_page(&self) -> Option<&ModelCard> {
@@ -229,6 +215,11 @@ pub struct State {
     pub status: Status,
     pub error: Option<String>,
     pub models: ModelsUi,
+    /// The figures counting, if a page just arrived or its numbers moved.
+    pub counter: Option<Counter>,
+    /// The system's Reduce Motion, as the last view saw it: figures then
+    /// show their values at once.
+    pub reduce_motion: Cell<bool>,
     overview_query: Latest<Result<OverviewPage, String>>,
 }
 
@@ -244,8 +235,64 @@ impl State {
             status: Status::Opening,
             error: None,
             models: ModelsUi::default(),
+            counter: None,
+            reduce_motion: Cell::new(false),
             overview_query: Latest::default(),
         }
+    }
+
+    /// A figure as it reads right now: part way through a count, its value
+    /// otherwise.
+    pub fn counted(&self, key: &str, to: f64) -> f64 {
+        let Some(c) = self.counter.as_ref().filter(|_| !self.reduce_motion.get()) else { return to };
+        let from = match c.from.get(key) {
+            Some(&f) => f,
+            None if c.from_zero => 0.0,
+            None => return to,
+        };
+        from + (to - from) * c.progress
+    }
+
+    /// The figures on screen, by key, as they read right now.
+    pub fn figures(&self) -> HashMap<String, f64> {
+        self.raw_figures().into_iter().map(|(k, v)| (k.clone(), self.counted(&k, v))).collect()
+    }
+
+    /// The figures on screen, by key, at their values.
+    fn raw_figures(&self) -> Vec<(String, f64)> {
+        match (self.page, self.models.card.as_ref()) {
+            (Page::Overview, _) => self.overview.as_deref().map(crate::pages::overview::figures).unwrap_or_default(),
+            (Page::Models, None) => {
+                self.models.page.as_deref().map(|p| crate::pages::models::figures(p, self.models.measure)).unwrap_or_default()
+            }
+            (Page::Models, Some(_)) => self.models.card_page().map(crate::pages::model_card::figures).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A page arriving: its figures count up from zero.
+    fn arrive(&mut self) {
+        self.counter = Some(Counter { start: None, secs: ARRIVE_SECS, from: HashMap::new(), from_zero: true, progress: 0.0 });
+    }
+
+    /// Whether the page now on screen has its numbers to show.
+    fn has_figures(&self) -> bool {
+        match (self.page, self.models.card.as_ref()) {
+            (Page::Overview, _) => self.overview.is_some(),
+            (Page::Models, None) => self.models.page.is_some(),
+            (Page::Models, Some(_)) => self.models.card_page().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Switch the Models measure, counting every figure from what it shows.
+    pub fn set_measure(&mut self, m: Measure) {
+        if m == self.models.measure {
+            return;
+        }
+        let from = self.figures();
+        self.models.measure = m;
+        self.counter = Some(Counter { start: None, secs: MEASURE_SECS, from, from_zero: false, progress: 0.0 });
     }
 
     pub fn set_waker(&mut self, waker: rune::Waker) {
@@ -266,15 +313,24 @@ impl State {
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
         if page == Page::Models && self.page == Page::Models && self.models.card.is_some() {
             self.close_card(tx);
+            return;
+        }
+        if page == self.page {
+            return;
         }
         self.page = page;
+        // A page whose numbers are already here counts them in now; one still
+        // waiting counts them in when they land (`poll`).
+        self.counter = None;
+        if self.has_figures() {
+            self.arrive();
+        }
     }
 
     /// Open `model`'s card at the list's range, from anywhere in the app.
     pub fn open_card(&mut self, model: String) {
         let range = self.models.range;
         self.page = Page::Models;
-        self.models.project_search = TextEdit::default();
         self.models.card = Some(CardUi {
             model,
             range,
@@ -283,6 +339,10 @@ impl State {
             hover: None,
             sort: ProjectSort::Tokens,
         });
+        self.counter = None;
+        if self.has_figures() {
+            self.arrive();
+        }
     }
 
     /// Back to the list, as it was left: scrolled to the same place, with its
@@ -290,6 +350,8 @@ impl State {
     pub fn close_card(&mut self, tx: &mut Tx) {
         if self.models.card.take().is_some() {
             tx.scroll_to_instant("page/models", 0.0, self.models.list_offset.get());
+            // The list is simply there again, as it was left: nothing counts.
+            self.counter = None;
         }
     }
 }
@@ -360,7 +422,7 @@ pub fn land(s: &mut State, result: Result<OverviewPage, String>) -> bool {
             if s.overview.as_deref() == Some(&page) {
                 return false;
             }
-            if s.hover.is_some_and(|h| h >= page.days.len()) {
+            if s.hover.is_some_and(|h| h >= page.columns().len()) {
                 s.hover = None;
             }
             s.overview = Some(Arc::new(page));
@@ -377,19 +439,43 @@ pub fn land(s: &mut State, result: Result<OverviewPage, String>) -> bool {
     }
 }
 
+/// After a snapshot for the page on screen lands: its figures count in from
+/// zero if the page just got them, else from `from` (what they showed) on a
+/// new range's pace or a sync's.
+pub fn settle_count(s: &mut State, shown: bool, first: bool, answers: bool, from: Option<HashMap<String, f64>>) {
+    if !shown {
+        return;
+    }
+    if first {
+        s.arrive();
+    } else if let Some(from) = from {
+        // A sync that moved nothing counted leaves a running count alone.
+        if s.counter.is_none() && s.raw_figures().iter().all(|(k, v)| from.get(k) == Some(v)) {
+            return;
+        }
+        let secs = if answers { CHANGE_SECS } else { SYNC_SECS };
+        s.counter = Some(Counter { start: None, secs, from, from_zero: false, progress: 0.0 });
+    }
+}
+
 /// Runs at the start of every frame the app is woken for. Returns true only
 /// when something on screen changed: an identical snapshot after a sync that
 /// re-read the same files changes nothing and draws nothing.
 pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
-    // A measure switch counting: a frame at a time until it lands, then
-    // nothing more, so the window rests again.
-    if let Some(c) = s.models.count.as_mut() {
+    // Figures counting: a frame at a time until they land, then nothing
+    // more, so the window rests again. Under Reduce Motion they show their
+    // values at once.
+    if s.reduce_motion.get() && s.counter.take().is_some() {
+        changed = true;
+    }
+    if let Some(c) = s.counter.as_mut() {
         let start = *c.start.get_or_insert(t);
-        let x = ((t - start) / COUNT_SECS).clamp(0.0, 1.0);
-        if x >= 1.0 {
-            s.models.count = None;
+        let x = ((t - start) / c.secs).clamp(0.0, 1.0);
+        // A frame due at the end is the end, whatever the clock's rounding.
+        if x >= 1.0 - 1e-9 {
+            s.counter = None;
         } else {
             c.progress = 1.0 - (1.0 - x).powi(3);
             tx.wake_at(t + 1.0 / 120.0);
@@ -401,30 +487,45 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // the user (a page's first, a new range, a card just opened) arrives here
     // a moment after the click, so it asks for its motion back: sections rise,
     // bars grow, springs run. A sync's refresh still lands quietly.
+    //
+    // Its figures count: up from zero when the page arrives with it, from
+    // what they showed on a new range or a sync.
     if let Some(result) = s.overview_query.take() {
+        let shown = s.page == Page::Overview;
+        let first = s.overview.is_none();
         let answers = s.overview.as_ref().map(|p| p.range) != Some(s.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
         if land(s, result) {
             changed = true;
+            settle_count(s, shown, first, answers, from);
             if answers {
                 tx.animated();
             }
         }
     }
     if let Some(result) = s.models.query.take() {
+        let shown = s.page == Page::Models && s.models.card.is_none();
+        let first = s.models.page.is_none();
         let answers = s.models.page.as_ref().map(|p| p.range) != Some(s.models.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
         if land_models(s, result) {
             changed = true;
+            settle_count(s, shown, first, answers, from);
             if answers {
                 tx.animated();
             }
         }
     }
     if let Some(result) = s.models.card_query.take() {
-        let answers = s.models.card.as_ref().is_some_and(|ui| {
-            s.models.snap.as_ref().is_none_or(|snap| snap.model != ui.model || snap.range != ui.range || snap.card.is_none())
-        });
+        let shown = s.page == Page::Models && s.models.card.as_ref().is_some_and(|ui| ui.model == result.0);
+        let (first, answers) = match (s.models.card.as_ref(), s.models.snap.as_ref()) {
+            (Some(ui), Some(snap)) if snap.model == ui.model && snap.card.is_some() => (false, snap.range != ui.range),
+            _ => (true, true),
+        };
+        let from = if shown && !first { Some(s.figures()) } else { None };
         if land_card(s, result) {
             changed = true;
+            settle_count(s, shown, first, answers, from);
             if answers {
                 tx.animated();
             }
