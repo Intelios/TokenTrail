@@ -11,23 +11,24 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use rune::{Align, Color, Edge, El, Spring, Transition, col, el, text};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use rune::{Align, Anim, Color, Edge, El, Transition, col, el, text};
 use tt_core::pages::Column;
 
 use crate::format;
+use crate::motion;
 use crate::state::State;
 use crate::theme;
 
 /// The width the charts' canvases draw in; layouts work in fractions of it.
 pub const VW: f32 = 1000.0;
-pub const HOVER_SPRING: Spring = Spring::new(0.18, 0.0);
 /// A folded run is a little wider than a day, so its label has room.
 const QUIET_W: f32 = 1.5;
 /// TT1's columns: bars fill 72 % of their slot, never wider than 40 pt.
 const BAR_FILL: f32 = 0.72;
 const BAR_MAX: f32 = 40.0;
-/// The rise: 8 ms a bar, the whole sweep never longer than this.
-const SWEEP: f32 = 0.45;
 
 /// Where each column sits, as fractions of the plot's width.
 pub struct Geometry {
@@ -147,68 +148,87 @@ fn tick(v: f64) -> String {
     }
 }
 
-/// How the bars glow: in one colour, or each column in its biggest part's.
-pub enum Glow {
-    One(Color),
-    ByColumn,
-}
+/// A column's parts: each value with its colour, bottom first.
+type Parts = Vec<(f64, Color)>;
 
 /// The bars: each day column's parts stacked from the baseline (first part
-/// lowest), solid, in a slot centred in its column. They rise in from the
+/// lowest), solid, in a slot centred in its column. They grow in from the
 /// left, out of a baseline that clips them, when they first show.
-#[allow(clippy::too_many_arguments)]
-pub fn bars(
-    key: &str,
-    geo: &Geometry,
-    h: f32,
-    scale: &Scale,
-    dates: &[String],
-    stack: &dyn Fn(usize) -> Vec<(f64, Color)>,
-    lit: Option<usize>,
-    glow: Glow,
-) -> El {
-    let spread = (geo.cols.len() as f32 * 0.008).min(SWEEP);
-    let mut layer = el().key(format!("{key}/bars")).absolute(0.0, 0.0).w_full().h(h).clip_y();
-    for (k, c) in geo.cols.iter().enumerate() {
-        let Column::Day(i) = *c else { continue };
-        let parts: Vec<(f64, Color)> = stack(i).into_iter().filter(|(v, _)| *v > 0.0).collect();
-        let total: f64 = parts.iter().map(|(v, _)| v).sum();
-        if total <= 0.0 {
-            continue;
+///
+/// Built once per data (`rune::memo`): hovering never rebuilds them, the
+/// hovered column lights up through `lit`. Columns glow in their biggest
+/// part's colour, one glow per colour rather than one per column, so a
+/// year of days costs a handful of blur passes, not hundreds.
+pub fn bars(key: &str, geo: &Geometry, h: f32, scale: &Scale, dates: &[String], stack: &dyn Fn(usize) -> Vec<(f64, Color)>) -> El {
+    // (column, day, its parts) for every day column.
+    let cols: Vec<(usize, usize, Parts)> = geo
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| if let Column::Day(i) = *c { Some((k, i, stack(i))) } else { None })
+        .collect();
+    let mut version = DefaultHasher::new();
+    (h.to_bits(), scale.top.to_bits(), geo.cols.len()).hash(&mut version);
+    for (k, i, parts) in &cols {
+        (k, &dates[*i], geo.x[*k].to_bits(), geo.w[*k].to_bits()).hash(&mut version);
+        for (v, c) in parts {
+            (v.to_bits(), [c.r, c.g, c.b, c.a].map(f32::to_bits)).hash(&mut version);
         }
-        let bar_h = (h - scale.y(total, h)).max(2.0);
-        let on = lit == Some(k);
-        let r = 2.5;
-        let mut bar = col()
-            .key(format!("{key}/bar/{}", dates[i]))
-            .w_frac(BAR_FILL)
-            .max_w(BAR_MAX)
-            .min_w(1.0)
-            .h(bar_h)
-            .corners([r, r, 0.0, 0.0])
-            .clip_corners([r, r, 0.0, 0.0]);
-        for (v, color) in parts.iter().rev() {
-            bar = bar.child(el().w_full().h(bar_h * (*v / total) as f32).fill(if on { color.mix(Color::WHITE, 0.28) } else { *color }));
+    }
+    rune::memo(format!("{key}/bars"), version.finish(), || {
+        let spread = (geo.cols.len() as f32 * 0.008).min(motion::GROW_SPREAD);
+        // Columns by the part they glow in: its biggest.
+        let mut groups: Vec<(usize, Color, El)> = Vec::new();
+        for (k, i, parts) in cols {
+            let Some((lead, &(_, glow))) = parts.iter().enumerate().max_by(|a, b| a.1.0.total_cmp(&b.1.0)) else { continue };
+            let parts: Vec<(f64, Color)> = parts.into_iter().filter(|(v, _)| *v > 0.0).collect();
+            let total: f64 = parts.iter().map(|(v, _)| v).sum();
+            if total <= 0.0 {
+                continue;
+            }
+            let bar_h = (h - scale.y(total, h)).max(2.0);
+            let mut bar = bar_shape(bar_h).key(format!("{key}/bar/{}", dates[i]));
+            for (v, color) in parts.iter().rev() {
+                bar = bar.child(el().w_full().h(bar_h * (*v / total) as f32).fill(*color));
+            }
+            let slot = slot(geo, k, h)
+                .key(format!("{key}/slot/{}", dates[i]))
+                .child(
+                    bar.transition(Transition::move_edge(Edge::Bottom))
+                        .transition_motion(motion::GROW, Anim::INSTANT)
+                        .enter_delay(spread * k as f32 / geo.cols.len() as f32),
+                );
+            match groups.iter_mut().find(|g| g.0 == lead) {
+                Some(g) => g.2 = std::mem::replace(&mut g.2, el()).child(slot),
+                None => groups.push((lead, glow, el().key(format!("{key}/bars/{lead}")).absolute(0.0, 0.0).w_full().h(h).clip_y().child(slot))),
+            }
         }
-        let mut slot = col()
-            .key(format!("{key}/slot/{}", dates[i]))
-            .absolute_frac(geo.x[k], 0.0)
-            .w_frac(geo.w[k])
+        el().absolute(0.0, 0.0)
+            .w_full()
             .h(h)
-            .justify_end()
-            .items_center()
-            .child(bar.transition(Transition::move_edge(Edge::Bottom)).enter_delay(spread * k as f32 / geo.cols.len() as f32));
-        if let Glow::ByColumn = glow
-            && let Some((_, c)) = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0))
-        {
-            slot = slot.drop_shadow(0.0, 0.0, 7.0, c.alpha(0.4));
-        }
-        layer = layer.child(slot);
-    }
-    match glow {
-        Glow::One(c) => theme::glow(layer, c.alpha(0.4), 7.0),
-        Glow::ByColumn => layer,
-    }
+            .children(groups.into_iter().map(|(_, glow, layer)| theme::glow(layer, glow.alpha(0.4), 7.0)))
+    })
+}
+
+/// A column's full-height slot, its bar standing at the foot.
+fn slot(geo: &Geometry, k: usize, h: f32) -> El {
+    col().absolute_frac(geo.x[k], 0.0).w_frac(geo.w[k]).h(h).justify_end().items_center()
+}
+
+/// TT1's bar: 72 % of its slot, never wider than 40 pt, its top rounded.
+fn bar_shape(h: f32) -> El {
+    let r = 2.5;
+    col().w_frac(BAR_FILL).max_w(BAR_MAX).min_w(1.0).h(h).corners([r, r, 0.0, 0.0]).clip_corners([r, r, 0.0, 0.0])
+}
+
+/// The hovered column lit: a pale sheen over its bar, gliding with the band
+/// from one column to the next.
+pub fn lit(key: &str, geo: &Geometry, h: f32, scale: &Scale, total: f64, k: usize) -> El {
+    let bar_h = if total > 0.0 { (h - scale.y(total, h)).max(2.0) } else { 0.0 };
+    slot(geo, k, h)
+        .key(format!("{key}/lit"))
+        .frame_motion(motion::GLIDE)
+        .child(bar_shape(bar_h).fill(Color::WHITE.alpha(0.26)).frame_motion(motion::GLIDE))
 }
 
 /// About how wide a plot is, in points, for deciding what fits in it.
@@ -261,7 +281,7 @@ pub fn band(key: &str, geo: &Geometry, h: f32, k: usize) -> El {
         .h(h)
         .radius(6.0)
         .linear_gradient(PI, [(0.0, Color::WHITE.alpha(0.0)), (0.35, Color::WHITE.alpha(0.05)), (1.0, Color::WHITE.alpha(0.07))])
-        .motion(HOVER_SPRING)
+        .frame_motion(motion::GLIDE)
 }
 
 /// The layer that reads which column is under the pointer and hands it to
@@ -287,7 +307,8 @@ pub fn pointer(key: &str, geo: &Geometry, h: f32, set: fn(&mut State, Option<usi
         })
 }
 
-/// The frosted box a tooltip sits in.
+/// The frosted box a tooltip sits in. It fades in, then follows the pointer
+/// with no lag: what it says and where it sits change at once.
 pub fn tip(key: &str, w: f32) -> El {
     col()
         .key(format!("{key}/tip"))
@@ -298,7 +319,9 @@ pub fn tip(key: &str, w: f32) -> El {
         .fill(Color::srgba(0x0e0e0ed1))
         .backdrop_blur(14.0)
         .drop_shadow(0.0, 0.0, 44.0, Color::BLACK.alpha(0.9))
-        .motion(HOVER_SPRING)
+        .instant_changes()
+        .transition(Transition::opacity())
+        .transition_motion(motion::TIP_IN, Anim::INSTANT)
 }
 
 /// A tooltip beside column `k`, on whichever side has room.

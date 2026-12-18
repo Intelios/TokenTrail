@@ -130,12 +130,14 @@ pub struct ModelsUi {
     card_query: Latest<CardResult>,
 }
 
-/// A page arriving counts its figures up from zero (TT1's full sweep).
-pub const ARRIVE_SECS: f64 = 0.9;
-/// A measure switch (TT1's top-6 figures took 1.1 s).
+/// A page arriving counts its figures up from zero (TT1 took 0.9 s; with
+/// the page itself in place in 0.3 s, that tail lingered).
+pub const ARRIVE_SECS: f64 = 0.75;
+/// A measure switch (TT1's top-6 figures took 1.1 s: the sweep from
+/// billions down to dollars is the point).
 pub const MEASURE_SECS: f64 = 1.1;
 /// A new range.
-pub const CHANGE_SECS: f64 = 0.6;
+pub const CHANGE_SECS: f64 = 0.5;
 /// A sync that moved what is shown (TT1 re-swept in 0.3 s).
 pub const SYNC_SECS: f64 = 0.35;
 

@@ -4,6 +4,7 @@
 
 mod fixture;
 mod format;
+mod motion;
 mod pages;
 mod service;
 mod shell;

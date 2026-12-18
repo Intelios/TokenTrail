@@ -10,7 +10,7 @@ use tt_core::pages::overview::Range;
 use crate::format;
 use crate::state::State;
 use crate::theme;
-use crate::widgets::columns::{self, Geometry, Glow, Scale, VW};
+use crate::widgets::columns::{self, Geometry, Scale, VW};
 
 const H: f32 = 250.0;
 
@@ -75,7 +75,11 @@ pub fn view(card: &ModelCard, color: Color, text_color: Color, layers: Layers, h
         plot = plot.child(columns::band("daily", &geo, H, k));
     }
     plot = plot.children(columns::quiet("daily", &geo, H, &dates));
-    plot = plot.child(columns::bars("daily", &geo, H, &scale, &dates, &|i| vec![(pts[i], color)], hover, Glow::One(color)));
+    plot = plot.child(columns::bars("daily", &geo, H, &scale, &dates, &|i| vec![(pts[i], color)]));
+    if let Some(k) = hover {
+        let total = if let Column::Day(i) = geo.cols[k] { pts[i] } else { 0.0 };
+        plot = plot.child(columns::lit("daily", &geo, H, &scale, total, k));
+    }
 
     let layer = |key: &str, shape: Shape| canvas(shape.view_box(VW, H)).key(format!("daily/{key}")).absolute(0.0, 0.0).w_full().h(H);
     if layers.rolling {

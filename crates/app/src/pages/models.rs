@@ -279,21 +279,20 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
         .child(col().items_end().gap(4.0).child(ranges).child(measures))
 }
 
-/// The table's columns: rank, model, harnesses, 90d trend, then the figures
-/// (tokens, calls, avg/day, est. cost) together at the right. The figures and
-/// harnesses are as wide as their content; the model's name and the trend
-/// share what is left, the trend most of it, so a wide window draws a longer
-/// line instead of opening gaps between columns.
+/// The table's columns: rank, model, harnesses, tokens, 90d trend, calls,
+/// avg/day, est. cost. Each has the width its content needs and a share of
+/// what is left, so a wide window spaces every column a little further apart
+/// instead of opening one blank stretch.
 fn columns() -> [GridTrack; 8] {
     [
         GridTrack::fixed(50.0),
-        GridTrack::new(190.0, 0.6),
-        GridTrack::fixed(262.0),
-        GridTrack::new(150.0, 2.0),
-        GridTrack::fixed(96.0),
-        GridTrack::fixed(80.0),
-        GridTrack::fixed(84.0),
-        GridTrack::fixed(100.0),
+        GridTrack::new(190.0, 1.0),
+        GridTrack::new(268.0, 0.8),
+        GridTrack::new(92.0, 0.45),
+        GridTrack::new(220.0, 0.35),
+        GridTrack::new(76.0, 0.4),
+        GridTrack::new(80.0, 0.4),
+        GridTrack::new(96.0, 0.45),
     ]
 }
 
@@ -338,8 +337,8 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
         .child(heading("#", None, Align::Start))
         .child(heading("model", None, Align::Start))
         .child(heading("harnesses", None, Align::Start))
-        .child(heading("90d trend", None, Align::Start))
         .child(heading("tokens", Some(Measure::Tokens), Align::End))
+        .child(heading("90d trend", None, Align::Start).pl(24.0))
         .child(heading("calls", Some(Measure::Calls), Align::End))
         .child(heading("avg / day", None, Align::End))
         .child(heading("est. cost", Some(Measure::Cost), Align::End));
@@ -408,8 +407,8 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
             text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(theme::family_text(family, frank)).truncate(),
         ))
         .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))
-        .child(cell().pr(28.0).child(sparkline::view(&r.trend, color)))
         .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens)))
+        .child(cell().pl(24.0).child(sparkline::view(&r.trend, color)))
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
         .child(cell().child(figure(format::cost(r.cost_usd), m == Measure::Cost)))

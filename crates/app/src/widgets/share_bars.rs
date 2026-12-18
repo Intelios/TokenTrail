@@ -2,8 +2,9 @@
 //! leader), a glowing bar of its share of the leader, the figure and its share
 //! of the whole.
 
-use rune::{Align, Color, Cursor, El, col, el, row, text};
+use rune::{Align, Anim, Color, Cursor, El, Transition, col, el, row, text};
 
+use crate::motion;
 use crate::state::State;
 use crate::theme;
 use crate::widgets::glyphs;
@@ -52,6 +53,8 @@ pub fn view(bars: &[Bar], total: f64, tints: &Tints, hover: Option<&str>) -> El 
                     .mt(-34.0)
                     .w(150.0)
                     .center()
+                    .transition(Transition::opacity())
+                    .transition_motion(motion::TIP_IN, Anim::INSTANT)
                     .child(
                         text(b.exact.clone())
                             .font(theme::MONO_SM)

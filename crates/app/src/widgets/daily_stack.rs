@@ -1,7 +1,8 @@
 //! The Overview's daily tokens, as TT1 drew them: a column a day with every
 //! harness stacked in its brand colour (the biggest lowest), quiet runs
 //! folded, in the void's glow (`widgets/columns.rs`). Hovering a column opens
-//! its day, harness by harness.
+//! its day, harness by harness, in TT1's short figures ("211M", "4.2M"):
+//! across ten harnesses the decimals were noise.
 
 use rune::{Align, Color, El, col, el, row, text};
 use tt_core::pages::Column;
@@ -11,7 +12,7 @@ use crate::format;
 use crate::shell::dot;
 use crate::state::State;
 use crate::theme;
-use crate::widgets::columns::{self, Geometry, Glow, Scale};
+use crate::widgets::columns::{self, Geometry, Scale};
 
 const H: f32 = 260.0;
 
@@ -47,9 +48,10 @@ pub fn view(page: &OverviewPage, hover: Option<usize>) -> El {
     }
     plot = plot
         .children(columns::quiet("chart", &geo, H, &dates))
-        .child(columns::bars("chart", &geo, H, &scale, &dates, &stack, hover, Glow::ByColumn));
+        .child(columns::bars("chart", &geo, H, &scale, &dates, &stack));
     if let Some(k) = hover {
-        plot = plot.child(tooltip(page, &geo, k, &colors));
+        let total = if let Column::Day(i) = geo.cols[k] { page.days[i].total as f64 } else { 0.0 };
+        plot = plot.child(columns::lit("chart", &geo, H, &scale, total, k)).child(tooltip(page, &geo, k, &colors));
     }
     plot = plot.child(columns::pointer("chart", &geo, H, set_hover));
 
@@ -88,12 +90,15 @@ fn tooltip(page: &OverviewPage, geo: &Geometry, k: usize, colors: &[Color]) -> E
                         .gap(10.0)
                         .child(theme::glow(dot(6.0, colors[j]), colors[j], 8.0))
                         .child(text(theme::source_label(&src.source)).font(theme::LABEL).color(theme::soft()).grow(1.0))
-                        .child(text(format::tokens_exact(v)).font(theme::MONO_SM).color(theme::text())),
+                        .child(text(format::tokens(v)).font(theme::MONO_SM).color(theme::text())),
                 );
             }
-            tip.child(text(format::day_label(&day.date)).font(theme::LABEL).color(theme::dim()))
-                .child(text(format::tokens_exact(day.total)).font(theme::TIP_NUM).color(theme::bright()).mt(6.0).mb(12.0))
-                .child(rows)
+            let tip = tip.child(text(format::day_label(&day.date)).font(theme::LABEL).color(theme::dim()));
+            if day.total > 0 {
+                tip.child(text(format::tokens(day.total)).font(theme::TIP_NUM).color(theme::bright()).mt(6.0).mb(12.0)).child(rows)
+            } else {
+                tip.child(text("no usage").font(theme::SMALL_STAT).color(theme::bright()).mt(5.0))
+            }
         }
     };
     columns::place(tip, geo, k, W)

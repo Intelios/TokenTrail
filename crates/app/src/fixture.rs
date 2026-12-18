@@ -4,7 +4,7 @@
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
 use tt_core::pages::model_card::{model_card, CardDay, CardHarness, CardProject, ModelCard};
-use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage};
+use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
 use tt_core::pages::overview::{overview_page, Busiest, DayPoint, ModelShare, OverviewPage, Range, SourceShare};
 use tt_core::store::Store;
 use tt_core::tt1_import;
@@ -179,10 +179,13 @@ pub fn models(range: Range) -> ModelsPage {
             let calls = (tokens / (9_000 + ((i * 3_457) % 31_000) as i64)).max(1);
             let rate = [15.0, 4.0, 9.0, 1.2, 0.6, 0.3, 2.5, 3.0][i % 8];
             let cost = (i % 11 != 10).then(|| tokens as f64 / 1e6 * rate * 0.18);
-            let mut trend = [0i64; 13];
-            for (w, t) in trend.iter_mut().enumerate() {
-                let phase = (w as f64 * 0.7 + i as f64).sin() * 0.45 + 0.6 + w as f64 * 0.02 * ((i % 3) as f64 - 1.0);
-                *t = ((tokens as f64 / 30.0) * phase.max(0.02)) as i64;
+            // A rhythm a model might have: busy stretches and quiet ones,
+            // some models long gone quiet.
+            let mut trend = [0i64; TREND_DAYS];
+            for (d, t) in trend.iter_mut().enumerate() {
+                let wave = (d as f64 * 0.21 + i as f64).sin() + (d as f64 * 0.83 + i as f64 * 1.7).sin() * 0.6;
+                let quiet = i % 4 == 3 && d < 60 || i % 9 == 8 && d > 40 || (d * 7 + i) % 11 == 0;
+                *t = if wave < -0.2 || quiet { 0 } else { ((tokens as f64 / 200.0) * (wave + 0.3)) as i64 };
             }
             let model = fixture_name(i);
             ModelRow {

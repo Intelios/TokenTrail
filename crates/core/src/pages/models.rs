@@ -13,8 +13,8 @@ use crate::pages::overview::Range;
 use crate::pages::{days_between, utc_date};
 use crate::store::Store;
 
-/// Weekly points in a row's trend: the last 91 days, oldest week first.
-pub const TREND_WEEKS: usize = 13;
+/// Days in a row's trend: the last 90, today included, oldest first.
+pub const TREND_DAYS: usize = 90;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelsPage {
@@ -42,8 +42,9 @@ pub struct ModelRow {
     pub active_days: i64,
     /// Tokens per harness in the range, most first.
     pub harnesses: Vec<(String, i64)>,
-    /// Tokens per week over the last 91 days (whatever the range), oldest first.
-    pub trend: [i64; TREND_WEEKS],
+    /// Tokens per UTC day over the last 90 (whatever the range), oldest
+    /// first, today last.
+    pub trend: [i64; TREND_DAYS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,16 +105,15 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
         }
     }
 
-    // Weekly trend: week 12 ends today, week 0 starts 90 days back.
+    // The daily trend: the last slot is today, the first 89 days back.
     let today = utc_date(aggregate::now_ms());
-    let mut trends: HashMap<String, [i64; TREND_WEEKS]> = HashMap::new();
-    for row in aggregate::daily_by_model(store, 91)? {
+    let mut trends: HashMap<String, [i64; TREND_DAYS]> = HashMap::new();
+    for row in aggregate::daily_by_model(store, TREND_DAYS as i64 + 1)? {
         let Some(back) = days_between(&row.date, &today) else { continue };
-        if !(0..TREND_WEEKS as i64 * 7).contains(&back) {
+        if !(0..TREND_DAYS as i64).contains(&back) {
             continue;
         }
-        let week = TREND_WEEKS - 1 - (back / 7) as usize;
-        trends.entry(row.model).or_insert([0; TREND_WEEKS])[week] += row.tokens;
+        trends.entry(row.model).or_insert([0; TREND_DAYS])[TREND_DAYS - 1 - back as usize] += row.tokens;
     }
 
     let mut page = ModelsPage {
@@ -134,7 +134,7 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
         page.rows.push(ModelRow {
             family: families::family_for(&s.model),
             harnesses: harnesses.remove(&s.model).unwrap_or_default(),
-            trend: trends.remove(&s.model).unwrap_or([0; TREND_WEEKS]),
+            trend: trends.remove(&s.model).unwrap_or([0; TREND_DAYS]),
             model: s.model,
             tokens: s.tokens,
             calls: s.events,
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_carry_harness_shares_and_a_weekly_trend() {
+    fn rows_carry_harness_shares_and_a_daily_trend() {
         let store = store();
         let page = models_page(&store, Range::All).unwrap();
         let names: Vec<&str> = page.rows.iter().map(|r| r.model.as_str()).collect();
@@ -267,10 +267,12 @@ mod tests {
         assert_eq!(opus.tokens, 1100);
         assert_eq!(opus.harnesses, [("claude_code".to_string(), 800), ("opencode".to_string(), 300)]);
         assert_eq!(opus.harnesses.iter().map(|h| h.1).sum::<i64>(), opus.tokens);
-        // The trend covers the last 91 days only: the 40-day-old call is in an
-        // early week, and gpt-5's 200-day-old call is in none.
+        // The trend covers the last 90 days only, a slot a day: yesterday's
+        // calls are second from the end, the 40-day-old one 41 from it, and
+        // gpt-5's 200-day-old call is in none.
         assert_eq!(opus.trend.iter().sum::<i64>(), 1100);
-        assert_eq!(opus.trend[TREND_WEEKS - 1], 1000);
+        assert_eq!((opus.trend[TREND_DAYS - 2], opus.trend[TREND_DAYS - 3], opus.trend[TREND_DAYS - 41]), (700, 300, 100));
+        assert_eq!(opus.trend[TREND_DAYS - 1], 0, "nothing today");
         assert_eq!(page.rows[1].trend.iter().sum::<i64>(), 400);
         assert_eq!((page.tokens, page.calls), (1550, 5));
         assert_eq!(page.rows[0].family, "Claude");

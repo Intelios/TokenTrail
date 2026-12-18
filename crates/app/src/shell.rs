@@ -3,15 +3,13 @@
 
 use std::f32::consts::PI;
 
-use rune::{Color, Cursor, Cx, El, Spring, SpringPair, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{Anim, Color, Cursor, Cx, El, TextStyle, Transition, Tx, col, el, row, text};
 
 use crate::format;
+use crate::motion;
 use crate::service::Status;
 use crate::state::{Page, State};
 use crate::theme::{self, GUTTER};
-
-/// The nav bar's travel: quick, no overshoot.
-pub const NAV_SPRING: Spring = Spring::new(0.45, 0.0);
 
 /// A figure that counts where it stands (`State::counted`): its settled
 /// value, drawn invisibly, holds the width, and the count is drawn over it
@@ -23,13 +21,14 @@ pub fn figure(key: impl Into<String>, shown: String, settled: String, font: Text
         .child(text(shown).font(font).color(color).absolute(0.0, 0.0))
 }
 
-/// How a page's sections arrive: TT1's rise, 10 pt up out of nothing on a
-/// half-second ease, each 60 ms after the one above. They leave at once, so
-/// a page switch answers the click in its own frame.
+/// How a page's sections arrive: TT1's rise, 10 pt up out of nothing on its
+/// ease-out (`motion::RISE`), each a moment after the one above. They leave
+/// at once, so a page switch answers the click in its own frame.
 pub fn rise(el: El, k: usize) -> El {
     let enter = Transition::offset(0.0, 10.0).combined(Transition::opacity());
-    el.transition(Transition::asymmetric(enter, Transition::identity()).springs(SpringPair::new(Spring::new(0.5, 0.0), Spring::NONE)))
-        .enter_delay(k as f32 * 0.06)
+    el.transition(Transition::asymmetric(enter, Transition::identity()))
+        .transition_motion(motion::RISE, Anim::INSTANT)
+        .enter_delay(k as f32 * motion::RISE_STAGGER)
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
@@ -149,7 +148,9 @@ pub fn nav_word(
         )
         .drop_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.55))
         .opacity(if on { 1.0 } else { 0.0 })
-        .scale(if on { 1.0 } else { 0.2 });
+        .scale(if on { 1.0 } else { 0.2 })
+        .opacity_motion(motion::NAV)
+        .scale_motion(motion::NAV);
     col()
         .key(key)
         .px(pad)
@@ -157,7 +158,7 @@ pub fn nav_word(
         .gap(if small { 8.0 } else { 14.0 })
         .items_center()
         .cursor(Cursor::Pointer)
-        .motion(NAV_SPRING)
+        .motion(motion::NAV_COLOR)
         .role("tab")
         .label(label.to_string())
         .on_press(pick)
