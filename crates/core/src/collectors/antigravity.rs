@@ -1,8 +1,8 @@
-use crate::collectors::mtime_ns;
+use crate::collectors::{format_behind, mtime_ns, reread_once};
 use crate::models::{Source, UsageEvent};
-use crate::store::{open_readonly, Store};
-use std::collections::HashMap;
-use std::path::Path;
+use crate::store::{open_readonly, Batch, Store};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Google Antigravity stores one SQLite DB per conversation under
 /// ~/.gemini/antigravity/conversations/<uuid>.db. LLM calls live in the
@@ -15,8 +15,18 @@ use std::path::Path;
 ///     19: model id string (e.g. "gemini-3.7-flash")
 /// `output_total` is thinking + response_output; thinking bills at the output
 /// rate, so stored output_tokens is output_total whole and thinking stays the
-/// informational reasoning subset inside it. Rows are append-only with a contiguous `idx`,
-/// so a per-file watermark on idx keeps re-ingestion cheap and idempotent.
+/// informational reasoning subset inside it.
+///
+/// A call is identified by its request id (`uuid:<request id>`), never by its
+/// row: rewinding a conversation makes Antigravity rewrite `gen_metadata` from
+/// the rewind point, so a row number can come to name a different call. A call
+/// a rewind replaced was still sent and billed, so it stays in the history and
+/// the calls that replaced it are added beside it. Rows with no request id
+/// (early builds) fall back to `uuid:<idx>`.
+///
+/// When a conversation's file or WAL changes, every row is read again and the
+/// calls not yet stored are added. Stored calls are left exactly as they are:
+/// a row dated by the fallback below would otherwise move to each new mtime.
 ///
 /// Antigravity builds from Aug 2026 dropped the absolute timestamp (timing
 /// field 4) and now record only internal counters there. Wall-clock times
@@ -28,95 +38,99 @@ use std::path::Path;
 /// Sub-trajectories (agent tasks) currently surface as their own conversation
 /// DBs; there is no in-file subagent marker to read.
 ///
-/// Bump FORMAT_VERSION whenever parsing above changes shape: rows the previous
-/// parser skipped still advanced their watermark, so a one-time reset forces a
-/// full re-read (events upsert on (source, source_event_id), making it safe).
-const FORMAT_VERSION: i64 = 2;
+/// Bump FORMAT whenever what this collector stores changes shape; see
+/// `collectors::reread_once`. Format 3 moved identity from row numbers to
+/// request ids: stored rows that still match their row are re-keyed first.
+const FORMAT: i64 = 3;
+
+/// Where conversations live: the Antigravity app, and the Antigravity CLI,
+/// which ships the same `conversations` folder layout. Each gets its own
+/// Settings row under the one source.
+pub fn roots(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("Antigravity", home.join(".gemini/antigravity/conversations")),
+        ("Antigravity CLI", home.join(".gemini/antigravity-cli/conversations")),
+    ]
+}
 
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
-    let root = home.join(".gemini/antigravity/conversations");
-    if !root.exists() {
+    let mut files = Vec::new();
+    for (i, (_, root)) in roots(home).into_iter().enumerate() {
+        if root.exists() {
+            files.extend(sorted_glob_db(&root)?.into_iter().map(|p| (i, p)));
+        }
+    }
+    if files.is_empty() {
         return Ok(0);
     }
-    if store.get_watermark("antigravity_format") < FORMAT_VERSION {
-        store.clear_watermarks("antigravity:%");
-        store.set_watermark("antigravity_format", FORMAT_VERSION);
+    store.ingest(|b| {
+        if format_behind(b, "antigravity", FORMAT) {
+            rekey_rows(b, &files).map_err(|e| format!("antigravity re-key: {e}"))?;
+        }
+        reread_once(b, "antigravity", FORMAT, "antigravity:%")?;
+        for (root, path) in &files {
+            collect_file(b, *root, path)?;
+        }
+        Ok(())
+    })
+}
+
+fn collect_file(b: &mut Batch<'_>, root: usize, path: &Path) -> Result<(), String> {
+    let Some(uuid) = path.file_stem().and_then(|s| s.to_str()) else { return Ok(()) };
+    let mt_key = match root {
+        0 => format!("antigravity:mtime:{uuid}"),
+        _ => format!("antigravity:cli:mtime:{uuid}"),
+    };
+    let last_mtime = b.watermark(&mt_key);
+    let wal_path = {
+        let mut p = path.as_os_str().to_os_string();
+        p.push("-wal");
+        PathBuf::from(p)
+    };
+    let file_mtime_ns = mtime_ns(path).max(mtime_ns(&wal_path));
+    if file_mtime_ns > 0 && file_mtime_ns <= last_mtime {
+        return Ok(());
     }
-    let files = sorted_glob_db(&root)?;
-    let mut processed = 0usize;
-    for path in files {
-        let Some(uuid) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        let mt_key = format!("antigravity:mtime:{uuid}");
-        let last_mtime = store.get_watermark(&mt_key);
-
-        let wal_path = {
-            let mut p = path.as_os_str().to_os_string();
-            p.push("-wal");
-            std::path::PathBuf::from(p)
-        };
-        let file_mtime_ns = mtime_ns(&path).max(mtime_ns(&wal_path));
-        if file_mtime_ns > 0 && file_mtime_ns <= last_mtime {
-            continue;
+    // a crashed or mid-migration conversation DB must not stall the others
+    let Ok(conn) = open_readonly(path) else { return Ok(()) };
+    let stored = stored_ids(b, uuid).map_err(|e| format!("antigravity {uuid}: {e}"))?;
+    let mut fresh = Vec::new();
+    let read = for_each_gen_row(&conn, |idx, blob| {
+        let Some(g) = parse_gen(blob) else { return };
+        if g.input + g.output_total + g.cache_read == 0 {
+            return;
         }
-
-        // a crashed or mid-migration conversation DB must not stall the others
-        let Ok(conn) = open_readonly(&path) else { continue };
-        let wm_key = format!("antigravity:{uuid}");
-        let from = store.get_watermark(&wm_key);
-
-        let rows = conn
-            .prepare("SELECT idx, data FROM gen_metadata WHERE idx >= ?1 ORDER BY idx")
-            .and_then(|mut s| {
-                s.query_map([from], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })
-                .map(|rows| rows.filter_map(|row| row.ok()).collect::<Vec<_>>())
-            });
-        let Ok(rows) = rows else { continue };
-        if rows.is_empty() {
-            if file_mtime_ns > 0 {
-                store.set_watermark(&mt_key, file_mtime_ns);
-            }
-            continue;
+        let id = event_id(uuid, idx, &g);
+        if !stored.contains(&id) {
+            fresh.push((id, g));
         }
-
+    });
+    if read.is_err() {
+        return Ok(());
+    }
+    if !fresh.is_empty() {
         let project = read_project(&conn);
         let step_times = read_step_times(&conn);
         let mtime_ms = file_mtime_ns / 1_000_000;
-        let mut events = Vec::new();
-        let mut max_idx = from;
-        for (idx, blob) in rows {
-            max_idx = max_idx.max(idx);
-            let Some(g) = parse_gen(&blob) else { continue };
-            if g.input + g.output_total + g.cache_read == 0 {
-                continue;
-            }
-            let step = g
-                .request_id
-                .as_deref()
-                .and_then(|r| step_times.get(r))
-                .copied();
+        for (id, g) in fresh {
+            let step = g.request_id.as_deref().and_then(|r| step_times.get(r)).copied();
             // legacy blobs carry their own timestamp; new-format rows borrow
             // their step's start, and only fall back to mtime if the join fails
             let ts = if g.ts > 0 {
                 g.ts
             } else {
-                step.filter(|(s, _)| *s > 0)
-                    .map(|(s, _)| s)
-                    .unwrap_or(mtime_ms)
+                step.filter(|(s, _)| *s > 0).map(|(s, _)| s).unwrap_or(mtime_ms)
             };
             if ts <= 0 {
                 // no timestamp anywhere we know to look: leave the row for a
                 // future parser rather than store an event dated 1970
                 continue;
             }
-            let duration_ms = g
-                .duration_ms
-                .or_else(|| step.and_then(|(s, e)| (e > s).then_some(e - s)));
+            let duration_ms = g.duration_ms.or_else(|| step.and_then(|(s, e)| (e > s).then_some(e - s)));
             let thinking = g.thinking.min(g.output_total);
-            events.push(UsageEvent {
+            b.push(UsageEvent {
                 source: Source::Antigravity,
-                source_event_id: format!("{uuid}:{idx}"),
+                source_event_id: id,
                 ts,
                 session_id: Some(uuid.to_string()),
                 project: project.clone(),
@@ -140,15 +154,84 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
             });
         }
-        processed += store
-            .insert_events(&events)
-            .map_err(|e| format!("antigravity insert {uuid}: {e}"))?;
-        store.set_watermark(&wm_key, max_idx + 1);
-        if file_mtime_ns > 0 {
-            store.set_watermark(&mt_key, file_mtime_ns);
+        b.flush_if_full().map_err(|e| format!("antigravity insert {uuid}: {e}"))?;
+    }
+    if file_mtime_ns > 0 {
+        b.set_watermark(&mt_key, file_mtime_ns).map_err(|e| format!("antigravity cursor: {e}"))?;
+    }
+    Ok(())
+}
+
+fn event_id(uuid: &str, idx: i64, g: &GenCall) -> String {
+    match g.request_id.as_deref().filter(|r| !r.is_empty()) {
+        Some(r) => format!("{uuid}:{r}"),
+        None => format!("{uuid}:{idx}"),
+    }
+}
+
+/// Hand `f` each `gen_metadata` row in order, borrowed straight from SQLite: a
+/// row can hold megabytes (one call's whole context), so they are neither
+/// copied nor held together. A row that is not a blob is skipped.
+fn for_each_gen_row(conn: &rusqlite::Connection, mut f: impl FnMut(i64, &[u8])) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if let (Ok(idx), Ok(blob)) = (row.get::<_, i64>(0), row.get_ref(1).and_then(|v| Ok(v.as_blob()?))) {
+            f(idx, blob);
         }
     }
-    Ok(processed)
+    Ok(())
+}
+
+/// Every stored event id of one conversation, by a range scan of the unique
+/// `(source, source_event_id)` index (`;` is the byte after `:`).
+fn stored_ids(b: &Batch<'_>, uuid: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = b.conn().prepare_cached(
+        "SELECT source_event_id FROM event
+         WHERE source_ref = (SELECT id FROM dict_source WHERE text = 'antigravity')
+           AND source_event_id >= ?1 AND source_event_id < ?2",
+    )?;
+    let ids = stmt
+        .query_map([format!("{uuid}:"), format!("{uuid};")], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Format 3, once: give every stored `uuid:<idx>` call that still matches its
+/// row (same tokens and model) the row's request id. The row keeps its id, so
+/// nothing moves in the rollup. A stored call that no longer matches its row
+/// was replaced by a rewind and keeps its old id, so it stays counted.
+fn rekey_rows(b: &mut Batch<'_>, files: &[(usize, PathBuf)]) -> rusqlite::Result<usize> {
+    let mut stmt = b.conn().prepare(
+        "UPDATE OR IGNORE event SET source_event_id = ?2
+         WHERE source_ref = (SELECT id FROM dict_source WHERE text = 'antigravity')
+           AND source_event_id = ?1
+           AND input_tokens = ?3 AND output_tokens = ?4 AND cache_read_tokens = ?5
+           AND model_ref = COALESCE((SELECT id FROM dict_model WHERE text = ?6), 0)",
+    )?;
+    let mut moved = 0;
+    for (_, path) in files {
+        let Some(uuid) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Ok(conn) = open_readonly(path) else { continue };
+        let mut calls = Vec::new();
+        let _ = for_each_gen_row(&conn, |idx, blob| {
+            if let Some(g) = parse_gen(blob).filter(|g| g.request_id.as_deref().is_some_and(|r| !r.is_empty())) {
+                calls.push((idx, g));
+            }
+        });
+        for (idx, g) in calls {
+            let rid = g.request_id.as_deref().unwrap_or_default();
+            moved += stmt.execute(rusqlite::params![
+                format!("{uuid}:{idx}"),
+                format!("{uuid}:{rid}"),
+                g.input,
+                g.output_total,
+                g.cache_read,
+                g.model,
+            ])?;
+        }
+    }
+    Ok(moved)
 }
 
 struct GenCall {
@@ -706,7 +789,7 @@ mod tests {
             .read_conn()
             .query_row(
                 "SELECT ts, duration_ms, model, output_tokens, cache_read_tokens
-                 FROM usage_event WHERE source_event_id LIKE '%:0'",
+                 FROM usage_event WHERE source_event_id LIKE '%:req_a'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
@@ -721,7 +804,7 @@ mod tests {
         let (ts, dur, cache): (i64, Option<i64>, i64) = store
             .read_conn()
             .query_row(
-                "SELECT ts, duration_ms, cache_read_tokens FROM usage_event WHERE source_event_id LIKE '%:1'",
+                "SELECT ts, duration_ms, cache_read_tokens FROM usage_event WHERE source_event_id LIKE '%:req_b'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -734,7 +817,7 @@ mod tests {
         let ts: i64 = store
             .read_conn()
             .query_row(
-                "SELECT ts FROM usage_event WHERE source_event_id LIKE '%:2'",
+                "SELECT ts FROM usage_event WHERE source_event_id LIKE '%:req_c'",
                 [],
                 |r| r.get(0),
             )
@@ -748,20 +831,103 @@ mod tests {
         assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 
-    #[test]
-    fn stale_watermarks_reset_once_after_format_bump() {
-        let home = test_home("antigravity_upgrade");
-        let store = test_store("antigravity_upgrade");
-        seed_new(&home);
-        // the pre-fix parser read these rows, inserted nothing, and still
-        // advanced the watermark past them
-        store.set_watermark("antigravity:11111111-2222-3333-4444-555555555555", 3);
-        assert_eq!(collect(&store, &home).unwrap(), 3);
-        assert_eq!(store.get_watermark("antigravity_format"), 2);
+    const UUID: &str = "11111111-2222-3333-4444-555555555555";
 
-        // once the marker is current a watermark past the data is respected
-        // again (normal incremental behavior)
-        store.set_watermark("antigravity:11111111-2222-3333-4444-555555555555", 4);
+    fn conversation(home: &Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(home.join(".gemini/antigravity/conversations").join(format!("{UUID}.db"))).unwrap()
+    }
+
+    fn ids(store: &Store) -> Vec<String> {
+        store
+            .read_conn()
+            .prepare("SELECT source_event_id FROM usage_event ORDER BY source_event_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Rewinding a conversation makes Antigravity rewrite its rows from the
+    /// rewind point. The calls the rewind replaced were sent and billed, so
+    /// they stay; the calls that replaced them are added; nothing doubles.
+    #[test]
+    fn a_rewind_keeps_replaced_calls_and_adds_new_ones() {
+        let home = test_home("antigravity_rewind");
+        let store = test_store("antigravity_rewind");
+        seed_new(&home);
+        assert_eq!(collect(&store, &home).unwrap(), 3);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let conn = conversation(&home);
+        conn.execute("DELETE FROM gen_metadata WHERE idx >= 1", []).unwrap();
+        for (idx, blob) in [
+            (1, new_gen_blob(36_000, 700, 80, 0, "req_d", "gemini-3.7-flash")),
+            (2, new_gen_blob(37_000, 800, 90, 0, "req_e", "gemini-3.7-flash")),
+        ] {
+            conn.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, 1)", rusqlite::params![idx, blob])
+                .unwrap();
+        }
+        drop(conn);
+        assert_eq!(collect(&store, &home).unwrap(), 2);
+        let want: Vec<String> =
+            ["req_a", "req_b", "req_c", "req_d", "req_e"].iter().map(|r| format!("{UUID}:{r}")).collect();
+        assert_eq!(ids(&store), want);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+    }
+
+    /// Format 3, once: stored `uuid:<idx>` calls that still match their row take
+    /// its request id in place (same row id); one that no longer matches was
+    /// replaced by a rewind and keeps its old id.
+    #[test]
+    fn format_3_rekeys_rows_that_still_match() {
+        let home = test_home("antigravity_rekey");
+        let store = test_store("antigravity_rekey");
+        seed_new(&home);
+        let insert = |id: &str, input: i64, model: &str| {
+            store
+                .read_conn()
+                .execute(
+                    "INSERT INTO usage_event (source, source_event_id, ts, session_id, project, provider, model,
+                         input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                         is_subagent, estimated)
+                     VALUES ('antigravity', ?1, 1755000000250, ?2, '/Users/x/dev/newproj', 'anthropic', ?3,
+                         ?4, 120, NULL, 0, 0, 0, 0)",
+                    rusqlite::params![id, UUID, model, input],
+                )
+                .unwrap();
+        };
+        insert(&format!("{UUID}:0"), 900, "claude-opus-4-6-thinking"); // still row 0 (req_a)
+        insert(&format!("{UUID}:1"), 499, "gemini-3.7-flash"); // row 1 is now another call
+        store.set_watermark("antigravity_format", 2);
+        store.set_watermark(&format!("antigravity:{UUID}"), 3);
+        let row_id = |id: &str| -> i64 {
+            store.read_conn().query_row("SELECT id FROM usage_event WHERE source_event_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let before = row_id(&format!("{UUID}:0"));
+        assert_eq!(collect(&store, &home).unwrap(), 2);
+        assert_eq!(row_id(&format!("{UUID}:req_a")), before);
+        let want: Vec<String> = ["1", "req_a", "req_b", "req_c"].iter().map(|r| format!("{UUID}:{r}")).collect();
+        assert_eq!(ids(&store), want);
+        assert_eq!(store.get_watermark("antigravity_format"), FORMAT);
+        assert_eq!(store.get_watermark(&format!("antigravity:{UUID}")), 0, "row watermarks are gone");
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        crate::store::assert_rollup_exact(&store);
+    }
+
+    /// The Antigravity CLI keeps its conversations in its own folder.
+    #[test]
+    fn reads_the_cli_folder_too() {
+        let home = test_home("antigravity_cli");
+        let store = test_store("antigravity_cli");
+        seed(&home);
+        let cli = home.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::rename(
+            home.join(".gemini/antigravity/conversations").join(format!("{UUID}.db")),
+            cli.join("99999999-2222-3333-4444-555555555555.db"),
+        )
+        .unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 2);
         assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 

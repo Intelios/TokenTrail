@@ -559,6 +559,401 @@ fn add_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Upsert `events` on `tx` (already inside a transaction), with WackChatter's
+/// `contexts` alongside when there are any. Returns (events inserted or actually
+/// changed — what a collector reports as processed — and everything else really
+/// changed: WackChatter identity repairs and bookkeeping, and project folding,
+/// which feeds `generation` but not the processed count).
+fn upsert_rows(
+    tx: &Connection,
+    ids: &mut Interner,
+    events: &[UsageEvent],
+    contexts: &[WackContext],
+) -> rusqlite::Result<(usize, usize)> {
+    let mut n = 0;
+    let mut side = 0;
+    {
+            // The WHERE makes re-ingesting an identical row a no-op that reports zero
+        // changes: collectors re-read overlapping windows on purpose (OpenCode's
+        // five minutes, WackChatter's transcripts), and only a real change should
+        // count as processed or make the pages refresh.
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO event (source_ref, source_event_id, ts, session_ref, project_ref, provider_ref,
+                provider_name_ref, model_ref, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
+                cache_write_tokens, cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated,
+                purpose_ref, outcome_ref, workspace_ref, subagent_ref, mode_ref)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+             ON CONFLICT(source_ref, source_event_id) DO UPDATE SET
+                ts=excluded.ts, session_ref=excluded.session_ref, project_ref=excluded.project_ref,
+                provider_ref=excluded.provider_ref, provider_name_ref=excluded.provider_name_ref,
+                model_ref=excluded.model_ref, input_tokens=excluded.input_tokens,
+                output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
+                cache_read_tokens=excluded.cache_read_tokens, cache_write_tokens=excluded.cache_write_tokens,
+                cache_write_1h_tokens=excluded.cache_write_1h_tokens,
+                duration_ms=excluded.duration_ms, ttft_ms=excluded.ttft_ms,
+                is_subagent=excluded.is_subagent, cost_usd=excluded.cost_usd,
+                estimated=excluded.estimated, purpose_ref=excluded.purpose_ref, outcome_ref=excluded.outcome_ref,
+                workspace_ref=excluded.workspace_ref, subagent_ref=excluded.subagent_ref, mode_ref=excluded.mode_ref
+             WHERE (ts, session_ref, project_ref, provider_ref, provider_name_ref, model_ref,
+                    input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                    cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose_ref,
+                    outcome_ref, workspace_ref, subagent_ref, mode_ref)
+                IS NOT (excluded.ts, excluded.session_ref, excluded.project_ref, excluded.provider_ref,
+                    excluded.provider_name_ref, excluded.model_ref, excluded.input_tokens, excluded.output_tokens,
+                    excluded.reasoning_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
+                    excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent,
+                    excluded.cost_usd, excluded.estimated, excluded.purpose_ref, excluded.outcome_ref,
+                    excluded.workspace_ref, excluded.subagent_ref, excluded.mode_ref)",
+        )?;
+        // One string, one id: an identical re-read stores identical refs, so the
+        // WHERE above still turns it into a no-op.
+        for (index, incoming) in events.iter().enumerate() {
+            let mut merged = incoming.clone();
+            if let Some(ctx) = contexts.get(index) {
+                // Repair pre-library fallback identities in place, never duplicate them.
+                if let Some(old) = &ctx.legacy_id {
+                    let wc = ids.id(tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
+                    side += tx.execute("UPDATE OR IGNORE event SET source_event_id=?1 WHERE source_ref=?3 AND source_event_id=?2", params![incoming.source_event_id, old, wc])?;
+                    side += tx.execute("DELETE FROM event WHERE source_ref=?3 AND source_event_id=?1 AND EXISTS(SELECT 1 FROM event WHERE source_ref=?3 AND source_event_id=?2)", params![old, incoming.source_event_id, wc])?;
+                }
+                let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
+                    Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
+                }).optional()?;
+                let mut rank = ctx.rank;
+                if let Some((old, old_rank)) = previous {
+                    let keep_old = (!old.estimated && incoming.estimated)
+                        || (old.estimated == incoming.estimated && old_rank > ctx.rank);
+                    let (winner, loser) = if keep_old {
+                        rank = old_rank;
+                        (old, incoming.clone())
+                    } else {
+                        (incoming.clone(), old)
+                    };
+                    merged = winner;
+                    merged.session_id = merged.session_id.or(loser.session_id);
+                    merged.provider = merged.provider.or(loser.provider);
+                    merged.provider_name = merged.provider_name.or(loser.provider_name);
+                    merged.model = merged.model.or(loser.model);
+                    merged.purpose = merged.purpose.or(loser.purpose);
+                    merged.outcome = merged.outcome.or(loser.outcome);
+                    merged.duration_ms = merged.duration_ms.or(loser.duration_ms);
+                    merged.ttft_ms = merged.ttft_ms.or(loser.ttft_ms);
+                    if merged.estimated == loser.estimated {
+                        merged.reasoning_tokens =
+                            merged.reasoning_tokens.or(loser.reasoning_tokens);
+                    }
+                }
+                side += tx.execute("INSERT INTO wackchatter_provenance(event_id,rank) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET rank=excluded.rank WHERE rank IS NOT excluded.rank", params![incoming.source_event_id,rank])?;
+                if let Some(library) = &ctx.library_id {
+                    side += tx.execute("INSERT INTO wackchatter_membership(event_id,library_id,session_id,character_id,rank) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(event_id,library_id,session_id,character_id) DO UPDATE SET rank=MAX(rank,excluded.rank) WHERE excluded.rank > rank",params![incoming.source_event_id,library,incoming.session_id.as_deref().unwrap_or(""),ctx.character_id.as_deref().unwrap_or(""),ctx.rank])?;
+                }
+            }
+            let e = &merged;
+            // An estimated count is not a measured one: it never gets a price.
+            let cost = if e.estimated { None } else { pricing::cost_usd(e.model.as_deref(), e) };
+            let mut id = |dict: Dict, text: Option<&str>| ids.id(tx, dict, text);
+            let refs = [
+                id(Dict::Source, Some(e.source.as_str()))?,
+                id(Dict::Session, e.session_id.as_deref())?,
+                id(Dict::Folder, e.project.as_deref())?,
+                id(Dict::Label, e.provider.as_deref())?,
+                id(Dict::Label, e.provider_name.as_deref())?,
+                id(Dict::Model, e.model.as_deref())?,
+                id(Dict::Label, e.purpose.as_deref())?,
+                id(Dict::Label, e.outcome.as_deref())?,
+                id(Dict::Folder, e.workspace.as_deref())?,
+                id(Dict::Session, e.subagent_id.as_deref())?,
+                id(Dict::Label, e.mode.as_deref())?,
+            ];
+            n += stmt.execute(params![
+                refs[0],
+                e.source_event_id,
+                e.ts,
+                refs[1],
+                refs[2],
+                refs[3],
+                refs[4],
+                refs[5],
+                e.input_tokens,
+                e.output_tokens,
+                e.reasoning_tokens,
+                e.cache_read_tokens,
+                e.cache_write_tokens,
+                e.cache_write_1h_tokens,
+                e.duration_ms,
+                e.ttft_ms,
+                e.is_subagent as i64,
+                cost,
+                e.estimated as i64,
+                refs[6],
+                refs[7],
+                refs[8],
+                refs[9],
+                refs[10],
+            ])?;
+        }
+    }
+    // Fold freshly seen folders into their project right away: a subdirectory
+    // recorded mid-sync must never render as its own project.
+    let mut projects = std::collections::HashSet::new();
+    for e in events {
+        if let Some(p) = &e.project {
+            if !p.is_empty() {
+                projects.insert(p.clone());
+            }
+        }
+    }
+    for p in &projects {
+        side += fold_project_alias(tx, p)?;
+    }
+    Ok((n, side))
+}
+
+/// How often `Store::snapshot_if_due` copies the database: weekly.
+const SNAPSHOT_EVERY_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Events upserted per write. Small enough that a pass's buffer stays a few MB,
+/// large enough that a whole-history read commits a handful of times, not once
+/// per file.
+const FLUSH_ROWS: usize = 5_000;
+
+/// A pass that pushes more than this many events is a whole-history read (a first
+/// launch, a collector's one-time re-read). From then on it keeps one transaction,
+/// writes with a larger page cache and lays the rollup out once at the end
+/// instead of stepping a trigger per row.
+const BULK_ROWS: usize = 20_000;
+
+/// Page cache while a bulk pass writes, in KiB: the indexes of a big ingest stop
+/// spilling mid-transaction. Back to `CACHE_KIB` (and the memory released) after.
+const BULK_CACHE_KIB: i64 = 32 * 1024;
+
+/// One collector pass on the write connection; see [`Store::ingest`]. Holds the
+/// writer for the whole pass, so inside it read and move cursors through the
+/// batch, never through the `Store` (whose writer is taken).
+pub struct Batch<'s> {
+    store: &'s Store,
+    conn: MutexGuard<'s, Connection>,
+    ids: Interner,
+    pending: Vec<UsageEvent>,
+    /// Events inserted or actually changed this pass.
+    processed: usize,
+    /// Changes committed (or, in bulk, written) since `generation` last moved.
+    changed: usize,
+    pushed: usize,
+    bulk: bool,
+    open: bool,
+}
+
+impl<'s> Batch<'s> {
+    fn begin(store: &'s Store) -> rusqlite::Result<Self> {
+        let conn = store.writer();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            store,
+            conn,
+            ids: Interner::default(),
+            pending: Vec::new(),
+            processed: 0,
+            changed: 0,
+            pushed: 0,
+            bulk: false,
+            open: true,
+        })
+    }
+
+    pub fn push(&mut self, event: UsageEvent) {
+        self.pending.push(event);
+        self.pushed += 1;
+    }
+
+    /// Events pushed and not yet written.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Write and commit once `FLUSH_ROWS` events are waiting. Safe anywhere: a
+    /// flush only ever stores events ahead of their cursor (a re-read upserts them
+    /// again), never a cursor ahead of its events.
+    pub fn flush_if_full(&mut self) -> rusqlite::Result<()> {
+        if self.pending.len() >= FLUSH_ROWS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Write (and, outside a bulk pass, commit) everything pushed so far.
+    pub fn flush(&mut self) -> rusqlite::Result<()> {
+        if !self.bulk && self.pushed > BULK_ROWS {
+            self.bulk = true;
+            self.conn.pragma_update(None, "cache_size", -BULK_CACHE_KIB)?;
+            drop_rollup_triggers(&self.conn)?;
+        }
+        let events = dedupe_last(std::mem::take(&mut self.pending));
+        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &[])?;
+        self.processed += n;
+        self.changed += n + side;
+        if !self.bulk {
+            self.conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    fn bump(&mut self) {
+        if self.changed > 0 {
+            self.store.generation.fetch_add(1, Ordering::SeqCst);
+            self.changed = 0;
+        }
+    }
+
+    fn finish(mut self) -> rusqlite::Result<usize> {
+        let written = self.flush_final();
+        if written.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.open = false;
+            self.restore_cache();
+            return written.map(|()| 0);
+        }
+        self.open = false;
+        self.restore_cache();
+        Ok(self.processed)
+    }
+
+    fn flush_final(&mut self) -> rusqlite::Result<()> {
+        let events = dedupe_last(std::mem::take(&mut self.pending));
+        if !events.is_empty() {
+            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &[])?;
+            self.processed += n;
+            self.changed += n + side;
+        }
+        if self.bulk {
+            rebuild_rollup(&self.conn)?;
+        }
+        self.conn.execute_batch("COMMIT")?;
+        self.bump();
+        Ok(())
+    }
+
+    fn restore_cache(&mut self) {
+        if self.bulk {
+            let _ = self.conn.pragma_update(None, "cache_size", -CACHE_KIB);
+            let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+
+    /// The stored offset for one file of `source`, as [`Store::get_offset`].
+    pub fn offset(&self, source: &str, path: &str) -> Option<u64> {
+        read_offset(&self.conn, source, path)
+    }
+
+    /// Move a file's offset; stored with the events pushed before it.
+    pub fn set_offset(&mut self, source: &str, path: &str, offset: u64) -> rusqlite::Result<()> {
+        write_offset(&self.conn, source, path, offset)
+    }
+
+    pub fn watermark(&self, key: &str) -> i64 {
+        read_watermark(&self.conn, key)
+    }
+
+    pub fn set_watermark(&mut self, key: &str, watermark: i64) -> rusqlite::Result<()> {
+        write_watermark(&self.conn, key, watermark)
+    }
+
+    /// Drop the cursors whose key matches the LIKE `pattern`, as
+    /// [`Store::clear_watermarks`].
+    pub fn clear_cursors(&mut self, pattern: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM ingest_state WHERE source LIKE ?1", params![pattern]).map(|_| ())
+    }
+
+    /// The model of the newest stored event in a session, as
+    /// [`Store::latest_session_model`], counting everything pushed this pass.
+    pub fn latest_session_model(&mut self, source: &str, session_id: &str) -> Option<String> {
+        if !self.pending.is_empty() {
+            self.flush().ok()?;
+        }
+        latest_session_model(&self.conn, source, session_id)
+    }
+
+    /// The write connection inside this pass's transaction, for a collector's
+    /// own one-time repairs (a re-key). Written rows commit with the next flush.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Drop for Batch<'_> {
+    /// A pass that panicked leaves nothing half-written behind.
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.restore_cache();
+        }
+    }
+}
+
+/// Keep the last copy of each `(source, source_event_id)`, in push order. A
+/// harness that writes one call on several lines (Claude Code writes one per
+/// content block) is then one upsert, and the stored value is the one the last
+/// line's upsert would have left.
+fn dedupe_last(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = vec![false; events.len()];
+    for (i, e) in events.iter().enumerate().rev() {
+        keep[i] = seen.insert((e.source.as_str(), e.source_event_id.as_str()));
+    }
+    drop(seen);
+    events.into_iter().zip(keep).filter_map(|(e, k)| k.then_some(e)).collect()
+}
+
+fn read_offset(conn: &Connection, source: &str, path: &str) -> Option<u64> {
+    conn.query_row(
+        "SELECT offset FROM ingest_state WHERE source=?1 AND path=?2",
+        params![source, path],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .map(|v| v as u64)
+}
+
+fn write_offset(conn: &Connection, source: &str, path: &str, offset: u64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO ingest_state(source,path,offset,updated_at) VALUES(?1,?2,?3,strftime('%s','now'))
+         ON CONFLICT(source,path) DO UPDATE SET offset=excluded.offset, updated_at=excluded.updated_at",
+    )?
+    .execute(params![source, path, offset as i64])
+    .map(|_| ())
+}
+
+fn read_watermark(conn: &Connection, key: &str) -> i64 {
+    conn.query_row(
+        "SELECT watermark FROM ingest_state WHERE source=?1 AND path=''",
+        params![key],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+fn write_watermark(conn: &Connection, key: &str, watermark: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO ingest_state(source,path,watermark,updated_at) VALUES(?1,'',?2,strftime('%s','now'))
+         ON CONFLICT(source,path) DO UPDATE SET watermark=excluded.watermark, updated_at=excluded.updated_at",
+    )?
+    .execute(params![key, watermark])
+    .map(|_| ())
+}
+
+fn latest_session_model(conn: &Connection, source: &str, session_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT m.text FROM event e JOIN dict_model m ON m.id = e.model_ref
+         WHERE e.source_ref = (SELECT id FROM dict_source WHERE text = ?1)
+           AND e.session_ref = (SELECT id FROM dict_session WHERE text = ?2)
+         ORDER BY e.ts DESC LIMIT 1",
+        params![source, session_id],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
 /// Free pages kept before `Store::checkpoint` hands them back to the disk:
 /// 2 MiB at 4 KiB pages. Below it, they are reused by the next writes anyway.
 const FREE_PAGES_KEPT: i64 = 512;
@@ -671,6 +1066,57 @@ impl Store {
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
+    /// Where the weekly snapshot lives: beside the database, as
+    /// `<name>-backup.db`. None for an in-memory store.
+    pub fn snapshot_path(&self) -> Option<PathBuf> {
+        if self.path == Path::new(":memory:") {
+            return None;
+        }
+        let stem = self.path.file_stem()?.to_str()?;
+        Some(self.path.with_file_name(format!("{stem}-backup.db")))
+    }
+
+    /// Copy the database to its snapshot when the last copy is a week old (or
+    /// there is none). Harnesses delete their own logs, so for most of the
+    /// history this database is the only copy; the snapshot is the one restore
+    /// point, replaced whole each week. Returns whether a copy was written.
+    pub fn snapshot_if_due(&self, now_secs: i64) -> Result<bool, String> {
+        let Some(dest) = self.snapshot_path() else { return Ok(false) };
+        let last = self.get_watermark("backup_at");
+        if last > 0 && now_secs - last < SNAPSHOT_EVERY_SECS && dest.exists() {
+            return Ok(false);
+        }
+        self.snapshot(&dest)?;
+        self.set_watermark("backup_at", now_secs);
+        Ok(true)
+    }
+
+    /// Write a compact copy of the database to `dest` (`VACUUM INTO`, on a
+    /// connection of its own), check it, then rename it over the previous one.
+    /// A copy that fails or does not pass `quick_check` is removed and the
+    /// previous snapshot stays as it was.
+    pub fn snapshot(&self, dest: &Path) -> Result<(), String> {
+        let tmp = dest.with_extension("db.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let made = (|| {
+            let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+            drop(conn);
+            let copy = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            copy.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+        })();
+        let failed = |why: String| {
+            let _ = std::fs::remove_file(&tmp);
+            Err(why)
+        };
+        match made {
+            Ok(check) if check == "ok" => std::fs::rename(&tmp, dest).or_else(|e| failed(format!("snapshot: {e}"))),
+            Ok(check) => failed(format!("snapshot failed its check: {check}")),
+            Err(e) => failed(format!("snapshot: {e}")),
+        }
+    }
+
     /// Run `f` on the single write connection. For whole-database operations
     /// (`tt1_import::merge_from_tt1`) that need `ATTACH` and one transaction.
     pub(crate) fn with_writer<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
@@ -747,150 +1193,30 @@ impl Store {
         // large sync spent most of its time in per-row WAL commits.
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
-        // Events inserted or actually changed — what a collector reports as processed.
-        let mut n = 0;
-        // Everything else this batch really changed: WackChatter identity repairs and
-        // bookkeeping, and project folding. Feeds `generation`, not the processed count.
-        let mut side = 0;
-        {
-            // The WHERE makes re-ingesting an identical row a no-op that reports zero
-            // changes: collectors re-read overlapping windows on purpose (OpenCode's
-            // five minutes, WackChatter's transcripts), and only a real change should
-            // count as processed or make the pages refresh.
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO event (source_ref, source_event_id, ts, session_ref, project_ref, provider_ref,
-                    provider_name_ref, model_ref, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,
-                    cache_write_tokens, cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated,
-                    purpose_ref, outcome_ref, workspace_ref, subagent_ref, mode_ref)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
-                 ON CONFLICT(source_ref, source_event_id) DO UPDATE SET
-                    ts=excluded.ts, session_ref=excluded.session_ref, project_ref=excluded.project_ref,
-                    provider_ref=excluded.provider_ref, provider_name_ref=excluded.provider_name_ref,
-                    model_ref=excluded.model_ref, input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
-                    cache_read_tokens=excluded.cache_read_tokens, cache_write_tokens=excluded.cache_write_tokens,
-                    cache_write_1h_tokens=excluded.cache_write_1h_tokens,
-                    duration_ms=excluded.duration_ms, ttft_ms=excluded.ttft_ms,
-                    is_subagent=excluded.is_subagent, cost_usd=excluded.cost_usd,
-                    estimated=excluded.estimated, purpose_ref=excluded.purpose_ref, outcome_ref=excluded.outcome_ref,
-                    workspace_ref=excluded.workspace_ref, subagent_ref=excluded.subagent_ref, mode_ref=excluded.mode_ref
-                 WHERE (ts, session_ref, project_ref, provider_ref, provider_name_ref, model_ref,
-                        input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
-                        cache_write_1h_tokens, duration_ms, ttft_ms, is_subagent, cost_usd, estimated, purpose_ref,
-                        outcome_ref, workspace_ref, subagent_ref, mode_ref)
-                    IS NOT (excluded.ts, excluded.session_ref, excluded.project_ref, excluded.provider_ref,
-                        excluded.provider_name_ref, excluded.model_ref, excluded.input_tokens, excluded.output_tokens,
-                        excluded.reasoning_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
-                        excluded.cache_write_1h_tokens, excluded.duration_ms, excluded.ttft_ms, excluded.is_subagent,
-                        excluded.cost_usd, excluded.estimated, excluded.purpose_ref, excluded.outcome_ref,
-                        excluded.workspace_ref, excluded.subagent_ref, excluded.mode_ref)",
-            )?;
-            // One string, one id: an identical re-read stores identical refs, so the
-            // WHERE above still turns it into a no-op.
-            let mut ids = Interner::default();
-            for (index, incoming) in events.iter().enumerate() {
-                let mut merged = incoming.clone();
-                if let Some(ctx) = contexts.get(index) {
-                    // Repair pre-library fallback identities in place, never duplicate them.
-                    if let Some(old) = &ctx.legacy_id {
-                        let wc = ids.id(&tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
-                        side += tx.execute("UPDATE OR IGNORE event SET source_event_id=?1 WHERE source_ref=?3 AND source_event_id=?2", params![incoming.source_event_id, old, wc])?;
-                        side += tx.execute("DELETE FROM event WHERE source_ref=?3 AND source_event_id=?1 AND EXISTS(SELECT 1 FROM event WHERE source_ref=?3 AND source_event_id=?2)", params![old, incoming.source_event_id, wc])?;
-                    }
-                    let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
-                        Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
-                    }).optional()?;
-                    let mut rank = ctx.rank;
-                    if let Some((old, old_rank)) = previous {
-                        let keep_old = (!old.estimated && incoming.estimated)
-                            || (old.estimated == incoming.estimated && old_rank > ctx.rank);
-                        let (winner, loser) = if keep_old {
-                            rank = old_rank;
-                            (old, incoming.clone())
-                        } else {
-                            (incoming.clone(), old)
-                        };
-                        merged = winner;
-                        merged.session_id = merged.session_id.or(loser.session_id);
-                        merged.provider = merged.provider.or(loser.provider);
-                        merged.provider_name = merged.provider_name.or(loser.provider_name);
-                        merged.model = merged.model.or(loser.model);
-                        merged.purpose = merged.purpose.or(loser.purpose);
-                        merged.outcome = merged.outcome.or(loser.outcome);
-                        merged.duration_ms = merged.duration_ms.or(loser.duration_ms);
-                        merged.ttft_ms = merged.ttft_ms.or(loser.ttft_ms);
-                        if merged.estimated == loser.estimated {
-                            merged.reasoning_tokens =
-                                merged.reasoning_tokens.or(loser.reasoning_tokens);
-                        }
-                    }
-                    side += tx.execute("INSERT INTO wackchatter_provenance(event_id,rank) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET rank=excluded.rank WHERE rank IS NOT excluded.rank", params![incoming.source_event_id,rank])?;
-                    if let Some(library) = &ctx.library_id {
-                        side += tx.execute("INSERT INTO wackchatter_membership(event_id,library_id,session_id,character_id,rank) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(event_id,library_id,session_id,character_id) DO UPDATE SET rank=MAX(rank,excluded.rank) WHERE excluded.rank > rank",params![incoming.source_event_id,library,incoming.session_id.as_deref().unwrap_or(""),ctx.character_id.as_deref().unwrap_or(""),ctx.rank])?;
-                    }
-                }
-                let e = &merged;
-                let cost = pricing::cost_usd(e.model.as_deref(), e);
-                let mut id = |dict: Dict, text: Option<&str>| ids.id(&tx, dict, text);
-                let refs = [
-                    id(Dict::Source, Some(e.source.as_str()))?,
-                    id(Dict::Session, e.session_id.as_deref())?,
-                    id(Dict::Folder, e.project.as_deref())?,
-                    id(Dict::Label, e.provider.as_deref())?,
-                    id(Dict::Label, e.provider_name.as_deref())?,
-                    id(Dict::Model, e.model.as_deref())?,
-                    id(Dict::Label, e.purpose.as_deref())?,
-                    id(Dict::Label, e.outcome.as_deref())?,
-                    id(Dict::Folder, e.workspace.as_deref())?,
-                    id(Dict::Session, e.subagent_id.as_deref())?,
-                    id(Dict::Label, e.mode.as_deref())?,
-                ];
-                n += stmt.execute(params![
-                    refs[0],
-                    e.source_event_id,
-                    e.ts,
-                    refs[1],
-                    refs[2],
-                    refs[3],
-                    refs[4],
-                    refs[5],
-                    e.input_tokens,
-                    e.output_tokens,
-                    e.reasoning_tokens,
-                    e.cache_read_tokens,
-                    e.cache_write_tokens,
-                    e.cache_write_1h_tokens,
-                    e.duration_ms,
-                    e.ttft_ms,
-                    e.is_subagent as i64,
-                    cost,
-                    e.estimated as i64,
-                    refs[6],
-                    refs[7],
-                    refs[8],
-                    refs[9],
-                    refs[10],
-                ])?;
-            }
-        }
-        // Fold freshly seen folders into their project right away: a subdirectory
-        // recorded mid-sync must never render as its own project.
-        let mut projects = std::collections::HashSet::new();
-        for e in events {
-            if let Some(p) = &e.project {
-                if !p.is_empty() {
-                    projects.insert(p.clone());
-                }
-            }
-        }
-        for p in &projects {
-            side += fold_project_alias(&tx, p)?;
-        }
+        let (n, side) = upsert_rows(&tx, &mut Interner::default(), events, contexts)?;
         tx.commit()?;
         if n + side > 0 {
             self.generation.fetch_add(1, Ordering::SeqCst);
         }
         Ok(n)
+    }
+
+    /// Run one collector pass through a single write session: `f` pushes events
+    /// and moves cursors on the [`Batch`], which upserts every `FLUSH_ROWS` events
+    /// and commits them together with the cursors moved so far. Push a file's
+    /// events before moving its cursor: a commit then never holds a cursor ahead
+    /// of its events. Returns how many events were inserted or actually changed.
+    ///
+    /// When `f` fails, what it already pushed is still stored (with the cursors
+    /// it moved) before the error is returned, as a per-file collector would.
+    pub fn ingest(
+        &self,
+        f: impl FnOnce(&mut Batch<'_>) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let mut batch = Batch::begin(self).map_err(|e| format!("begin ingest: {e}"))?;
+        let outcome = f(&mut batch);
+        let processed = batch.finish().map_err(|e| format!("store events: {e}"))?;
+        outcome.map(|()| processed)
     }
 
     /// Recompute `cost_usd` for every stored event against the current bundled
@@ -911,23 +1237,11 @@ impl Store {
     }
 
     pub fn get_offset(&self, source: &str, path: &str) -> Option<u64> {
-        let conn = self.writer();
-        conn.query_row(
-            "SELECT offset FROM ingest_state WHERE source=?1 AND path=?2",
-            params![source, path],
-            |r| r.get::<_, i64>(0),
-        )
-        .ok()
-        .map(|v| v as u64)
+        read_offset(&self.writer(), source, path)
     }
 
     pub fn set_offset(&self, source: &str, path: &str, offset: u64) {
-        let conn = self.writer();
-        let _ = conn.execute(
-            "INSERT INTO ingest_state(source,path,offset,updated_at) VALUES(?1,?2,?3,strftime('%s','now'))
-             ON CONFLICT(source,path) DO UPDATE SET offset=excluded.offset, updated_at=excluded.updated_at",
-            params![source, path, offset as i64],
-        );
+        let _ = write_offset(&self.writer(), source, path, offset);
     }
 
     /// Record that `path` is somewhere this source reads from, and list them back.
@@ -961,22 +1275,11 @@ impl Store {
     }
 
     pub fn get_watermark(&self, key: &str) -> i64 {
-        let conn = self.writer();
-        conn.query_row(
-            "SELECT watermark FROM ingest_state WHERE source=?1 AND path=''",
-            params![key],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
+        read_watermark(&self.writer(), key)
     }
 
     pub fn set_watermark(&self, key: &str, watermark: i64) {
-        let conn = self.writer();
-        let _ = conn.execute(
-            "INSERT INTO ingest_state(source,path,watermark,updated_at) VALUES(?1,'',?2,strftime('%s','now'))
-             ON CONFLICT(source,path) DO UPDATE SET watermark=excluded.watermark, updated_at=excluded.updated_at",
-            params![key, watermark],
-        );
+        let _ = write_watermark(&self.writer(), key, watermark);
     }
 
     /// Drop every watermark whose key matches the LIKE `pattern` (e.g.
@@ -993,16 +1296,7 @@ impl Store {
     }
 
     pub fn latest_session_model(&self, source: &str, session_id: &str) -> Option<String> {
-        let conn = self.writer();
-        conn.query_row(
-            "SELECT m.text FROM event e JOIN dict_model m ON m.id = e.model_ref
-             WHERE e.source_ref = (SELECT id FROM dict_source WHERE text = ?1)
-               AND e.session_ref = (SELECT id FROM dict_session WHERE text = ?2)
-             ORDER BY e.ts DESC LIMIT 1",
-            params![source, session_id],
-            |r| r.get(0),
-        )
-        .ok()
+        latest_session_model(&self.writer(), source, session_id)
     }
 
     pub fn get_raw_models(&self) -> rusqlite::Result<Vec<String>> {
@@ -2674,6 +2968,159 @@ mod tests {
             subagent_id: None,
             mode: None,
         }
+    }
+
+    /// "Never derive a cost from an estimated row" holds at ingest, not only
+    /// after the startup repair.
+    #[test]
+    fn estimated_rows_are_never_priced_on_ingest() {
+        let store = test_store();
+        let mut est = ev("est", None);
+        est.estimated = true;
+        let mut batched = est.clone();
+        batched.source_event_id = "est-batch".into();
+        store.insert_events(&[est, ev("measured", None)]).unwrap();
+        store
+            .ingest(|b| {
+                b.push(batched);
+                Ok(())
+            })
+            .unwrap();
+        let priced: Vec<(String, bool)> = store
+            .read_conn()
+            .prepare("SELECT source_event_id, cost_usd IS NOT NULL FROM usage_event ORDER BY source_event_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            priced,
+            vec![("est".into(), false), ("est-batch".into(), false), ("measured".into(), true)]
+        );
+    }
+
+    /// A harness that writes one call on several lines is one upsert, holding
+    /// the last line's values: what the last of several upserts left before.
+    #[test]
+    fn a_batch_keeps_the_last_copy_of_a_call() {
+        let store = test_store();
+        let first = ev("call", None);
+        let mut last = ev("call", None);
+        last.ts += 2_000;
+        last.output_tokens = 40;
+        let n = store
+            .ingest(|b| {
+                b.push(first);
+                b.push(ev("other", None));
+                b.push(last);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 2);
+        let (ts, out): (i64, i64) = store
+            .read_conn()
+            .query_row("SELECT ts, output_tokens FROM usage_event WHERE source_event_id = 'call'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((ts, out), (1_700_000_002_000, 40));
+    }
+
+    /// A whole-history pass drops the rollup triggers, writes in one transaction
+    /// and lays the rollup out once: it must come out exact, with the triggers,
+    /// the cursors and the page cache all back where they belong. A pass that
+    /// fails still stores what it pushed.
+    #[test]
+    fn a_bulk_pass_lays_the_rollup_out_exactly() {
+        let dir = crate::collectors::test_home("bulk-pass");
+        let store = Store::open(&dir.join("usage.db")).unwrap();
+        store.insert_events(&[ev("before", Some("/p/a"))]).unwrap();
+        let generation = store.generation();
+        let n = store
+            .ingest(|b| {
+                for i in 0..60_000i64 {
+                    let mut e = ev(&format!("bulk-{i}"), Some(["/p/a", "/p/b", "/p/c"][(i % 3) as usize]));
+                    e.ts = 1_700_000_000_000 + i * 97_000;
+                    e.model = Some(["gpt-5", "claude-opus-5", "gemini-4"][(i % 7 % 3) as usize].into());
+                    e.input_tokens = i % 500;
+                    b.push(e);
+                    b.flush_if_full().map_err(|e| e.to_string())?;
+                }
+                b.set_offset("zcode", "file", 99).map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 60_000);
+        assert!(store.generation() != generation);
+        assert_rollup_exact(&store);
+        assert_eq!(store.get_offset("zcode", "file"), Some(99));
+        let trigger = format!("usage_rollup_v{ROLLUP_VERSION}_insert");
+        let has_trigger = store
+            .writer()
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1")
+            .unwrap()
+            .exists([trigger])
+            .unwrap();
+        assert!(has_trigger, "triggers are back after the pass");
+        let cache: i64 = store.writer().pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap();
+        assert_eq!(cache, -CACHE_KIB);
+        // A later ordinary write still keeps the rollup exact through the triggers.
+        store.insert_events(&[ev("after", Some("/p/b"))]).unwrap();
+        assert_rollup_exact(&store);
+
+        let failed = store.ingest(|b| {
+            b.push(ev("pushed-then-failed", None));
+            Err("harness file vanished".into())
+        });
+        assert_eq!(failed.unwrap_err(), "harness file vanished");
+        let kept: i64 = store
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM usage_event WHERE source_event_id = 'pushed-then-failed'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+
+    /// One snapshot, checked before it replaces the last, rewritten weekly. A
+    /// copy that cannot be made never touches the last good one.
+    #[test]
+    fn a_weekly_snapshot_is_checked_and_replaced_whole() {
+        let dir = crate::collectors::test_home("snapshot");
+        let store = Store::open(&dir.join("tokentrail2.db")).unwrap();
+        let dest = dir.join("tokentrail2-backup.db");
+        assert_eq!(store.snapshot_path(), Some(dest.clone()));
+        let rows = |p: &Path| -> i64 {
+            let c = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+            c.query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap()
+        };
+        let (t0, day) = (1_800_000_000, 86_400);
+        store.insert_events(&[ev("a", None)]).unwrap();
+        assert!(store.snapshot_if_due(t0).unwrap());
+        assert_eq!(rows(&dest), 1);
+        store.insert_events(&[ev("b", None)]).unwrap();
+        assert!(!store.snapshot_if_due(t0 + 6 * day).unwrap());
+        assert_eq!(rows(&dest), 1);
+        assert!(store.snapshot_if_due(t0 + 7 * day).unwrap());
+        assert_eq!(rows(&dest), 2);
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.contains("backup"))
+            .collect();
+        files.sort();
+        assert_eq!(files, vec!["tokentrail2-backup.db"]);
+
+        // The copy's target is blocked: the snapshot fails and the old one stays.
+        let tmp = dest.with_extension("db.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        store.insert_events(&[ev("c", None)]).unwrap();
+        assert!(store.snapshot_if_due(t0 + 14 * day).is_err());
+        assert_eq!(rows(&dest), 2);
+        assert_eq!(store.get_watermark("backup_at"), t0 + 7 * day);
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        assert_eq!(test_store().snapshot_if_due(t0), Ok(false));
     }
 
     #[test]

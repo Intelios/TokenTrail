@@ -165,6 +165,13 @@ fn run(shared: &Shared, options: &Options) {
 
     let home = home();
     loop {
+        // Before the first pass too: a one-time re-read (a collector's new
+        // format) then always has a restore point from just before it.
+        match store.snapshot_if_due(now_ms() / 1000) {
+            Ok(true) => eprintln!("tokentrail: wrote the weekly snapshot"),
+            Ok(false) => {}
+            Err(e) => eprintln!("tokentrail: weekly snapshot failed: {e}"),
+        }
         let before = store.generation();
         for s in collectors::sync_all(&store, &home) {
             if let Some(e) = s.error {

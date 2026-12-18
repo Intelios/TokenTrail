@@ -9,7 +9,7 @@
 use super::sorted_glob;
 use crate::{
     models::{Source, UsageEvent},
-    store::Store,
+    store::{Batch, Store},
 };
 use serde::Deserialize;
 #[cfg(unix)]
@@ -70,27 +70,18 @@ fn parse(line: &str) -> Result<Option<UsageEvent>, String> {
     if r.v != 1 {
         return Err(format!("Unsupported WackCode usage version {}.", r.v));
     }
+    // Purposes and modes are additive in the contract: a value this build has
+    // never heard of is stored as written, so a WackCode release that adds one
+    // never stalls its ledger here. A record missing what makes it a call does.
     if r.id.is_empty()
         || r.session_id.is_empty()
         || r.model.is_empty()
         || r.provider.is_empty()
         || r.ts <= 0
         || r.duration_ms < 0
-        || ![
-            "chat",
-            "subagent",
-            "title",
-            "compaction",
-            "branch_summary",
-            "goal_verification",
-            "commit_message",
-            "step_summary",
-        ]
-        .contains(&r.purpose.as_str())
+        || r.purpose.is_empty()
         || !["completed", "failed", "cancelled"].contains(&r.outcome.as_str())
-        || r.mode
-            .as_ref()
-            .is_some_and(|m| !["code", "chat"].contains(&m.as_str()))
+        || r.mode.as_ref().is_some_and(|m| m.is_empty())
     {
         return Err("Invalid usage metadata.".into());
     }
@@ -129,17 +120,20 @@ fn parse(line: &str) -> Result<Option<UsageEvent>, String> {
 }
 
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
-    let mut processed = 0;
     let mut errors = Vec::new();
+    let mut files = Vec::new();
     // A folder that is missing reads as empty: most machines have only one of them.
     for (name, root) in roots(home) {
-        for path in sorted_glob(&format!("{}/*/*.jsonl", root.display()))? {
-            match collect_file(store, &path) {
-                Ok(n) => processed += n,
-                Err(e) => errors.push(format!("{name}: {e}")),
+        files.extend(sorted_glob(&format!("{}/*/*.jsonl", root.display()))?.into_iter().map(|p| (name, p)));
+    }
+    let processed = store.ingest(|b| {
+        for (name, path) in &files {
+            if let Err(e) = collect_file(b, path) {
+                errors.push(format!("{name}: {e}"));
             }
         }
-    }
+        Ok(())
+    })?;
     if errors.is_empty() {
         Ok(processed)
     } else {
@@ -150,7 +144,7 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         ))
     }
 }
-fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
+fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let mut file = File::open(path).map_err(|_| "Could not read usage segment.")?;
     let meta = file
         .metadata()
@@ -161,14 +155,14 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
     #[cfg(not(unix))]
     let identity = format!("{:?}", meta.created().ok());
     let key = format!("{}:{identity}", path.display());
-    let mut offset = store.get_offset("wackcode", &key).unwrap_or(0);
+    let mut offset = b.offset("wackcode", &key).unwrap_or(0);
     if meta.len() < offset {
         offset = 0;
     }
     // Verify the bytes immediately before the cursor as well, for in-place rewrites.
     if offset > 0 {
         let hash = boundary_hash(&mut file, offset)?;
-        if store.get_watermark(&format!("wackcode:boundary:{key}")) != hash {
+        if b.watermark(&format!("wackcode:boundary:{key}")) != hash {
             offset = 0;
         }
     }
@@ -179,21 +173,20 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
         .take(MAX_BATCH.min(meta.len().saturating_sub(offset)))
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read usage segment.")?;
-    let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
+    let Some(end) = bytes.iter().rposition(|c| *c == b'\n') else {
         if bytes.len() as u64 == MAX_BATCH {
             return Err("Usage record exceeds the read limit.".into());
         }
-        return Ok(0);
+        return Ok(());
     };
-    let mut events = Vec::new();
     let mut error = None;
     let mut consumed = 0;
-    for line in bytes[..=end].split_inclusive(|b| *b == b'\n') {
+    for line in bytes[..=end].split_inclusive(|c| *c == b'\n') {
         let parsed = std::str::from_utf8(line)
             .map_err(|_| "Invalid UTF-8 usage record.".to_string())
             .and_then(parse);
         match parsed {
-            Ok(Some(event)) => events.push(event),
+            Ok(Some(event)) => b.push(event),
             Ok(None) => {}
             Err(e) => {
                 error = Some(e);
@@ -202,20 +195,17 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
         }
         consumed += line.len() as u64;
     }
-    let n = store
-        .insert_events(&events)
-        .map_err(|_| "Could not import WackCode usage.")?;
     let next = offset + consumed;
-    // A failed cursor update causes a safe replay; event IDs make ingestion idempotent.
-    store.set_watermark(
-        &format!("wackcode:boundary:{key}"),
-        boundary_hash(&mut file, next)?,
-    );
-    store.set_offset("wackcode", &key, next);
-    if let Some(e) = error {
-        Err(e)
-    } else {
-        Ok(n)
+    // The cursor commits with the events it covers; a failed write replays safely,
+    // since event IDs make ingestion idempotent.
+    let stored = |e: rusqlite::Error| format!("Could not import WackCode usage: {e}");
+    b.set_watermark(&format!("wackcode:boundary:{key}"), boundary_hash(&mut file, next)?)
+        .map_err(stored)?;
+    b.set_offset("wackcode", &key, next).map_err(stored)?;
+    b.flush_if_full().map_err(stored)?;
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 fn boundary_hash(file: &mut File, offset: u64) -> Result<i64, String> {
@@ -324,17 +314,23 @@ mod tests {
         value["tokens"] = serde_json::json!({"input":-1,"output":0,"cache_read":0,"cache_write":0});
         assert!(parse(&value.to_string()).is_err());
         value["tokens"] = serde_json::json!({"input":1,"output":0,"cache_read":0,"cache_write":0});
-        // A record stamped chat mode parses; an unknown mode is rejected.
+        // A record stamped chat mode parses. Modes are additive: one this build
+        // has never heard of is stored as written, and only an empty one fails.
         value["mode"] = "chat".into();
         assert_eq!(parse(&value.to_string()).unwrap().unwrap().mode.as_deref(), Some("chat"));
         value["mode"] = "plan".into();
+        assert_eq!(parse(&value.to_string()).unwrap().unwrap().mode.as_deref(), Some("plan"));
+        value["mode"] = "".into();
         assert!(parse(&value.to_string()).is_err());
-        // WackCode 3.0's step summaries are a purpose of their own.
+        // WackCode 3.0's step summaries are a purpose of their own; purposes are
+        // additive too, so a newer one never stalls the ledger.
         value["mode"] = serde_json::Value::Null;
         value["purpose"] = "step_summary".into();
         assert_eq!(parse(&value.to_string()).unwrap().unwrap().purpose.as_deref(), Some("step_summary"));
-        value["purpose"] = "step_summaries".into();
-        assert!(parse(&value.to_string()).is_err(), "only the ledger's own spellings");
+        value["purpose"] = "plan_review".into();
+        assert_eq!(parse(&value.to_string()).unwrap().unwrap().purpose.as_deref(), Some("plan_review"));
+        value["purpose"] = "".into();
+        assert!(parse(&value.to_string()).is_err());
         value["purpose"] = "chat".into();
         value["mode"] = serde_json::Value::Null;
         assert!(parse(&value.to_string()).unwrap().is_some());

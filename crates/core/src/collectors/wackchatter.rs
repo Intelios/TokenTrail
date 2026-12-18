@@ -904,9 +904,15 @@ mod tests {
         // Models the bundled price list already knows cost what they cost; a roleplay
         // finetune it has never heard of gets no cost rather than a zero one, and still
         // contributes its tokens. This is what "tokens now, pricing later" looks like.
+        // An estimate is never priced, whatever its model.
+        let priced_estimates: i64 = store
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM usage_event WHERE estimated = 1 AND cost_usd IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(priced_estimates, 0);
         let unpriced: Vec<String> = store
             .read_conn()
-            .prepare("SELECT model FROM usage_event WHERE cost_usd IS NULL")
+            .prepare("SELECT model FROM usage_event WHERE cost_usd IS NULL AND estimated = 0")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()

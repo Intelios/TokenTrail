@@ -4,6 +4,7 @@ pub mod codex;
 pub mod deepseek_harness;
 pub mod devin;
 pub mod gemini;
+pub mod jsonl;
 pub mod opencode;
 pub mod vibe;
 pub mod wackchatter;
@@ -11,7 +12,7 @@ pub mod wackcode;
 pub mod zcode;
 
 use crate::models::{IngestStats, Source, SourceStatus};
-use crate::store::Store;
+use crate::store::{Batch, Store};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -47,7 +48,6 @@ pub fn source_status(home: &Path) -> Vec<SourceStatus> {
         (Source::Codex, home.join(".codex/sessions")),
         (Source::Opencode, home.join(".local/share/opencode")),
         (Source::Gemini, home.join(".gemini/tmp")),
-        (Source::Antigravity, home.join(".gemini/antigravity/conversations")),
         (Source::Devin, home.join(".local/share/devin/cli/sessions.db")),
         (Source::DeepseekHarness, deepseek_harness::root(home)),
         (Source::Vibe, vibe::root(home)),
@@ -63,8 +63,15 @@ pub fn source_status(home: &Path) -> Vec<SourceStatus> {
             found: p.exists(),
         })
         .collect();
-    // WackCode's release and dev builds keep separate ledgers, so each folder gets its own
-    // row under the one source.
+    // The Antigravity app and CLI keep separate conversation folders, and WackCode's
+    // release and dev builds separate ledgers: each folder gets its own row under the
+    // one source.
+    rows.extend(antigravity::roots(home).into_iter().map(|(name, p)| SourceStatus {
+        source: Source::Antigravity.as_str().into(),
+        display: name.into(),
+        path: p.display().to_string(),
+        found: p.exists(),
+    }));
     rows.extend(wackcode::roots(home).into_iter().map(|(name, p)| SourceStatus {
         source: Source::WackCode.as_str().into(),
         display: name.into(),
@@ -72,6 +79,32 @@ pub fn source_status(home: &Path) -> Vec<SourceStatus> {
         found: p.exists(),
     }));
     rows
+}
+
+/// Whether `source`'s stored rows came from an older version of its collector:
+/// its `FORMAT` is ahead of the `<source>_format` watermark.
+pub(crate) fn format_behind(b: &Batch<'_>, source: &str, format: i64) -> bool {
+    b.watermark(&format!("{source}_format")) < format
+}
+
+/// The one-time re-read after a collector changes what it stores. When its
+/// `format` is ahead of the stored `<source>_format`, the cursors whose key
+/// matches the LIKE pattern `cursors` are cleared, so this pass reads everything
+/// still on disk, and the format is recorded. Only ever upserts: history the
+/// harness has since deleted stays exactly as stored.
+///
+/// Bump a collector's `FORMAT` only when its output changes: an unchanged
+/// collector re-reading everything would cost time and correct nothing.
+/// `cursors` must cover only cursors (WackChatter keeps its known library paths
+/// in the same table).
+pub(crate) fn reread_once(b: &mut Batch<'_>, source: &str, format: i64, cursors: &str) -> Result<bool, String> {
+    if !format_behind(b, source, format) {
+        return Ok(false);
+    }
+    let marker = format!("{source}_format");
+    b.clear_cursors(cursors).map_err(|e| format!("{source} re-read: {e}"))?;
+    b.set_watermark(&marker, format).map_err(|e| format!("{source} re-read: {e}"))?;
+    Ok(true)
 }
 
 /// Read only the complete new lines appended since `offset`.

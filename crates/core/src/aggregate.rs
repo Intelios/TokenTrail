@@ -6417,11 +6417,17 @@ mod tests {
             .read_conn()
             .execute("UPDATE usage_event SET cost_usd=NULL WHERE source_event_id='cover-2'", [])
             .unwrap();
+        // Ingest never prices an estimate; force one anyway (an older build's row)
+        // to prove the comparison still keeps it out of every cost figure.
+        store
+            .read_conn()
+            .execute("UPDATE usage_event SET cost_usd=0.5 WHERE source_event_id='cover-3'", [])
+            .unwrap();
         let estimated_cost: Option<f64> = store
             .read_conn()
             .query_row("SELECT cost_usd FROM usage_event WHERE source_event_id='cover-3'", [], |r| r.get(0))
             .unwrap();
-        assert!(estimated_cost.is_some(), "the live ingest path can leave a cost on an estimate");
+        assert!(estimated_cost.is_some());
         {
             let conn = store.read_conn();
             for alias in ["/raw/a", "/raw/b"] {

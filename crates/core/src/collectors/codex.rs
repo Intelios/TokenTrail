@@ -1,7 +1,10 @@
-use crate::collectors::{parse_ts_ms, read_tail, sorted_glob};
+use crate::collectors::jsonl::{for_each_line, lines_between, Text};
+use crate::collectors::{parse_ts_ms, sorted_glob};
 use crate::models::{Source, UsageEvent};
-use crate::store::Store;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use crate::store::{Batch, Store};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 struct SessionMeta {
@@ -10,109 +13,165 @@ struct SessionMeta {
     is_subagent: bool,
 }
 
+/// The lines a pass acts on: a model named anywhere, or a usage event. Every
+/// other line (messages, tool calls and their output) is skipped unparsed.
+const WANTED: &[&str] = &["\"model\"", "token_count"];
+
+/// Cursors are keyed by the rollout's file name, which is unique per thread
+/// (its start time and thread uuid), not by its path: Codex moves a finished
+/// rollout from `sessions/YYYY/MM/DD/` into `archived_sessions/`, and a cursor
+/// keyed by path read every archived file again in full.
+const CURSORS_BY_NAME: &str = "codex_cursors_by_name";
+
 /// Codex CLI rollouts: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl (+ flat
 /// archived_sessions/). Each turn emits a token_count event; we take the
 /// per-turn `last_token_usage` delta, never the cumulative total.
 /// Forked threads replay the parent's events, so the dedup key includes the
 /// token tuple itself: an identical (thread, ts, usage) replay is ignored.
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
-    let mut files: Vec<PathBuf> = sorted_glob(&format!("{}/.codex/sessions/**/*.jsonl", home.display()))?;
-    files.extend(sorted_glob(&format!("{}/.codex/archived_sessions/*.jsonl", home.display()))?);
-    if files.is_empty() {
+    let mut found: Vec<PathBuf> = sorted_glob(&format!("{}/.codex/sessions/**/*.jsonl", home.display()))?;
+    found.extend(sorted_glob(&format!("{}/.codex/archived_sessions/*.jsonl", home.display()))?);
+    if found.is_empty() {
         return Ok(0);
     }
-    let mut processed = 0usize;
-    for path in files {
-        let key = path.display().to_string();
-        let offset = store.get_offset("codex", &key).unwrap_or(0);
-        let (tail, new_offset) = read_tail(&path, offset).map_err(|e| format!("read {key}: {e}"))?;
-        if tail.is_empty() {
-            if new_offset != offset {
-                store.set_offset("codex", &key, new_offset);
-            }
-            continue;
+    // One file per name. Mid-move a rollout can sit in both folders; reading the
+    // longer copy keeps one cursor from bouncing between the two lengths.
+    let mut files: BTreeMap<String, (u64, PathBuf)> = BTreeMap::new();
+    for path in found {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(String::from) else { continue };
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if files.get(&name).is_none_or(|(l, _)| len > *l) {
+            files.insert(name, (len, path));
         }
-        let meta = read_meta(&path);
-        let mut current_model: Option<String> = None;
-        let mut current_ns: Option<String> = None;
-        // Lazily scanned once per file: the last model named before this tail
-        // begins. A token_count can arrive in a tail whose turn_context line
-        // (the only place Codex names the model) was consumed by an earlier
-        // sync — e.g. guardian-review threads, which state their model once at
-        // the top and then only emit usage.
-        let mut head_model: Option<Option<(String, Option<String>)>> = None;
-        let mut events = Vec::new();
-        for line in tail.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            let payload = v.get("payload");
-            if let Some(m) = payload.and_then(|p| p.get("model")).and_then(|x| x.as_str()) {
-                // proxy-routed models arrive namespaced "provider/model"
-                // (e.g. "qwen-cloud/qwen3.8-max"): the model is the suffix
-                let (model, ns) = split_namespaced(m);
-                current_model = Some(model);
-                current_ns = ns;
-            }
-            if v.get("type").and_then(|x| x.as_str()) != Some("event_msg") {
-                continue;
-            }
-            if payload.and_then(|p| p.get("type")).and_then(|x| x.as_str()) != Some("token_count") {
-                continue;
-            }
-            let Some(info) = payload.and_then(|p| p.get("info")) else { continue };
-            let Some((input, cr, cw, out, reasoning)) =
-                info.get("last_token_usage").and_then(usage_from)
-            else {
-                continue;
-            };
-            let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_ts_ms) else {
-                continue;
-            };
-            let sid = meta.session_id.clone().unwrap_or_default();
-            // Prefer this file's own head over the session's last stored model:
-            // the head names the model of the turn being reported, while the
-            // store lookup would attribute a side-thread's usage (guardian
-            // reviews) to the parent session's model.
-            let (model, ns) = if let Some(m) = current_model.clone() {
-                (Some(m), current_ns.clone())
-            } else {
-                let scanned = head_model.get_or_insert_with(|| scan_head_model(&path, offset));
-                match scanned {
-                    Some((m, ns)) => (Some(m.clone()), ns.clone()),
-                    None => (store.latest_session_model("codex", &sid), None),
-                }
-            };
-            events.push(UsageEvent {
-                source: Source::Codex,
-                // Identity keys on the raw provider tuple — never the normalized
-                // counts — so re-reading the same history upserts in place even
-                // after normalization rules change.
-                source_event_id: format!("{sid}:{ts}:{input}:{out}"),
-                ts,
-                session_id: (!sid.is_empty()).then_some(sid),
-                project: meta.cwd.clone(),
-                provider: ns.or_else(|| Some("openai".into())),
-                provider_name: None,
-                model,
-                // Codex `input_tokens` is the total input side: upstream
-                // `TokenUsage::non_cached_input()` subtracts both cache buckets.
-                // Storing it whole would bill cache hits at the full input rate.
-                input_tokens: (input - cr - cw).max(0),
-                output_tokens: out,
-                reasoning_tokens: Some(reasoning),
-                cache_read_tokens: cr,
-                cache_write_tokens: cw,
-                cache_write_1h_tokens: None,
-                duration_ms: None,
-                ttft_ms: None,
-                is_subagent: meta.is_subagent,
-                estimated: false,
-                purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
-            });
-        }
-        processed += store.insert_events(&events).map_err(|e| format!("codex insert: {e}"))?;
-        store.set_offset("codex", &key, new_offset);
     }
-    Ok(processed)
+    store.ingest(|b| {
+        if b.watermark(CURSORS_BY_NAME) < 1 {
+            key_cursors_by_name(b).map_err(|e| format!("codex cursors: {e}"))?;
+        }
+        for (name, (_, path)) in files {
+            collect_file(b, &name, &path)?;
+        }
+        Ok(())
+    })
+}
+
+fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path) -> Result<(), String> {
+    let offset = b.offset("codex", name).unwrap_or(0);
+    let mut meta: Option<SessionMeta> = None;
+    let mut current_model: Option<String> = None;
+    let mut current_ns: Option<String> = None;
+    // Lazily scanned once per file: the last model named before this tail
+    // begins. A token_count can arrive in a tail whose turn_context line
+    // (the only place Codex names the model) was consumed by an earlier
+    // sync — e.g. guardian-review threads, which state their model once at
+    // the top and then only emit usage.
+    let mut head_model: Option<Option<(String, Option<String>)>> = None;
+    let end = for_each_line(path, offset, WANTED, |line, _| {
+        let Ok(v) = serde_json::from_str::<Line>(line) else { return Ok(()) };
+        let payload = v.payload.unwrap_or_default();
+        if let Some(m) = payload.model.0.as_deref() {
+            // proxy-routed models arrive namespaced "provider/model"
+            // (e.g. "qwen-cloud/qwen3.8-max"): the model is the suffix
+            let (model, ns) = split_namespaced(m);
+            current_model = Some(model);
+            current_ns = ns;
+        }
+        if v.kind.0.as_deref() != Some("event_msg") || payload.kind.0.as_deref() != Some("token_count") {
+            return Ok(());
+        }
+        let Some(info) = payload.info else { return Ok(()) };
+        let Some((input, cr, cw, out, reasoning)) = info.get("last_token_usage").and_then(usage_from) else {
+            return Ok(());
+        };
+        let Some(ts) = v.timestamp.0.as_deref().and_then(parse_ts_ms) else { return Ok(()) };
+        let meta = meta.get_or_insert_with(|| read_meta(path));
+        let sid = meta.session_id.clone().unwrap_or_default();
+        // Prefer this file's own head over the session's last stored model:
+        // the head names the model of the turn being reported, while the
+        // store lookup would attribute a side-thread's usage (guardian
+        // reviews) to the parent session's model.
+        let (model, ns) = if let Some(m) = current_model.clone() {
+            (Some(m), current_ns.clone())
+        } else {
+            let scanned = head_model.get_or_insert_with(|| scan_head_model(path, offset));
+            match scanned {
+                Some((m, ns)) => (Some(m.clone()), ns.clone()),
+                None => (b.latest_session_model("codex", &sid), None),
+            }
+        };
+        b.push(UsageEvent {
+            source: Source::Codex,
+            // Identity keys on the raw provider tuple — never the normalized
+            // counts — so re-reading the same history upserts in place even
+            // after normalization rules change.
+            source_event_id: format!("{sid}:{ts}:{input}:{out}"),
+            ts,
+            session_id: (!sid.is_empty()).then_some(sid),
+            project: meta.cwd.clone(),
+            provider: ns.or_else(|| Some("openai".into())),
+            provider_name: None,
+            model,
+            // Codex `input_tokens` is the total input side: upstream
+            // `TokenUsage::non_cached_input()` subtracts both cache buckets.
+            // Storing it whole would bill cache hits at the full input rate.
+            input_tokens: (input - cr - cw).max(0),
+            output_tokens: out,
+            reasoning_tokens: Some(reasoning),
+            cache_read_tokens: cr,
+            cache_write_tokens: cw,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: meta.is_subagent,
+            estimated: false,
+            purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
+        });
+        b.flush_if_full().map_err(|e| format!("codex insert: {e}"))
+    })?;
+    if end != offset {
+        b.set_offset("codex", name, end).map_err(|e| format!("codex cursor: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Once: move every path-keyed cursor to its file name, keeping the furthest
+/// offset where a rollout was tracked under both of its folders.
+fn key_cursors_by_name(b: &mut Batch<'_>) -> rusqlite::Result<()> {
+    let conn = b.conn();
+    let rows: Vec<(String, i64)> = conn
+        .prepare("SELECT path, offset FROM ingest_state WHERE source = 'codex' AND path LIKE '%/%'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (path, offset) in rows {
+        let name = Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path).to_string();
+        conn.execute(
+            "INSERT INTO ingest_state(source, path, offset, updated_at) VALUES('codex', ?1, ?2, strftime('%s','now'))
+             ON CONFLICT(source, path) DO UPDATE SET offset = MAX(offset, excluded.offset)",
+            rusqlite::params![name, offset],
+        )?;
+    }
+    conn.execute("DELETE FROM ingest_state WHERE source = 'codex' AND path LIKE '%/%'", [])?;
+    b.set_watermark(CURSORS_BY_NAME, 1)
+}
+
+/// The parts of a rollout line a pass reads; message bodies and tool output
+/// are skipped by the parser, never built.
+#[derive(Deserialize)]
+struct Line {
+    #[serde(default)]
+    timestamp: Text,
+    #[serde(default, rename = "type")]
+    kind: Text,
+    payload: Option<Payload>,
+}
+
+#[derive(Default, Deserialize)]
+struct Payload {
+    #[serde(default)]
+    model: Text,
+    #[serde(default, rename = "type")]
+    kind: Text,
+    info: Option<serde_json::Value>,
 }
 
 /// (input, cache_read, cache_write, output, reasoning) from a TokenUsage
@@ -151,24 +210,20 @@ fn scan_head_model(path: &Path, offset: u64) -> Option<(String, Option<String>)>
     if offset == 0 {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
     let start = offset.saturating_sub(HEAD_SCAN_CAP);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    (&mut file).take(offset - start).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
     let mut last = None;
     // When the window starts mid-file the first line is partial; skip it.
-    let mut lines = text.lines();
-    if start > 0 {
-        lines.next();
-    }
-    for line in lines {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if let Some(m) = v.get("payload").and_then(|p| p.get("model")).and_then(|x| x.as_str()) {
-            last = Some(split_namespaced(m));
+    let mut first = start > 0;
+    lines_between(path, start, offset, &[], |line, _| {
+        if std::mem::take(&mut first) || !line.contains("\"model\"") {
+            return Ok(());
         }
-    }
+        if let Some(m) = serde_json::from_str::<Line>(line).ok().and_then(|v| v.payload?.model.0) {
+            last = Some(split_namespaced(&m));
+        }
+        Ok(())
+    })
+    .ok()?;
     last
 }
 
@@ -350,6 +405,55 @@ mod tests {
         // Steady state: nothing new, nothing duplicated.
         assert_eq!(collect(&store, &home).unwrap(), 0);
         assert_eq!(snapshot(&store).len(), 3);
+    }
+
+    const SAMPLE: &str = "rollout-2026-08-02T12-00-00-11111111-2222-3333-4444-555555555555.jsonl";
+
+    /// Codex moves a finished rollout into archived_sessions/. Its cursor follows
+    /// the file name, so the move reads nothing, and a turn appended afterwards
+    /// is still picked up.
+    #[test]
+    fn an_archived_rollout_keeps_its_cursor() {
+        let home = test_home("codex-archive");
+        let store = test_store("codex-archive");
+        seed(&home);
+        assert_eq!(collect(&store, &home).unwrap(), 2);
+        let archived = home.join(".codex/archived_sessions");
+        std::fs::create_dir_all(&archived).unwrap();
+        let moved = archived.join(SAMPLE);
+        std::fs::rename(home.join(".codex/sessions/2026/08/02").join(SAMPLE), &moved).unwrap();
+        let len = std::fs::metadata(&moved).unwrap().len();
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        assert_eq!(store.get_offset("codex", SAMPLE), Some(len));
+        let mut body = std::fs::read_to_string(&moved).unwrap();
+        body.push_str(concat!(
+            r#"{"timestamp":"2026-08-02T12:09:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":9,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}}}"#,
+            "\n"
+        ));
+        std::fs::write(&moved, body).unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        let n: i64 = store.read_conn().query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    /// Cursors stored by path (before this layout) move to file names once,
+    /// keeping the furthest offset of a rollout seen in both folders.
+    #[test]
+    fn path_cursors_move_to_file_names_once() {
+        let home = test_home("codex-rekey");
+        let store = test_store("codex-rekey");
+        seed(&home);
+        let live = home.join(".codex/sessions/2026/08/02").join(SAMPLE);
+        let len = std::fs::metadata(&live).unwrap().len();
+        store.set_offset("codex", &live.display().to_string(), len);
+        store.set_offset("codex", &format!("/old/archived_sessions/{SAMPLE}"), 10);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        assert_eq!(store.get_offset("codex", SAMPLE), Some(len));
+        let left: i64 = store
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM ingest_state WHERE source = 'codex' AND path LIKE '%/%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// Restoring an older backup of a rollout file leaves it shorter than the

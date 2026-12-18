@@ -1,47 +1,69 @@
-use crate::collectors::{clean_model, parse_ts_ms, read_tail, sorted_glob};
+use crate::collectors::jsonl::{for_each_line, Flag, Text};
+use crate::collectors::{clean_model, parse_ts_ms, sorted_glob};
 use crate::models::{Source, UsageEvent};
 use crate::store::Store;
+use serde::Deserialize;
 use std::path::Path;
 
 /// Claude Code writes one JSONL per session under ~/.claude/projects/…,
-/// with the Anthropic usage object on every assistant message.
+/// with the Anthropic usage object on every assistant message. One call
+/// streams as one line per content block, each repeating the call's ids and
+/// usage; the batch keeps the last of them.
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let root = home.join(".claude/projects");
     if !root.exists() {
         return Ok(0);
     }
     let files = sorted_glob(&format!("{}/**/*.jsonl", root.display()))?;
-    let mut processed = 0usize;
-    for path in files {
-        let key = path.display().to_string();
-        let offset = store.get_offset("claude_code", &key).unwrap_or(0);
-        let (tail, new_offset) = read_tail(&path, offset).map_err(|e| format!("read {key}: {e}"))?;
-        if tail.is_empty() {
-            if new_offset != offset {
-                store.set_offset("claude_code", &key, new_offset);
-            }
-            continue;
-        }
-        let is_sub_path = key.contains("subagents");
-        let mut events = Vec::new();
-        for line in tail.lines() {
-            if !line.contains("\"usage\":{") {
-                continue;
-            }
-            if let Some(ev) = parse_line(line, is_sub_path) {
-                events.push(ev);
+    store.ingest(|b| {
+        for path in files {
+            let key = path.display().to_string();
+            let offset = b.offset("claude_code", &key).unwrap_or(0);
+            let is_sub_path = key.contains("subagents");
+            let end = for_each_line(&path, offset, &["\"usage\":{"], |line, _| {
+                if let Some(ev) = parse_line(line, is_sub_path) {
+                    b.push(ev);
+                }
+                b.flush_if_full().map_err(|e| format!("claude insert: {e}"))
+            })?;
+            if end != offset {
+                b.set_offset("claude_code", &key, end).map_err(|e| format!("claude cursor: {e}"))?;
             }
         }
-        processed += store.insert_events(&events).map_err(|e| format!("claude insert: {e}"))?;
-        store.set_offset("claude_code", &key, new_offset);
-    }
-    Ok(processed)
+        Ok(())
+    })
+}
+
+/// The parts of a log line a call needs. Everything else in it — the message
+/// content, tool input and output — is skipped by the parser, never built.
+#[derive(Deserialize)]
+struct Line {
+    #[serde(default)]
+    timestamp: Text,
+    #[serde(default, rename = "sessionId")]
+    session_id: Text,
+    #[serde(default)]
+    cwd: Text,
+    #[serde(default, rename = "requestId")]
+    request_id: Text,
+    #[serde(default, rename = "isSidechain")]
+    is_sidechain: Flag,
+    message: Option<Message>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default)]
+    id: Text,
+    #[serde(default)]
+    model: Text,
+    usage: Option<serde_json::Value>,
 }
 
 fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    let msg = v.get("message")?;
-    let usage = msg.get("usage")?;
+    let v: Line = serde_json::from_str(line).ok()?;
+    let msg = v.message?;
+    let usage = msg.usage?;
     let get = |k: &str| usage.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
     let (input, output, cr, cw_total) =
         (get("input_tokens"), get("output_tokens"), get("cache_read_input_tokens"), get("cache_creation_input_tokens"));
@@ -68,9 +90,9 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
     if input + output + cr + cw == 0 {
         return None; // empty "usage":{} sidechain markers
     }
-    let ts = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_ts_ms)?;
-    let msg_id = msg.get("id").and_then(|x| x.as_str()).unwrap_or("");
-    let request_id = v.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+    let ts = v.timestamp.0.as_deref().and_then(parse_ts_ms)?;
+    let msg_id = msg.id.0.as_deref().unwrap_or("");
+    let request_id = v.request_id.0.as_deref().unwrap_or("");
     let source_event_id = if !msg_id.is_empty() || !request_id.is_empty() {
         format!("{msg_id}:{request_id}")
     } else {
@@ -80,11 +102,11 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
         source: Source::ClaudeCode,
         source_event_id,
         ts,
-        session_id: v.get("sessionId").and_then(|x| x.as_str()).map(String::from),
-        project: v.get("cwd").and_then(|x| x.as_str()).map(String::from),
+        session_id: v.session_id.0,
+        project: v.cwd.0,
         provider: Some("anthropic".into()),
         provider_name: None,
-        model: msg.get("model").and_then(|x| x.as_str()).map(clean_model),
+        model: msg.model.0.as_deref().map(clean_model),
         input_tokens: input,
         output_tokens: output,
         reasoning_tokens: usage
@@ -95,8 +117,7 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
         cache_write_1h_tokens: cw_1h,
         duration_ms: None,
         ttft_ms: None,
-        is_subagent: is_sub_path
-            || v.get("isSidechain").and_then(|x| x.as_bool()).unwrap_or(false),
+        is_subagent: is_sub_path || v.is_sidechain.0.unwrap_or(false),
         // Harnesses report real usage; nothing here is guessed.
         estimated: false,
         purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
