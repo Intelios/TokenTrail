@@ -1,6 +1,6 @@
-use crate::collectors::{clean_model, parse_ts_ms, sorted_glob};
+use crate::collectors::{clean_model, mtime_ns, parse_ts_ms, sorted_glob};
 use crate::models::{Source, UsageEvent};
-use crate::store::{open_readonly, Store, WackContext};
+use crate::store::{open_readonly, Batch, Store, WackContext};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -33,11 +33,24 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     if !dir.exists() {
         return Ok(0);
     }
-    // The database half never fails the sync: a library that has moved, been deleted, or
-    // is mid-write is a normal state, and the log is still worth reading.
-    let log = collect_log(store, &dir);
-    let db = collect_db(store, &dir).unwrap_or(0);
-    log.map(|n| n + db)
+    let files = log_files(&dir)?;
+    let mut errors = Vec::new();
+    let processed = store.ingest(|b| {
+        for path in &files {
+            if let Err(e) = collect_file(b, path) {
+                errors.push(e);
+            }
+        }
+        // The database half never fails the sync: a library that has moved, been deleted,
+        // or is mid-write is a normal state, and the log is still worth reading.
+        collect_db(b, &dir);
+        Ok(())
+    })?;
+    if errors.is_empty() {
+        Ok(processed)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +59,7 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
 
 /// Retained v2 segments plus both surviving legacy files; one cursor per file identity.
 const MAX_BATCH: u64 = 4 * 1024 * 1024;
-fn collect_log(store: &Store, dir: &Path) -> Result<usize, String> {
+fn log_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = sorted_glob(&format!("{}/usage/v2/*/*.jsonl", dir.display()))?;
     for name in ["usage.jsonl.1", "usage.jsonl"] {
         let p = dir.join(name);
@@ -54,21 +67,13 @@ fn collect_log(store: &Store, dir: &Path) -> Result<usize, String> {
             files.push(p);
         }
     }
-    let mut total = 0;
-    let mut errors = Vec::new();
-    for path in files {
-        match collect_file(store, &path) {
-            Ok(n) => total += n,
-            Err(e) => errors.push(e),
-        }
-    }
-    if errors.is_empty() {
-        Ok(total)
-    } else {
-        Err(errors.join("; "))
-    }
+    Ok(files)
 }
-fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
+
+/// One ledger file. Its two cursors (the offset, and a hash of the bytes just
+/// before it that catches an in-place rewrite) are written only when they move,
+/// so an idle sync writes nothing.
+fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let mut file = File::open(path).map_err(|_| "Could not read usage segment.")?;
     let meta = file
         .metadata()
@@ -79,15 +84,21 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
     #[cfg(not(unix))]
     let identity = format!("{:?}", meta.created().ok());
     let key = format!("{}:{identity}", path.display());
-    let mut offset = store.get_offset("wackchatter:ledger-v2", &key).unwrap_or(0);
+    let boundary_key = format!("wackchatter:boundary:{key}");
+    let stored_offset = b.offset("wackchatter:ledger-v2", &key).unwrap_or(0);
+    let stored_hash = b.watermark(&boundary_key);
+    let mut offset = stored_offset;
     if meta.len() < offset {
         offset = 0;
     }
     // Verify the bytes immediately before the cursor as well, for in-place rewrites.
+    let mut hash_at_offset = None;
     if offset > 0 {
         let hash = boundary_hash(&mut file, offset)?;
-        if store.get_watermark(&format!("wackchatter:boundary:{key}")) != hash {
+        if stored_hash != hash {
             offset = 0;
+        } else {
+            hash_at_offset = Some(hash);
         }
     }
     file.seek(SeekFrom::Start(offset))
@@ -97,17 +108,16 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
         .take(MAX_BATCH.min(meta.len().saturating_sub(offset)))
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read usage segment.")?;
-    let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
-        if bytes.len() as u64 == MAX_BATCH {
-            return Err("Usage record exceeds the read limit.".into());
+    let end = match bytes.iter().rposition(|c| *c == b'\n') {
+        Some(end) => end + 1,
+        None if bytes.len() as u64 == MAX_BATCH => {
+            return Err("Usage record exceeds the read limit.".into())
         }
-        return Ok(0);
+        None => 0,
     };
-    let mut events = Vec::new();
-    let mut contexts = Vec::new();
     let mut error = None;
     let mut consumed = 0;
-    for line in bytes[..=end].split_inclusive(|b| *b == b'\n') {
+    for line in bytes[..end].split_inclusive(|c| *c == b'\n') {
         let parsed = std::str::from_utf8(line)
             .map_err(|_| "Invalid UTF-8 usage record.".to_string())
             .and_then(|line| {
@@ -116,20 +126,18 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
                 if !matches!(value["v"].as_i64(), Some(1 | 2)) {
                     return Err("Unsupported WackChatter usage version".to_string());
                 }
-                if let Some(event) = parse_log_line(line) {
-                    contexts.push(WackContext {
+                Ok(parse_log_line(line).map(|event| {
+                    let context = WackContext {
                         rank: 2,
                         library_id: value["library_id"].as_str().map(String::from),
                         character_id: value["character"].as_str().map(String::from),
                         legacy_id: None,
-                    });
-                    Ok(Some(event))
-                } else {
-                    Ok(None)
-                }
+                    };
+                    (event, context)
+                }))
             });
         match parsed {
-            Ok(Some(event)) => events.push(event),
+            Ok(Some((event, context))) => b.push_with_context(event, context),
             Ok(None) => {}
             Err(e) => {
                 error.get_or_insert(e);
@@ -137,20 +145,25 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
         }
         consumed += line.len() as u64;
     }
-    let n = store
-        .insert_wackchatter(&events, &contexts)
-        .map_err(|_| "Could not import WackChatter usage.")?;
     let next = offset + consumed;
-    // A failed cursor update causes a safe replay; event IDs make ingestion idempotent.
-    store.set_watermark(
-        &format!("wackchatter:boundary:{key}"),
-        boundary_hash(&mut file, next)?,
-    );
-    store.set_offset("wackchatter:ledger-v2", &key, next);
-    if let Some(e) = error {
-        Err(e)
-    } else {
-        Ok(n)
+    // The cursors commit with the events they cover; a failed write replays safely,
+    // since event IDs make ingestion idempotent.
+    let stored = |e: rusqlite::Error| format!("Could not import WackChatter usage: {e}");
+    let hash = match hash_at_offset {
+        Some(h) if next == offset => h,
+        _ => boundary_hash(&mut file, next)?,
+    };
+    if hash != stored_hash {
+        b.set_watermark(&boundary_key, hash).map_err(stored)?;
+    }
+    if next != stored_offset {
+        b.set_offset("wackchatter:ledger-v2", &key, next)
+            .map_err(stored)?;
+    }
+    b.flush_if_full().map_err(stored)?;
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 fn boundary_hash(file: &mut File, offset: u64) -> Result<i64, String> {
@@ -284,6 +297,11 @@ pub(crate) fn library_key(data_dir: &Path) -> String {
 
 /// One SQL shape for both transcript tables.
 ///
+/// Parents first (`CROSS JOIN` fixes SQLite's join order): only the chats or
+/// sessions modified since the cursor are visited, and their messages come by
+/// the `(parent, position)` index. Left to itself the planner walked every
+/// message of the library and filtered chats afterwards, on every sync.
+///
 /// `json_each` over `swipe_info` yields one row per swipe, which is one row per
 /// generation — a re-roll is a separate request and a separate charge. User turns and
 /// position 0 are excluded for the reason WackChatter's own stats exclude them: a
@@ -302,7 +320,7 @@ fn swipe_query(table: &str, parent: &str, owner: &str, extra_where: &str) -> Str
                 json_extract(s.value, '$.send_date'),
                 {owner},
                 p.modified
-         FROM {table} m, json_each(m.swipe_info) s, {parent} p
+         FROM {parent} p CROSS JOIN {table} m CROSS JOIN json_each(m.swipe_info) s
          WHERE p.id = m.{parent_key} AND m.is_user = 0 AND m.position > 0
            AND p.modified >= ?1 {extra_where}",
         parent_key = if parent == "chats" {
@@ -339,32 +357,38 @@ type SwipeRow = (
 /// each library as it appears and reading all of them makes "WackChatter" one source
 /// regardless of how many libraries are behind it. Each keeps its own cursor, so this
 /// costs one cheap no-op query per idle library per sync.
-fn collect_db(store: &Store, dir: &Path) -> Option<usize> {
+fn collect_db(b: &mut Batch<'_>, dir: &Path) {
     const REGISTRY: &str = "wackchatter:library";
     if let Some(current) = pointed_library(dir) {
-        store.remember_path(REGISTRY, &current.display().to_string());
+        let _ = b.remember_path(REGISTRY, &current.display().to_string());
     }
-    let mut processed = 0usize;
-    for path in store.known_paths(REGISTRY) {
-        processed += collect_library(store, Path::new(&path)).unwrap_or(0);
+    for path in b.known_paths(REGISTRY) {
+        collect_library(b, Path::new(&path));
     }
-    Some(processed)
 }
 
 /// One library. `None` when it cannot be opened — a folder that has been deleted, or a
 /// drive that is not plugged in right now. Neither is an error worth failing a sync over.
-fn collect_library(store: &Store, data_dir: &Path) -> Option<usize> {
+fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
     let db = data_dir.join("chats.db");
     if !db.exists() {
         return None;
     }
-    let conn = open_readonly(&db).ok()?;
     let library = library_key(data_dir);
-    store
-        .remember_wackchatter_library(&data_dir.to_string_lossy(), &library)
+    b.remember_wackchatter_library(&data_dir.to_string_lossy(), &library)
         .ok()?;
+    // A library whose database and WAL are untouched since the last read is not
+    // opened: the query's overlap would otherwise re-read the newest chat whole
+    // on every idle sync. Taken before reading, so a save that lands mid-read
+    // leaves a newer mtime and the next sync reads again.
+    let wal = data_dir.join("chats.db-wal");
+    let mtime = mtime_ns(&db).max(mtime_ns(&wal));
+    let mtime_key = format!("wackchatter:mtime:{}", db.display());
+    if mtime > 0 && mtime <= b.watermark(&mtime_key) {
+        return Some(());
+    }
+    let conn = open_readonly(&db).ok()?;
 
-    let mut processed = 0usize;
     // Two cursors per library, because the two tables advance independently: a week of
     // Co-Creator work must not be skipped because a chat was touched more recently.
     for (table, parent, owner, prefix, scope) in [
@@ -380,9 +404,10 @@ fn collect_library(store: &Store, data_dir: &Path) -> Option<usize> {
         let key = &format!("wackchatter:{scope}:{library}");
         // Overlapping the watermark covers the window between a swipe being written and
         // its chat's `modified` settling, the same guard opencode.rs uses.
-        let upgraded = store.get_watermark(&format!("{key}:context-v2")) > 0;
+        let upgraded = b.watermark(&format!("{key}:context-v2")) > 0;
+        let stored = b.watermark(key);
         let watermark = if upgraded {
-            store.get_watermark(key).saturating_sub(OVERLAP_MS)
+            stored.saturating_sub(OVERLAP_MS)
         } else {
             0
         };
@@ -427,8 +452,6 @@ fn collect_library(store: &Store, data_dir: &Path) -> Option<usize> {
             continue;
         };
 
-        let mut events = Vec::new();
-        let mut contexts = Vec::new();
         // The cursor has to be over the column the query filters on. Advancing it by the
         // event's own timestamp instead compares two different clocks — `gen_finished` is
         // when the provider stopped writing, `modified` is when the chat was next saved —
@@ -456,21 +479,27 @@ fn collect_library(store: &Store, data_dir: &Path) -> Option<usize> {
                 }
                 .into(),
             );
-            contexts.push(WackContext {
+            let context = WackContext {
                 rank: 1,
                 library_id: Some(library.clone()),
                 character_id: character,
                 legacy_id: legacy,
-            });
-            events.push(ev);
+            };
+            b.push_with_context(ev, context);
         }
-        processed += store.insert_wackchatter(&events, &contexts).ok()?;
-        store.set_watermark(&format!("{key}:context-v2"), 1);
-        if max_modified > 0 {
-            store.set_watermark(key, max_modified);
+        // Written only when they move, so an idle sync writes nothing.
+        if !upgraded {
+            b.set_watermark(&format!("{key}:context-v2"), 1).ok()?;
         }
+        if max_modified > 0 && max_modified != stored {
+            b.set_watermark(key, max_modified).ok()?;
+        }
+        b.flush_if_full().ok()?;
     }
-    Some(processed)
+    if mtime > 0 {
+        b.set_watermark(&mtime_key, mtime).ok()?;
+    }
+    Some(())
 }
 
 fn from_swipe(row: SwipeRow, prefix: &str) -> Option<UsageEvent> {
@@ -741,6 +770,74 @@ mod tests {
     /// no prompt side, and no generation id, because none of that existed when it was
     /// written. Its identity comes from its place in the transcript instead.
     const LEGACY_SWIPE: &str = r#"[{"send_date":"2026-01-02T03:04:05.000Z","extra":{"api":"openrouter","model":"sao10k/l3-euryale-70b","token_count":420}}]"#;
+
+    /// The transcript query visits only the chats (and Co-Creator sessions)
+    /// modified since the cursor, then their messages by index: never every
+    /// message in the library, which it did on every sync before.
+    #[test]
+    fn transcript_queries_start_from_the_changed_chats() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chats (id TEXT PRIMARY KEY, character_id TEXT NOT NULL, modified INTEGER NOT NULL);
+             CREATE TABLE messages (chat_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+                                    is_user INTEGER NOT NULL, is_system INTEGER NOT NULL, character_id TEXT,
+                                    swipe_info TEXT NOT NULL, PRIMARY KEY (chat_id, id));
+             CREATE UNIQUE INDEX idx_messages_order ON messages(chat_id, position);
+             CREATE TABLE cocreator_sessions (id TEXT PRIMARY KEY, modified INTEGER NOT NULL);
+             CREATE INDEX idx_cocreator_sessions_modified ON cocreator_sessions(modified DESC);
+             CREATE TABLE cocreator_messages (session_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+                                              is_user INTEGER NOT NULL, swipe_info TEXT NOT NULL,
+                                              PRIMARY KEY (session_id, id));
+             CREATE UNIQUE INDEX idx_cocreator_messages_order ON cocreator_messages(session_id, position);",
+        )
+        .unwrap();
+        for (table, parent, owner, extra) in [
+            (
+                "messages",
+                "chats",
+                "COALESCE(m.character_id,p.character_id)",
+                "AND m.is_system = 0",
+            ),
+            ("cocreator_messages", "cocreator_sessions", "NULL", ""),
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    swipe_query(table, parent, owner, extra)
+                ))
+                .unwrap()
+                .query_map([0i64], |r| r.get(3))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(plan[0].contains(" p"), "parents first: {plan:?}");
+            assert!(
+                plan.iter().any(|d| d.starts_with("SEARCH m USING INDEX")),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|d| d.starts_with("SCAN m")), "{plan:?}");
+        }
+    }
+
+    /// Once everything is read, a sync with nothing new writes nothing at all: no
+    /// cursor moves, no row changes, and the WAL stays empty.
+    #[test]
+    fn an_idle_sync_writes_nothing() {
+        let home = test_home("wc-idle");
+        let store = test_store("wc-idle");
+        seed_library(&home, SWIPE);
+        seed_log(&home, &format!("{LINE}\n"));
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        collect(&store, &home).unwrap();
+        store.checkpoint();
+        let wal = store.path().with_extension("db-wal");
+        let wal_len = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len(), 0);
+        let generation = store.generation();
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        assert_eq!(wal_len(), 0, "an idle pass wrote to the database");
+        assert_eq!(store.generation(), generation);
+    }
 
     #[test]
     fn backfills_transcripts_through_the_library_pointer() {

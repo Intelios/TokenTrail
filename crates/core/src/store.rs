@@ -41,7 +41,7 @@ fn tune(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// WackChatter delivery provenance: transcript rank 1, retained ledger rank 2.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WackContext {
     pub rank: i64,
     pub library_id: Option<String>,
@@ -568,7 +568,7 @@ fn upsert_rows(
     tx: &Connection,
     ids: &mut Interner,
     events: &[UsageEvent],
-    contexts: &[WackContext],
+    contexts: &[Option<WackContext>],
 ) -> rusqlite::Result<(usize, usize)> {
     let mut n = 0;
     let mut side = 0;
@@ -609,7 +609,7 @@ fn upsert_rows(
         // WHERE above still turns it into a no-op.
         for (index, incoming) in events.iter().enumerate() {
             let mut merged = incoming.clone();
-            if let Some(ctx) = contexts.get(index) {
+            if let Some(ctx) = contexts.get(index).and_then(Option::as_ref) {
                 // Repair pre-library fallback identities in place, never duplicate them.
                 if let Some(old) = &ctx.legacy_id {
                     let wc = ids.id(tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
@@ -735,6 +735,8 @@ pub struct Batch<'s> {
     conn: MutexGuard<'s, Connection>,
     ids: Interner,
     pending: Vec<UsageEvent>,
+    /// WackChatter's provenance for each pending event (None for every other source).
+    contexts: Vec<Option<WackContext>>,
     /// Events inserted or actually changed this pass.
     processed: usize,
     /// Changes committed (or, in bulk, written) since `generation` last moved.
@@ -753,6 +755,7 @@ impl<'s> Batch<'s> {
             conn,
             ids: Interner::default(),
             pending: Vec::new(),
+            contexts: Vec::new(),
             processed: 0,
             changed: 0,
             pushed: 0,
@@ -763,6 +766,16 @@ impl<'s> Batch<'s> {
 
     pub fn push(&mut self, event: UsageEvent) {
         self.pending.push(event);
+        self.contexts.push(None);
+        self.pushed += 1;
+    }
+
+    /// Push a WackChatter event with its delivery provenance. Copies of one
+    /// generation (the ledger's and the transcript's) are all upserted, in push
+    /// order, so the provenance merge weighs each of them.
+    pub fn push_with_context(&mut self, event: UsageEvent, context: WackContext) {
+        self.pending.push(event);
+        self.contexts.push(Some(context));
         self.pushed += 1;
     }
 
@@ -788,8 +801,8 @@ impl<'s> Batch<'s> {
             self.conn.pragma_update(None, "cache_size", -BULK_CACHE_KIB)?;
             drop_rollup_triggers(&self.conn)?;
         }
-        let events = dedupe_last(std::mem::take(&mut self.pending));
-        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &[])?;
+        let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
+        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &contexts)?;
         self.processed += n;
         self.changed += n + side;
         if !self.bulk {
@@ -820,9 +833,9 @@ impl<'s> Batch<'s> {
     }
 
     fn flush_final(&mut self) -> rusqlite::Result<()> {
-        let events = dedupe_last(std::mem::take(&mut self.pending));
+        let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
         if !events.is_empty() {
-            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &[])?;
+            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &contexts)?;
             self.processed += n;
             self.changed += n + side;
         }
@@ -857,6 +870,21 @@ impl<'s> Batch<'s> {
 
     pub fn set_watermark(&mut self, key: &str, watermark: i64) -> rusqlite::Result<()> {
         write_watermark(&self.conn, key, watermark)
+    }
+
+    /// Record a place this source reads from, as [`Store::remember_path`].
+    pub fn remember_path(&mut self, source: &str, path: &str) -> rusqlite::Result<()> {
+        remember_path(&self.conn, source, path)
+    }
+
+    /// Every place this source has read from, as [`Store::known_paths`].
+    pub fn known_paths(&self, source: &str) -> Vec<String> {
+        known_paths(&self.conn, source)
+    }
+
+    /// As [`Store::remember_wackchatter_library`].
+    pub fn remember_wackchatter_library(&mut self, path: &str, id: &str) -> rusqlite::Result<()> {
+        remember_wackchatter_library(&self.conn, path, id)
     }
 
     /// Drop the cursors whose key matches the LIKE `pattern`, as
@@ -895,24 +923,65 @@ impl Drop for Batch<'_> {
 /// harness that writes one call on several lines (Claude Code writes one per
 /// content block) is then one upsert, and the stored value is the one the last
 /// line's upsert would have left.
-fn dedupe_last(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
+///
+/// Events pushed with a WackChatter context are never dropped: the ledger's and
+/// the transcript's copies of a generation are weighed against each other by
+/// the provenance merge, which has to see each of them, in order.
+fn dedupe_last(
+    events: Vec<UsageEvent>,
+    contexts: Vec<Option<WackContext>>,
+) -> (Vec<UsageEvent>, Vec<Option<WackContext>>) {
     let mut seen = std::collections::HashSet::new();
-    let mut keep = vec![false; events.len()];
-    for (i, e) in events.iter().enumerate().rev() {
-        keep[i] = seen.insert((e.source.as_str(), e.source_event_id.as_str()));
+    let mut keep = vec![true; events.len()];
+    for (i, (e, c)) in events.iter().zip(&contexts).enumerate().rev() {
+        if c.is_none() {
+            keep[i] = seen.insert((e.source.as_str(), e.source_event_id.as_str()));
+        }
     }
     drop(seen);
-    events.into_iter().zip(keep).filter_map(|(e, k)| k.then_some(e)).collect()
+    events
+        .into_iter()
+        .zip(contexts)
+        .zip(keep)
+        .filter_map(|(pair, k)| k.then_some(pair))
+        .unzip()
 }
 
-fn read_offset(conn: &Connection, source: &str, path: &str) -> Option<u64> {
-    conn.query_row(
-        "SELECT offset FROM ingest_state WHERE source=?1 AND path=?2",
+fn remember_path(conn: &Connection, source: &str, path: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO ingest_state(source,path,updated_at) VALUES(?1,?2,strftime('%s','now'))",
         params![source, path],
-        |r| r.get::<_, i64>(0),
     )
-    .ok()
-    .map(|v| v as u64)
+    .map(|_| ())
+}
+
+fn known_paths(conn: &Connection, source: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT path FROM ingest_state WHERE source=?1 AND path<>'' ORDER BY path") else {
+        return Vec::new();
+    };
+    stmt.query_map(params![source], |r| r.get(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// Which library a folder holds. Written only when it changes, so an idle
+/// sync writes nothing.
+fn remember_wackchatter_library(conn: &Connection, path: &str, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO wackchatter_library(path,library_id) VALUES(?1,?2)
+         ON CONFLICT(path) DO UPDATE SET library_id=excluded.library_id WHERE library_id IS NOT excluded.library_id",
+        params![path, id],
+    )
+    .map(|_| ())
+}
+
+// Cursor reads run once or twice per file on every sync (hundreds of files),
+// so their statements are cached like the writes'.
+fn read_offset(conn: &Connection, source: &str, path: &str) -> Option<u64> {
+    conn.prepare_cached("SELECT offset FROM ingest_state WHERE source=?1 AND path=?2")
+        .and_then(|mut st| st.query_row(params![source, path], |r| r.get::<_, i64>(0)))
+        .ok()
+        .map(|v| v as u64)
 }
 
 fn write_offset(conn: &Connection, source: &str, path: &str, offset: u64) -> rusqlite::Result<()> {
@@ -925,12 +994,9 @@ fn write_offset(conn: &Connection, source: &str, path: &str, offset: u64) -> rus
 }
 
 fn read_watermark(conn: &Connection, key: &str) -> i64 {
-    conn.query_row(
-        "SELECT watermark FROM ingest_state WHERE source=?1 AND path=''",
-        params![key],
-        |r| r.get(0),
-    )
-    .unwrap_or(0)
+    conn.prepare_cached("SELECT watermark FROM ingest_state WHERE source=?1 AND path=''")
+        .and_then(|mut st| st.query_row(params![key], |r| r.get(0)))
+        .unwrap_or(0)
 }
 
 fn write_watermark(conn: &Connection, key: &str, watermark: i64) -> rusqlite::Result<()> {
@@ -1156,8 +1222,7 @@ impl Store {
     }
 
     pub fn remember_wackchatter_library(&self, path: &str, id: &str) -> rusqlite::Result<()> {
-        self.writer().execute("INSERT INTO wackchatter_library(path,library_id) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET library_id=excluded.library_id", params![path,id])?;
-        Ok(())
+        remember_wackchatter_library(&self.writer(), path, id)
     }
     pub fn wackchatter_library_id(&self, path: &str) -> Option<String> {
         self.read_conn()
@@ -1193,7 +1258,8 @@ impl Store {
         // large sync spent most of its time in per-row WAL commits.
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
-        let (n, side) = upsert_rows(&tx, &mut Interner::default(), events, contexts)?;
+        let contexts: Vec<Option<WackContext>> = contexts.iter().cloned().map(Some).collect();
+        let (n, side) = upsert_rows(&tx, &mut Interner::default(), events, &contexts)?;
         tx.commit()?;
         if n + side > 0 {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1254,24 +1320,11 @@ impl Store {
     /// an external drive comes back, and a library on it should still be there when it
     /// does. The cost of keeping a genuinely dead entry is one `exists()` per sync.
     pub fn remember_path(&self, source: &str, path: &str) {
-        let conn = self.writer();
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO ingest_state(source,path,updated_at)
-             VALUES(?1,?2,strftime('%s','now'))",
-            params![source, path],
-        );
+        let _ = remember_path(&self.writer(), source, path);
     }
 
     pub fn known_paths(&self, source: &str) -> Vec<String> {
-        let conn = self.writer();
-        let Ok(mut stmt) = conn
-            .prepare("SELECT path FROM ingest_state WHERE source=?1 AND path<>'' ORDER BY path")
-        else {
-            return Vec::new();
-        };
-        stmt.query_map(params![source], |r| r.get(0))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+        known_paths(&self.writer(), source)
     }
 
     pub fn get_watermark(&self, key: &str) -> i64 {
@@ -3025,6 +3078,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!((ts, out), (1_700_000_002_000, 40));
+    }
+
+    /// The ledger's and the transcript's copies of one WackChatter generation in
+    /// one batch are both weighed: the measured ledger row keeps its values, and
+    /// the transcript still records its library membership.
+    #[test]
+    fn a_batch_lets_the_ledger_outrank_the_transcript() {
+        let store = test_store();
+        let mut ledger = ev("gen-1", None);
+        ledger.source = Source::WackChatter;
+        ledger.input_tokens = 8421;
+        let mut transcript = ledger.clone();
+        transcript.input_tokens = 8000;
+        transcript.estimated = true;
+        store
+            .ingest(|b| {
+                b.push_with_context(ledger, WackContext { rank: 2, ..Default::default() });
+                b.push_with_context(
+                    transcript,
+                    WackContext { rank: 1, library_id: Some("lib".into()), ..Default::default() },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let conn = store.read_conn();
+        let (input, estimated): (i64, bool) = conn
+            .query_row("SELECT input_tokens, estimated FROM usage_event WHERE source_event_id = 'gen-1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((input, estimated), (8421, false));
+        let member: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wackchatter_membership WHERE event_id = 'gen-1' AND library_id = 'lib'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(member, 1);
     }
 
     /// A whole-history pass drops the rollup triggers, writes in one transaction

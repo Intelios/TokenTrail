@@ -1,11 +1,17 @@
+use crate::collectors::mtime_ns;
 use crate::models::{Source, UsageEvent};
-use crate::store::{open_readonly, Store};
+use crate::store::{open_readonly, Batch, Store};
 use std::path::Path;
 
 /// OpenCode (SST) stores per-message data as a JSON blob in ~/.local/share/
 /// opencode/opencode.db (possibly per-channel dbs). We poll message rows;
 /// session-level aggregate columns are deliberately ignored to avoid double
 /// counting once messages exist.
+///
+/// A database whose file and WAL have not changed since the last read is not
+/// opened at all: the message query filters on an expression no index can
+/// serve, so it reads every message, which is fine on a change and wasteful on
+/// every idle sync.
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
@@ -14,23 +20,48 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         return Ok(0);
     }
     let dbs = crate::collectors::sorted_glob(&format!("{}/*.db", dir.display()))?;
-    let mut processed = 0usize;
-    for db in dbs {
-        let name = db.file_name().and_then(|n| n.to_str()).unwrap_or("db").to_string();
-        let Ok(conn) = open_readonly(&db) else { continue };
-        let has_messages: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='message'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .unwrap_or(false);
-        if !has_messages {
-            continue;
+    store.ingest(|b| {
+        for db in &dbs {
+            collect_db(b, db)?;
         }
+        Ok(())
+    })
+}
+
+fn collect_db(b: &mut Batch<'_>, db: &Path) -> Result<(), String> {
+    let name = db
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("db")
+        .to_string();
+    let mt_key = format!("opencode:mtime:{name}");
+    let wal = {
+        let mut p = db.as_os_str().to_os_string();
+        p.push("-wal");
+        std::path::PathBuf::from(p)
+    };
+    // Taken before reading: a write that lands mid-read leaves a newer mtime,
+    // so the next sync reads again.
+    let mtime = mtime_ns(db).max(mtime_ns(&wal));
+    if mtime > 0 && mtime <= b.watermark(&mt_key) {
+        return Ok(());
+    }
+    let Ok(conn) = open_readonly(db) else {
+        return Ok(());
+    };
+    let stored = |e: rusqlite::Error| format!("opencode cursor: {e}");
+    let has_messages: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='message'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if has_messages {
         let key = format!("opencode:{name}");
-        let watermark = store.get_watermark(&key).saturating_sub(OVERLAP_MS);
+        let last = b.watermark(&key);
+        let watermark = last.saturating_sub(OVERLAP_MS);
         let mut stmt = conn
             .prepare(
                 "SELECT m.id, m.session_id, m.time_created, m.data, s.directory, s.model,
@@ -53,8 +84,6 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 ))
             })
             .map_err(|e| format!("opencode query: {e}"))?;
-
-        let mut events = Vec::new();
         let mut max_ts = 0i64;
         for row in rows {
             let (id, session_id, time_created, data, directory, session_model, is_sub) =
@@ -63,14 +92,17 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                 continue;
             };
             max_ts = max_ts.max(ev.ts);
-            events.push(ev);
+            b.push(ev);
         }
-        processed += store.insert_events(&events).map_err(|e| format!("opencode insert: {e}"))?;
-        if max_ts > 0 {
-            store.set_watermark(&key, max_ts);
+        if max_ts > 0 && max_ts != last {
+            b.set_watermark(&key, max_ts).map_err(stored)?;
         }
     }
-    Ok(processed)
+    if mtime > 0 {
+        b.set_watermark(&mt_key, mtime).map_err(stored)?;
+    }
+    b.flush_if_full()
+        .map_err(|e| format!("opencode insert: {e}"))
 }
 
 fn from_message(
@@ -174,5 +206,38 @@ mod tests {
         assert_eq!((input, cr, cw), (100, 10, 5));
         assert_eq!(ts, 1_754_100_000_000); // seconds were normalized to ms
         assert!(model.contains("claude"));
+    }
+
+    /// A database whose file has not changed since the last read is not opened:
+    /// a message that sneaks in under an unchanged mtime waits, and is read as
+    /// soon as the file says it changed.
+    #[test]
+    fn an_unchanged_database_is_not_read_again() {
+        let home = test_home("opencode-idle");
+        let store = test_store("opencode-idle");
+        seed(&home);
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        assert!(store.get_watermark("opencode:mtime:opencode.db") > 0);
+        let db = home.join(".local/share/opencode/opencode.db");
+        let before = std::fs::metadata(&db).unwrap().modified().unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO message VALUES ('msg_2', 's1', 1754100600,
+                   '{\"tokens\":{\"input\":7,\"output\":3},\"modelID\":\"claude-sonnet-4.5\"}')",
+                [],
+            )
+            .unwrap();
+        let file = std::fs::File::options().write(true).open(&db).unwrap();
+        file.set_modified(before).unwrap();
+        assert_eq!(
+            collect(&store, &home).unwrap(),
+            0,
+            "skipped: the file says nothing changed"
+        );
+        file.set_modified(before + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 }

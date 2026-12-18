@@ -5,6 +5,9 @@ use std::path::Path;
 /// ZCode keeps a proper relational usage ledger in ~/.zcode/cli/db/db.sqlite.
 /// Rows can finalize after we first read them (in-flight requests), so we
 /// re-read a 5-minute overlap window and rely on upserts.
+///
+/// History-only where TokenTrail 2 is built (ZCode is uninstalled there): kept
+/// working for anyone whose ZCode still writes the ledger, not extended.
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
@@ -13,11 +16,13 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         return Ok(0);
     }
     let conn = open_readonly(&db).map_err(|e| format!("open zcode db: {e}"))?;
-    let watermark = store.get_watermark("zcode").saturating_sub(OVERLAP_MS);
+    store.ingest(|b| {
+        let last = b.watermark("zcode");
+        let watermark = last.saturating_sub(OVERLAP_MS);
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.session_id, s.directory, m.model_id, m.started_at, m.duration_ms,
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.session_id, s.directory, m.model_id, m.started_at, m.duration_ms,
                     m.time_to_first_token_ms, m.input_tokens, m.output_tokens, m.reasoning_tokens,
                     m.cache_creation_input_tokens, m.cache_read_input_tokens
              FROM model_usage m
@@ -26,51 +31,60 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
                AND (m.input_tokens + m.output_tokens + m.cache_creation_input_tokens
                     + m.cache_read_input_tokens) > 0
              ORDER BY m.started_at",
-        )
-        .map_err(|e| format!("zcode prepare: {e}"))?;
+            )
+            .map_err(|e| format!("zcode prepare: {e}"))?;
 
-    let rows = stmt
-        .query_map([watermark], |r| {
-            Ok(UsageEvent {
-                source: Source::Zcode,
-                source_event_id: r.get::<_, String>(0)?,
-                session_id: r.get::<_, Option<String>>(1)?,
-                project: r.get::<_, Option<String>>(2)?,
-                provider: None,
-                provider_name: None,
-                model: r.get::<_, Option<String>>(3)?,
-                ts: r.get::<_, i64>(4)?,
-                duration_ms: r.get::<_, Option<i64>>(5)?,
-                ttft_ms: r.get::<_, Option<i64>>(6)?,
-                // ZCode's `input_tokens` is the provider-normalized total input:
-                // cache creation and cache read are breakdowns inside it (see
-                // upstream token-usage.md). Storing it whole would bill cache
-                // hits again at the full input rate.
-                input_tokens: (r.get::<_, i64>(7)? - r.get::<_, i64>(10)? - r.get::<_, i64>(11)?).max(0),
-                output_tokens: r.get::<_, i64>(8)?,
-                reasoning_tokens: r.get::<_, Option<i64>>(9)?,
-                cache_write_tokens: r.get::<_, i64>(10)?,
-                cache_read_tokens: r.get::<_, i64>(11)?,
-                cache_write_1h_tokens: None,
-                is_subagent: false,
-                estimated: false,
-                purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,
+        let rows = stmt
+            .query_map([watermark], |r| {
+                Ok(UsageEvent {
+                    source: Source::Zcode,
+                    source_event_id: r.get::<_, String>(0)?,
+                    session_id: r.get::<_, Option<String>>(1)?,
+                    project: r.get::<_, Option<String>>(2)?,
+                    provider: None,
+                    provider_name: None,
+                    model: r.get::<_, Option<String>>(3)?,
+                    ts: r.get::<_, i64>(4)?,
+                    duration_ms: r.get::<_, Option<i64>>(5)?,
+                    ttft_ms: r.get::<_, Option<i64>>(6)?,
+                    // ZCode's `input_tokens` is the provider-normalized total input:
+                    // cache creation and cache read are breakdowns inside it (see
+                    // upstream token-usage.md). Storing it whole would bill cache
+                    // hits again at the full input rate.
+                    input_tokens: (r.get::<_, i64>(7)?
+                        - r.get::<_, i64>(10)?
+                        - r.get::<_, i64>(11)?)
+                    .max(0),
+                    output_tokens: r.get::<_, i64>(8)?,
+                    reasoning_tokens: r.get::<_, Option<i64>>(9)?,
+                    cache_write_tokens: r.get::<_, i64>(10)?,
+                    cache_read_tokens: r.get::<_, i64>(11)?,
+                    cache_write_1h_tokens: None,
+                    is_subagent: false,
+                    estimated: false,
+                    purpose: None,
+                    outcome: None,
+                    workspace: None,
+                    subagent_id: None,
+                    mode: None,
+                })
             })
-        })
-        .map_err(|e| format!("zcode query: {e}"))?;
+            .map_err(|e| format!("zcode query: {e}"))?;
 
-    let mut events = Vec::new();
-    let mut max_ts = 0i64;
-    for row in rows {
-        let e = row.map_err(|e| format!("zcode row: {e}"))?;
-        max_ts = max_ts.max(e.ts);
-        events.push(e);
-    }
-    let processed = store.insert_events(&events).map_err(|e| format!("zcode insert: {e}"))?;
-    if max_ts > 0 {
-        store.set_watermark("zcode", max_ts);
-    }
-    Ok(processed)
+        let mut max_ts = 0i64;
+        for row in rows {
+            let e = row.map_err(|e| format!("zcode row: {e}"))?;
+            max_ts = max_ts.max(e.ts);
+            b.push(e);
+            b.flush_if_full()
+                .map_err(|e| format!("zcode insert: {e}"))?;
+        }
+        if max_ts > 0 && max_ts != last {
+            b.set_watermark("zcode", max_ts)
+                .map_err(|e| format!("zcode cursor: {e}"))?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

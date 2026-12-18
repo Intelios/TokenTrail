@@ -457,7 +457,7 @@ mod tests {
     }
 
     /// Restoring an older backup of a rollout file leaves it shorter than the
-    /// stored byte offset. read_tail must reset the cursor to 0 so the next
+    /// stored byte offset. The reader must reset the cursor to 0 so the next
     /// sync re-reads the file and upserts — the earlier-parsed turns that the
     /// backup no longer contains stay in history instead of vanishing.
     #[test]

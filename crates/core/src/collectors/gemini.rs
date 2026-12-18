@@ -1,6 +1,7 @@
-use crate::collectors::{parse_ts_ms, read_tail, sorted_glob};
+use crate::collectors::jsonl::for_each_line;
+use crate::collectors::{mtime_ns, parse_ts_ms, sorted_glob};
 use crate::models::{Source, UsageEvent};
-use crate::store::Store;
+use crate::store::{Batch, Store};
 use serde_json::Value;
 use std::path::Path;
 
@@ -8,6 +9,11 @@ use std::path::Path;
 /// (current) or whole-file JSON (legacy). Per-message token counts live in
 /// the "tokens" object. Many installs never write these files; the collector
 /// simply stays dormant until they appear.
+///
+/// History-only: Antigravity has replaced Gemini CLI, so this collector is kept
+/// for those who have its files and is not extended. JSONL chats stream from a
+/// byte offset; a whole-file JSON chat is re-read whole when its size or mtime
+/// changes (a tail of a rewritten JSON file never parses).
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let root = home.join(".gemini/tmp");
     if !root.exists() {
@@ -18,59 +24,80 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     // tmp/<hash>/chats/<parent-session-id>/<agent-id>.jsonl
     const DEPTH: &str = "**";
     let mut files = sorted_glob(&format!("{}/{DEPTH}/chats/*.jsonl", root.display()))?;
-    files.extend(sorted_glob(&format!("{}/{DEPTH}/chats/*.json", root.display()))?);
-    files.extend(sorted_glob(&format!("{}/{DEPTH}/chats/*/*.jsonl", root.display()))?);
-    files.extend(sorted_glob(&format!("{}/{DEPTH}/chats/*/*.json", root.display()))?);
-    let mut processed = 0usize;
-    for path in files {
-        let key = path.display().to_string();
-        // A file nested below chats/ is a subagent run; its directory name is
-        // the parent session and its stem is the agent id.
-        let subagent_id = path
-            .parent()
-            .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("chats"))
-            .and_then(|_| path.file_stem())
-            .and_then(|n| n.to_str())
-            .map(String::from);
-        let is_json = key.ends_with(".json");
-        let offset = store.get_offset("gemini", &key).unwrap_or(0);
-        let (tail, new_offset) = read_tail(&path, offset).map_err(|e| format!("read {key}: {e}"))?;
-        if tail.is_empty() {
-            if new_offset != offset {
-                store.set_offset("gemini", &key, new_offset);
-            }
-            continue;
+    files.extend(sorted_glob(&format!(
+        "{}/{DEPTH}/chats/*.json",
+        root.display()
+    ))?);
+    files.extend(sorted_glob(&format!(
+        "{}/{DEPTH}/chats/*/*.jsonl",
+        root.display()
+    ))?);
+    files.extend(sorted_glob(&format!(
+        "{}/{DEPTH}/chats/*/*.json",
+        root.display()
+    ))?);
+    store.ingest(|b| {
+        for path in &files {
+            collect_file(b, path)?;
         }
-        let mut events = Vec::new();
-        if is_json {
-            let Ok(v) = serde_json::from_str::<Value>(&tail) else {
-                // incomplete or unparsable file: retry next poll, don't advance
-                continue;
-            };
-            let record_ts = v.get("startTime").and_then(|x| x.as_str()).and_then(parse_ts_ms);
-            if let Some(messages) = v.get("messages").and_then(|m| m.as_array()) {
-                for msg in messages {
-                    if let Some(ev) = parse_message(msg, record_ts, subagent_id.as_deref()) {
-                        events.push(ev);
-                    }
+        Ok(())
+    })
+}
+
+fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
+    let key = path.display().to_string();
+    // A file nested below chats/ is a subagent run; its directory name is
+    // the parent session and its stem is the agent id.
+    let subagent_id = path
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("chats"))
+        .and_then(|_| path.file_stem())
+        .and_then(|n| n.to_str())
+        .map(String::from);
+    let stored = |e: rusqlite::Error| format!("gemini insert: {e}");
+    if key.ends_with(".json") {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let fingerprint = (mtime_ns(path) ^ (len as i64).rotate_left(32)).max(1);
+        let mark = format!("gemini:json:{key}");
+        if b.watermark(&mark) == fingerprint {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read {key}: {e}"))?;
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            // incomplete or unparsable file: retry next poll
+            return Ok(());
+        };
+        let record_ts = v
+            .get("startTime")
+            .and_then(|x| x.as_str())
+            .and_then(parse_ts_ms);
+        if let Some(messages) = v.get("messages").and_then(|m| m.as_array()) {
+            for msg in messages {
+                if let Some(ev) = parse_message(msg, record_ts, subagent_id.as_deref()) {
+                    b.push(ev);
                 }
             }
-        } else {
-            for line in tail.lines() {
-                if !line.contains("\"tokens\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                let ts = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_ts_ms);
+        }
+        b.set_watermark(&mark, fingerprint).map_err(stored)?;
+    } else {
+        let offset = b.offset("gemini", &key).unwrap_or(0);
+        let end = for_each_line(path, offset, &["\"tokens\""], |line, _| {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|x| x.as_str())
+                    .and_then(parse_ts_ms);
                 if let Some(ev) = parse_message(&v, ts, subagent_id.as_deref()) {
-                    events.push(ev);
+                    b.push(ev);
                 }
             }
+            b.flush_if_full().map_err(stored)
+        })?;
+        if end != offset {
+            b.set_offset("gemini", &key, end).map_err(stored)?;
         }
-        processed += store.insert_events(&events).map_err(|e| format!("gemini insert: {e}"))?;
-        store.set_offset("gemini", &key, new_offset);
     }
-    Ok(processed)
+    b.flush_if_full().map_err(stored)
 }
 
 fn parse_message(v: &Value, fallback_ts: Option<i64>, subagent_id: Option<&str>) -> Option<UsageEvent> {
@@ -175,5 +202,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!((input, output, cr), (75, 60, 25));
+    }
+
+    /// A legacy whole-file JSON chat is rewritten as it grows. Each change is
+    /// read whole, so the messages added since the last read land, once.
+    #[test]
+    fn a_growing_json_chat_is_read_again_whole() {
+        let home = test_home("gemini-json");
+        let store = test_store("gemini-json");
+        let dir = home.join(".gemini/tmp/abc123/chats");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-1.json");
+        let msg = |n: i64| {
+            format!(
+                r#"{{"type":"gemini","timestamp":"2026-08-03T09:00:0{n}.000Z","model":"gemini-2.5-pro","tokens":{{"input":{},"output":5,"cached":0,"thoughts":0}}}}"#,
+                100 + n
+            )
+        };
+        let chat = |msgs: &[String]| {
+            format!(
+                r#"{{"sessionId":"g-json","startTime":"2026-08-03T09:00:00.000Z","messages":[{}]}}"#,
+                msgs.join(",")
+            )
+        };
+        std::fs::write(&path, chat(&[msg(1)])).unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, chat(&[msg(1), msg(2), msg(3)])).unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 2);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
     }
 }

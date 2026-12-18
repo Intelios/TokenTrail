@@ -15,9 +15,8 @@ use std::path::Path;
 /// line. Returns the offset just past the last complete line, which is where the
 /// next read starts.
 ///
-/// The same rules as `read_tail`: a half-written last line is left for the next
-/// read, and a file shorter than `offset` (truncated or replaced) returns 0 so the
-/// next read starts over. Line endings (`\n` or `\r\n`) are stripped, and a line
+/// A half-written last line is left for the next read, and a file shorter than
+/// `offset` (truncated or replaced) returns 0 so the next read starts over. Line endings (`\n` or `\r\n`) are stripped, and a line
 /// that is not UTF-8 is skipped rather than stalling the file.
 pub fn for_each_line(
     path: &Path,
@@ -85,6 +84,16 @@ impl<'de> serde::Deserialize<'de> for Text {
     }
 }
 
+/// A field read the way `Value::as_i64` reads it.
+#[derive(Debug, Default)]
+pub struct Int(pub Option<i64>);
+
+impl<'de> serde::Deserialize<'de> for Int {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Int(serde_json::Value::deserialize(d)?.as_i64()))
+    }
+}
+
 /// A field read the way `Value::as_bool` reads it.
 #[derive(Debug, Default)]
 pub struct Flag(pub Option<bool>);
@@ -98,7 +107,7 @@ impl<'de> serde::Deserialize<'de> for Flag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collectors::{read_tail, test_home};
+    use crate::collectors::test_home;
 
     fn lines(path: &Path, offset: u64, wanted: &[&str]) -> (Vec<String>, u64) {
         let mut seen = Vec::new();
@@ -111,21 +120,24 @@ mod tests {
     }
 
     #[test]
-    fn reads_complete_lines_and_stops_where_read_tail_does() {
+    fn reads_complete_lines_and_leaves_a_half_written_one() {
         let dir = test_home("jsonl-tail");
         let path = dir.join("a.jsonl");
         let body = "{\"a\":1}\n{\"usage\":{}}\r\n\n{\"half\":";
         std::fs::write(&path, body).unwrap();
         let (seen, end) = lines(&path, 0, &[]);
         assert_eq!(seen, vec!["{\"a\":1}", "{\"usage\":{}}", ""]);
-        let (tail, tail_end) = read_tail(&path, 0).unwrap();
-        assert_eq!(end, tail_end);
-        assert_eq!(seen, tail.lines().collect::<Vec<_>>());
+        assert_eq!(end, 23, "just past the last newline");
+        assert_eq!(
+            lines(&path, end, &[]),
+            (vec![], end),
+            "nothing new, nothing moves"
+        );
         // the half-written line is picked up once it is finished
         std::fs::write(&path, format!("{body}2}}\n")).unwrap();
         let (seen, end2) = lines(&path, end, &[]);
         assert_eq!(seen, vec!["{\"half\":2}"]);
-        assert_eq!(end2, read_tail(&path, end).unwrap().1);
+        assert_eq!(end2, body.len() as u64 + 3);
     }
 
     #[test]

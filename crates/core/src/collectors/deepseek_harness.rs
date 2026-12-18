@@ -11,31 +11,39 @@
 //! a lossy encoding, so the project comes from the header's `cwd`, never from
 //! the path. The credentials file, `storages/` and the Electron profile are
 //! deliberately not read.
+use crate::collectors::jsonl::{Int, Text};
 use crate::collectors::{clean_model, mtime_ns, sorted_glob};
 use crate::models::{Source, UsageEvent};
-use crate::store::Store;
+use crate::store::{Batch, Store};
 use ruzstd::decoding::StreamingDecoder;
+use serde::Deserialize;
 use serde_json::Value;
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub fn root(home: &Path) -> PathBuf {
     home.join(".dsh/sessions")
 }
 
+/// The lines a session read acts on: its header and model calls. Everything
+/// else (messages, tool calls and their output) is skipped unparsed.
+const WANTED: &[&str] = &["\"session\"", "assistant/message"];
+
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let root = root(home);
     if !root.exists() {
         return Ok(0);
     }
-    let mut processed = 0;
+    let files = sorted_glob(&format!("{}/*/*/session.v4.jsonl.zstd", root.display()))?;
     let mut errors = Vec::new();
-    for path in sorted_glob(&format!("{}/*/*/session.v4.jsonl.zstd", root.display()))? {
-        match collect_file(store, &path) {
-            Ok(n) => processed += n,
-            Err(e) => errors.push(e),
+    let processed = store.ingest(|b| {
+        for path in &files {
+            if let Err(e) = collect_file(b, path) {
+                errors.push(e);
+            }
         }
-    }
+        Ok(())
+    })?;
     if errors.is_empty() {
         Ok(processed)
     } else {
@@ -47,23 +55,18 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     }
 }
 
-fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
+fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let key = path.display().to_string();
     let watermark = format!("deepseek_harness:mtime:{key}");
     let mtime = mtime_ns(path);
-    if mtime > 0 && mtime <= store.get_watermark(&watermark) {
-        return Ok(0);
+    if mtime > 0 && mtime <= b.watermark(&watermark) {
+        return Ok(());
     }
-    let bytes = std::fs::read(path).map_err(|_| "Could not read session.".to_string())?;
-    let (text, complete) = decode(&bytes);
-    if text.is_empty() && !complete {
+    let mut session = Session::default();
+    let read = decode_lines(path, WANTED, |line| session.line(line))?;
+    if !read.any && !read.complete {
         return Err("Session data did not decompress.".into());
     }
-    // A half-written tail line is retried on the next poll, like read_tail's.
-    let complete_lines = match text.rfind('\n') {
-        Some(end) => &text[..=end],
-        None => "",
-    };
     let folder_id = path
         .parent()
         .and_then(|p| p.file_name())
@@ -74,14 +77,17 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
         project,
         is_subagent,
         calls,
-    } = parse_session(complete_lines);
-    let session_id = if id.is_empty() { folder_id.to_string() } else { id };
+    } = session;
+    let session_id = if id.is_empty() {
+        folder_id.to_string()
+    } else {
+        id
+    };
     if session_id.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
-    let events: Vec<UsageEvent> = calls
-        .into_iter()
-        .map(|c| UsageEvent {
+    for c in calls {
+        b.push(UsageEvent {
             source: Source::DeepseekHarness,
             source_event_id: format!("{session_id}:{}", c.message_id),
             ts: c.ts,
@@ -107,43 +113,73 @@ fn collect_file(store: &Store, path: &Path) -> Result<usize, String> {
             workspace: None,
             subagent_id: None,
             mode: None,
-        })
-        .collect();
-    let n = store
-        .insert_events(&events)
-        .map_err(|e| format!("insert session: {e}"))?;
-    if complete {
-        store.set_watermark(&watermark, mtime);
+        });
     }
-    Ok(n)
+    let stored = |e: rusqlite::Error| format!("insert session: {e}");
+    if read.complete {
+        b.set_watermark(&watermark, mtime).map_err(stored)?;
+    }
+    b.flush_if_full().map_err(stored)
 }
 
-/// Decompress every frame in the file. Sessions are written as one frame per
-/// appended batch, so a single `StreamingDecoder` stops after the first. A
-/// truncated write decodes the frames before the break and reports `complete`
-/// as false, which keeps the file due for another read.
-fn decode(bytes: &[u8]) -> (String, bool) {
-    let mut cursor = Cursor::new(bytes);
-    let mut out: Vec<u8> = Vec::new();
+/// What a session read got through.
+struct Decoded {
+    /// Some bytes decompressed.
+    any: bool,
+    /// Every frame decompressed; false keeps the file due for another read.
+    complete: bool,
+}
+
+/// Decompress the session frame by frame and hand `f` each complete line that
+/// contains one of `wanted`, as soon as it ends: memory is one frame window and
+/// one line, never the whole log. Sessions are written as one frame per appended
+/// batch, so a single `StreamingDecoder` stops after the first; a truncated write
+/// stops at the break, with the lines before it already handed on. A last line
+/// with no newline is left for the next read, like `jsonl::for_each_line`'s.
+fn decode_lines(path: &Path, wanted: &[&str], mut f: impl FnMut(&str)) -> Result<Decoded, String> {
+    let file = std::fs::File::open(path).map_err(|_| "Could not read session.".to_string())?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut buf = vec![0u8; 64 * 1024];
-    while cursor.position() < bytes.len() as u64 {
-        let start = cursor.position();
-        let mut decoder = match StreamingDecoder::new(&mut cursor) {
-            Ok(d) => d,
-            Err(_) => return (String::from_utf8_lossy(&out).into_owned(), false),
+    let mut line: Vec<u8> = Vec::new();
+    let mut read = Decoded {
+        any: false,
+        complete: false,
+    };
+    let mut emit = |line: &[u8]| {
+        let text = String::from_utf8_lossy(line);
+        if wanted.iter().any(|w| text.contains(w)) {
+            f(&text);
+        }
+    };
+    loop {
+        match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(_) => {}
+            Err(_) => return Ok(read),
+        }
+        let Ok(mut decoder) = StreamingDecoder::new(&mut reader) else {
+            return Ok(read);
         };
         loop {
             match decoder.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(_) => return (String::from_utf8_lossy(&out).into_owned(), false),
+                Ok(n) => {
+                    read.any = true;
+                    let mut rest = &buf[..n];
+                    while let Some(i) = rest.iter().position(|c| *c == b'\n') {
+                        line.extend_from_slice(&rest[..i]);
+                        emit(&line);
+                        line.clear();
+                        rest = &rest[i + 1..];
+                    }
+                    line.extend_from_slice(rest);
+                }
+                Err(_) => return Ok(read),
             }
         }
-        if cursor.position() <= start {
-            return (String::from_utf8_lossy(&out).into_owned(), false);
-        }
     }
-    (String::from_utf8_lossy(&out).into_owned(), true)
+    read.complete = true;
+    Ok(read)
 }
 
 struct Call {
@@ -156,6 +192,7 @@ struct Call {
     cache_read: i64,
 }
 
+#[derive(Default)]
 struct Session {
     id: String,
     project: Option<String>,
@@ -163,52 +200,95 @@ struct Session {
     calls: Vec<Call>,
 }
 
-/// Read what the log says about itself and every model call it recorded. Unknown
-/// event types, and assistant messages with no measured usage, are skipped.
-fn parse_session(text: &str) -> Session {
-    let mut session = Session {
-        id: String::new(),
-        project: None,
-        is_subagent: false,
-        calls: Vec::new(),
-    };
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
+/// The parts of a log line a session read uses; message bodies are skipped by
+/// the parser, never built.
+#[derive(Deserialize)]
+struct Line {
+    #[serde(default, rename = "type")]
+    kind: Text,
+    #[serde(default)]
+    id: Text,
+    #[serde(default)]
+    cwd: Text,
+    #[serde(default)]
+    origin: Text,
+    #[serde(default, rename = "delegationDepth")]
+    depth: Int,
+    #[serde(default)]
+    time: Int,
+    data: Option<Data>,
+}
+
+#[derive(Deserialize)]
+struct Data {
+    usage: Option<Value>,
+    message: Option<Message>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default)]
+    id: Text,
+    source: Option<CallSource>,
+}
+
+#[derive(Deserialize)]
+struct CallSource {
+    #[serde(default)]
+    model: Text,
+    #[serde(default)]
+    provider: Text,
+}
+
+impl Session {
+    /// Read what one log line says about the session, or the model call it
+    /// records. Unknown event types, and assistant messages with no measured
+    /// usage, are skipped.
+    fn line(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Line>(line) else {
+            return;
         };
-        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        match v.kind.0.as_deref().unwrap_or("") {
             "session" => {
-                session.id = v.get("id").and_then(Value::as_str).unwrap_or("").into();
-                session.project = v
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|cwd| !cwd.is_empty())
-                    .map(String::from);
+                self.id = v.id.0.unwrap_or_default();
+                self.project = v.cwd.0.filter(|cwd| !cwd.is_empty());
                 // A subagent session says so either way; keep both signals.
-                session.is_subagent = v.get("origin").and_then(Value::as_str) == Some("subagent")
-                    || v.get("delegationDepth").and_then(Value::as_i64).unwrap_or(0) > 0;
+                self.is_subagent =
+                    v.origin.0.as_deref() == Some("subagent") || v.depth.0.unwrap_or(0) > 0;
             }
             "assistant/message" => {
-                if let Some(call) = parse_call(&v) {
-                    session.calls.push(call);
+                if let Some(call) = parse_call(v.time.0, v.data) {
+                    self.calls.push(call);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Every call one decompressed log records (tests feed text straight in).
+#[cfg(test)]
+fn parse_session(text: &str) -> Session {
+    let mut session = Session::default();
+    for line in text
+        .lines()
+        .filter(|l| WANTED.iter().any(|w| l.contains(w)))
+    {
+        session.line(line);
+    }
     session
 }
 
-fn parse_call(v: &Value) -> Option<Call> {
-    let data = v.get("data")?;
-    let usage = data.get("usage").filter(|u| u.is_object())?;
-    let message = data.get("message")?;
-    let ts = v.get("time").and_then(Value::as_i64)?;
-    let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
-    let model = message
-        .pointer("/source/model")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+fn parse_call(time: Option<i64>, data: Option<Data>) -> Option<Call> {
+    let data = data?;
+    let usage = data.usage.filter(|u| u.is_object())?;
+    let message = data.message?;
+    let ts = time?;
+    let message_id = message.id.0.unwrap_or_default();
+    let (model, provider) = match message.source {
+        Some(s) => (s.model.0.unwrap_or_default(), s.provider.0),
+        None => (String::new(), None),
+    };
     let count = |key: &str| usage.get(key).and_then(Value::as_i64).unwrap_or(0);
     let (input, output, cache_read) = (
         count("inputTokens"),
@@ -225,12 +305,9 @@ fn parse_call(v: &Value) -> Option<Call> {
     }
     Some(Call {
         ts,
-        message_id: message_id.into(),
-        provider: message
-            .pointer("/source/provider")
-            .and_then(Value::as_str)
-            .map(String::from),
-        model: model.into(),
+        message_id,
+        provider,
+        model,
         input,
         output,
         cache_read,
@@ -420,6 +497,34 @@ mod tests {
         write(&main, &prefix);
         assert_eq!(collect(&store, &home).unwrap(), 1);
         assert_eq!(rows(&store).0, 3);
+    }
+
+    /// A long session: many frames, each with a multi-megabyte tool output that
+    /// crosses many decoder chunks, around the calls. Every call is read, and only
+    /// the header and call lines are ever parsed.
+    #[test]
+    fn a_long_many_frame_session_streams_every_call() {
+        let home = test_home("deepseek-long");
+        let store = test_store("deepseek-long");
+        let path = session_path(&home, "--Users-x-big--", "session-big");
+        let filler = json!({"type":"tool/result","data":{"output":"x".repeat(3 * 1024 * 1024)}});
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            lines.push(filler.clone());
+            lines.push(call(&format!("m{i}"), 1_000 + i, 10, 2, 5));
+        }
+        write(
+            &path,
+            &session_bytes(&header("session-big", "/Users/x/big", false), &lines),
+        );
+        assert_eq!(collect(&store, &home).unwrap(), 40);
+        let (n, tokens): (i64, i64) = store
+            .read_conn()
+            .query_row("SELECT COUNT(*), SUM(input_tokens + output_tokens + cache_read_tokens) FROM usage_event", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, tokens), (40, 40 * 17));
     }
 
     #[test]

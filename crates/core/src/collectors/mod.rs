@@ -13,7 +13,6 @@ pub mod zcode;
 
 use crate::models::{IngestStats, Source, SourceStatus};
 use crate::store::{Batch, Store};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub use crate::aggregate::parse_ts_ms;
@@ -105,28 +104,6 @@ pub(crate) fn reread_once(b: &mut Batch<'_>, source: &str, format: i64, cursors:
     b.clear_cursors(cursors).map_err(|e| format!("{source} re-read: {e}"))?;
     b.set_watermark(&marker, format).map_err(|e| format!("{source} re-read: {e}"))?;
     Ok(true)
-}
-
-/// Read only the complete new lines appended since `offset`.
-/// Returns (text, new_offset); new_offset only ever advances past a '\n',
-/// so a half-written tail line is retried on the next poll.
-pub fn read_tail(path: &Path, offset: u64) -> std::io::Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len < offset {
-        // file was truncated/rotated: start over next poll
-        return Ok((String::new(), 0));
-    }
-    if len == offset {
-        return Ok((String::new(), offset));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = String::new();
-    (&mut file).take(len - offset).read_to_string(&mut buf)?;
-    match buf.rfind('\n') {
-        Some(i) => Ok((buf[..=i].to_string(), offset + (i + 1) as u64)),
-        None => Ok((String::new(), offset)),
-    }
 }
 
 /// Strip harness decorations and provider prefixes: "claude-opus-5[ffe]" / "anthropic/claude-sonnet-4.5".

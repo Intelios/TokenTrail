@@ -155,15 +155,21 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     let identity = format!("{:?}", meta.created().ok());
     let key = format!("{}:{identity}", path.display());
-    let mut offset = b.offset("wackcode", &key).unwrap_or(0);
+    let boundary_key = format!("wackcode:boundary:{key}");
+    let stored_offset = b.offset("wackcode", &key).unwrap_or(0);
+    let stored_hash = b.watermark(&boundary_key);
+    let mut offset = stored_offset;
     if meta.len() < offset {
         offset = 0;
     }
     // Verify the bytes immediately before the cursor as well, for in-place rewrites.
+    let mut hash_at_offset = None;
     if offset > 0 {
         let hash = boundary_hash(&mut file, offset)?;
-        if b.watermark(&format!("wackcode:boundary:{key}")) != hash {
+        if stored_hash != hash {
             offset = 0;
+        } else {
+            hash_at_offset = Some(hash);
         }
     }
     file.seek(SeekFrom::Start(offset))
@@ -176,6 +182,12 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let Some(end) = bytes.iter().rposition(|c| *c == b'\n') else {
         if bytes.len() as u64 == MAX_BATCH {
             return Err("Usage record exceeds the read limit.".into());
+        }
+        // Nothing complete past the cursor. A cursor reset by a rewrite still
+        // has to be recorded, or the rewrite is detected again every pass.
+        if offset != stored_offset {
+            let stored = |e: rusqlite::Error| format!("Could not import WackCode usage: {e}");
+            b.set_offset("wackcode", &key, offset).map_err(stored)?;
         }
         return Ok(());
     };
@@ -198,10 +210,18 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let next = offset + consumed;
     // The cursor commits with the events it covers; a failed write replays safely,
     // since event IDs make ingestion idempotent.
+    // Both are written only when they move, so an idle sync writes nothing.
     let stored = |e: rusqlite::Error| format!("Could not import WackCode usage: {e}");
-    b.set_watermark(&format!("wackcode:boundary:{key}"), boundary_hash(&mut file, next)?)
-        .map_err(stored)?;
-    b.set_offset("wackcode", &key, next).map_err(stored)?;
+    let hash = match hash_at_offset {
+        Some(h) if next == offset => h,
+        _ => boundary_hash(&mut file, next)?,
+    };
+    if hash != stored_hash {
+        b.set_watermark(&boundary_key, hash).map_err(stored)?;
+    }
+    if next != stored_offset {
+        b.set_offset("wackcode", &key, next).map_err(stored)?;
+    }
     b.flush_if_full().map_err(stored)?;
     match error {
         Some(e) => Err(e),
@@ -281,6 +301,30 @@ mod tests {
             .unwrap();
         assert!(crate::aggregate::wackcode_detail(&store, 3650).unwrap().by_purpose.is_empty());
     }
+    /// A sync with nothing new writes nothing: neither cursor moves, so the WAL
+    /// stays empty between real writes.
+    #[test]
+    fn an_idle_sync_writes_nothing() {
+        let (home, store, file) = setup("wackcode-idle");
+        fs::write(&file, FIXTURE).unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 7);
+        store.checkpoint();
+        let wal = store.path().with_extension("db-wal");
+        let wal_len = || fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len(), 0);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        assert_eq!(wal_len(), 0, "an idle pass wrote to the database");
+        // A half-written record past the cursor is still nothing to write.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"{\"v\":1,")
+            .unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+        assert_eq!(wal_len(), 0);
+    }
+
     #[test]
     fn waits_for_tail_and_handles_replacement_truncation_and_many_writers() {
         let (home, store, file) = setup("wackcode-tail");

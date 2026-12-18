@@ -4,9 +4,10 @@
 //!
 //! Vibe retains only two journal segments. Calls already pruned before TokenTrail
 //! sees them cannot be reconstructed with honest per-request dates/models.
-use crate::collectors::{clean_model, mtime_ns, read_tail, sorted_glob};
+use crate::collectors::jsonl::for_each_line;
+use crate::collectors::{clean_model, mtime_ns, sorted_glob};
 use crate::models::{Source, UsageEvent};
-use crate::store::Store;
+use crate::store::{Batch, Store};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -21,16 +22,18 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     if !root.exists() {
         return Ok(0);
     }
-    let mut processed = 0;
     let mut errors = Vec::new();
     // Deliberately avoid recursive discovery: plugin caches and exports can
     // contain copies of sessions. Subagents have their own unified session id.
-    for meta in sorted_glob(&format!("{}/unified/*/meta.json", root.display()))? {
-        match collect_session(store, &meta) {
-            Ok(n) => processed += n,
-            Err(e) => errors.push(e),
+    let metas = sorted_glob(&format!("{}/unified/*/meta.json", root.display()))?;
+    let processed = store.ingest(|b| {
+        for meta in &metas {
+            if let Err(e) = collect_session(b, meta) {
+                errors.push(e);
+            }
         }
-    }
+        Ok(())
+    })?;
     if errors.is_empty() {
         Ok(processed)
     } else {
@@ -48,7 +51,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-fn collect_session(store: &Store, meta_path: &Path) -> Result<usize, String> {
+fn collect_session(b: &mut Batch<'_>, meta_path: &Path) -> Result<(), String> {
     let dir = meta_path.parent().ok_or("Vibe metadata has no parent")?;
     let journals = sorted_glob(&format!("{}/journal/*.jsonl", dir.display()))?;
     let snapshots = sorted_glob(&format!(
@@ -70,8 +73,8 @@ fn collect_session(store: &Store, meta_path: &Path) -> Result<usize, String> {
             .hash(&mut hasher);
     }
     let fingerprint = hasher.finish() as i64;
-    if store.get_watermark(&key) == fingerprint {
-        return Ok(0);
+    if b.watermark(&key) == fingerprint {
+        return Ok(());
     }
     let meta = read_json(meta_path)?;
     let session_id = string(&meta, "/session_id").ok_or("Vibe metadata lacks session_id")?;
@@ -98,24 +101,17 @@ fn collect_session(store: &Store, meta_path: &Path) -> Result<usize, String> {
         context.update(baseline, &meta);
     }
     let mut baseline_index = 0;
-    let mut events = Vec::new();
     let mut complete = true;
     for path in journals {
-        let (text, offset) =
-            read_tail(&path, 0).map_err(|e| format!("read {}: {e}", path.display()))?;
-        complete &= offset
-            == std::fs::metadata(&path)
-                .map_err(|e| format!("stat {}: {e}", path.display()))?
-                .len();
-        for line in text.lines() {
+        let end = for_each_line(&path, 0, &[], |line, _| {
             let Ok(record) = serde_json::from_str::<Value>(line) else {
                 // Retry malformed records too, rather than permanently caching
                 // a read that may have raced a repair/publication.
                 complete = false;
-                continue;
+                return Ok(());
             };
             let Some(sequence) = record["sequence"].as_i64() else {
-                continue;
+                return Ok(());
             };
             while let Some((seq, baseline)) = baselines.get(baseline_index) {
                 if *seq >= sequence {
@@ -129,17 +125,20 @@ fn collect_session(store: &Store, meta_path: &Path) -> Result<usize, String> {
                     context.update(metadata, &meta);
                 }
             } else if let Some(event) = parse_record(&record, &session_id, &context) {
-                events.push(event);
+                b.push(event);
             }
-        }
+            Ok(())
+        })?;
+        complete &= end
+            == std::fs::metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?
+                .len();
     }
-    let n = store
-        .insert_events(&events)
-        .map_err(|e| format!("Vibe insert: {e}"))?;
+    let stored = |e: rusqlite::Error| format!("Vibe insert: {e}");
     if complete {
-        store.set_watermark(&key, fingerprint);
+        b.set_watermark(&key, fingerprint).map_err(stored)?;
     }
-    Ok(n)
+    b.flush_if_full().map_err(stored)
 }
 
 fn string(value: &Value, pointer: &str) -> Option<String> {
