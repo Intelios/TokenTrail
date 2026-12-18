@@ -4,8 +4,16 @@
 pub mod model_card;
 pub mod models;
 pub mod overview;
+pub mod project_card;
+pub mod projects;
+
+use std::collections::HashMap;
 
 use jiff::Timestamp;
+
+use crate::aggregate::{self, DbResult};
+use crate::pages::overview::Range;
+use crate::store::Store;
 
 /// `YYYY-MM-DD` of an epoch-ms instant, in UTC (days are UTC everywhere).
 pub(crate) fn utc_date(ms: i64) -> String {
@@ -71,9 +79,138 @@ pub fn fold_quiet(active: &[bool]) -> Vec<Column> {
     cols
 }
 
+/// One day of a card's chart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardDay {
+    /// `YYYY-MM-DD`, UTC.
+    pub date: String,
+    pub tokens: i64,
+    pub calls: i64,
+    pub cost_usd: Option<f64>,
+}
+
+/// A card's gap-free run of days up to today: the range's days, or for all
+/// time from the first active one. `known` is what the days recorded (tokens,
+/// calls, cost by date); the rest are zero.
+pub(crate) fn card_days(range: Range, known: &HashMap<String, (i64, i64, Option<f64>)>) -> Vec<CardDay> {
+    day_run(range, known.keys().min().map(String::as_str))
+        .into_iter()
+        .map(|date| {
+            let x = known.get(&date);
+            CardDay { tokens: x.map_or(0, |x| x.0), calls: x.map_or(0, |x| x.1), cost_usd: x.and_then(|x| x.2), date }
+        })
+        .collect()
+}
+
+/// A page's run of UTC dates up to today: the range's days, or for all time
+/// from `first` (the first active day; today when there is none).
+pub(crate) fn day_run(range: Range, first: Option<&str>) -> Vec<String> {
+    let today = utc_date(aggregate::now_ms());
+    let mut date = match range {
+        Range::All => first.map(str::to_string).unwrap_or_else(|| today.clone()),
+        _ => utc_date(aggregate::cutoff(range.days())),
+    };
+    let mut days = Vec::new();
+    loop {
+        days.push(date.clone());
+        if date >= today {
+            break;
+        }
+        date = next_date(&date);
+    }
+    days
+}
+
+/// The busiest day's index (the earliest of a tie).
+pub fn peak_day(days: &[CardDay]) -> Option<usize> {
+    days.iter()
+        .enumerate()
+        .filter(|(_, x)| x.tokens > 0)
+        .max_by_key(|(i, x)| (x.tokens, std::cmp::Reverse(*i)))
+        .map(|(i, _)| i)
+}
+
+/// A card chart's columns: `days` from the first active one to the last,
+/// idle runs of three days or more folded (`fold_quiet`).
+pub fn card_columns(days: &[CardDay]) -> Vec<Column> {
+    fold_quiet(&days.iter().map(|d| d.tokens > 0 || d.calls > 0).collect::<Vec<_>>())
+}
+
+/// What colours a project, the same on every page: a colour the user pinned,
+/// or else its auto slot, its rank by tokens in the range among the projects
+/// with no pin ('unknown' never takes one). The view turns slots into colours
+/// (the first few named ones, skipping any too close to a pin; the rest share
+/// one dim band), which is why the range's pins travel with it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProjectPaint {
+    pub pin: Option<String>,
+    pub slot: Option<usize>,
+}
+
+/// Every project's paint for a range, and the pinned colours among them
+/// (lowercase, sorted, each once): only a pin that shows in the range keeps
+/// an auto colour from being used (TT1's clash rule, `theme::project_colors`),
+/// so a project dormant for months never takes a colour from the busy ones.
+/// `ranked` is the range's projects, most tokens first.
+pub(crate) fn project_palette(store: &Store, ranked: &[String]) -> DbResult<(HashMap<String, ProjectPaint>, Vec<String>)> {
+    let pinned: HashMap<String, String> = store.get_project_colors()?.into_iter().map(|c| (c.project, c.color)).collect();
+    let mut pins: Vec<String> = ranked.iter().filter_map(|p| pinned.get(p)).map(|c| c.to_lowercase()).collect();
+    pins.sort();
+    pins.dedup();
+    let mut paints = HashMap::new();
+    let mut slot = 0;
+    for project in ranked {
+        let pin = pinned.get(project).cloned();
+        let auto = (pin.is_none() && project != "unknown").then(|| {
+            slot += 1;
+            slot - 1
+        });
+        paints.insert(project.clone(), ProjectPaint { pin, slot: auto });
+    }
+    Ok((paints, pins))
+}
+
+/// The palette for a range when a page has no ranking of its own.
+pub(crate) fn range_palette(store: &Store, range: Range) -> DbResult<(HashMap<String, ProjectPaint>, Vec<String>)> {
+    let ranked: Vec<String> = aggregate::project_tokens(store, range.days())?.into_iter().map(|(p, _)| p).collect();
+    project_palette(store, &ranked)
+}
+
+/// Projects as they are named on screen: the folder's last part, or
+/// `parent/name` where two share a last part (TT1's
+/// `disambiguateProjectNames`). 'unknown' stays 'unknown'.
+pub fn project_names(paths: &[String]) -> Vec<String> {
+    let base = |p: &str| -> String {
+        p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+    };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for p in paths {
+        *counts.entry(base(p)).or_default() += 1;
+    }
+    paths
+        .iter()
+        .map(|p| {
+            let b = base(p);
+            if counts[&b] > 1 {
+                let parts: Vec<&str> = p.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+                if parts.len() >= 2 {
+                    return format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+                }
+            }
+            b
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_are_named_by_folder_and_twins_by_parent() {
+        let paths = ["/a/web/app", "/b/api/app", "/c/TokenTrail/", "unknown"].map(String::from);
+        assert_eq!(project_names(&paths), ["web/app", "api/app", "TokenTrail", "unknown"]);
+    }
 
     #[test]
     fn quiet_runs_fold_and_short_gaps_stay() {

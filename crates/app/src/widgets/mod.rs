@@ -5,6 +5,7 @@ pub mod daily_stack;
 pub mod feed;
 pub mod glyphs;
 pub mod marks;
+pub mod project_stack;
 pub mod ring;
 pub mod share_bars;
 pub mod sparkline;

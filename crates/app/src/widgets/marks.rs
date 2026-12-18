@@ -89,3 +89,20 @@ pub fn capsule(source: &str, share: Option<f64>) -> El {
     }
     cap
 }
+
+/// A model on a tint of its family's colour, with its family's dot: the
+/// Projects table's and a project card's capsule.
+pub fn model_capsule(model: &str, tints: &Tints) -> El {
+    let (family, rank) = tints.of(model);
+    let color = theme::family_color(family, rank);
+    row()
+        .items_center()
+        .gap(6.0)
+        .pl(7.0)
+        .pr(9.0)
+        .py(4.0)
+        .radius(999.0)
+        .fill(color.alpha(0.15))
+        .child(theme::glow(family_fill(el(), family, rank).size(6.0, 6.0).radius(3.0), color, 8.0))
+        .child(text(model.to_string()).font(theme::CAPSULE).color(theme::family_text(family, rank)))
+}

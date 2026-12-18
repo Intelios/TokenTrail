@@ -10,8 +10,10 @@ use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::model_card::{model_card, ModelCard};
 use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
+use tt_core::pages::project_card::{project_card, ProjectCard};
+use tt_core::pages::projects::{projects_page, ProjectsPage};
 
-use crate::service::{Shared, Status};
+use crate::service::{Command, Shared, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -86,6 +88,183 @@ pub enum ProjectSort {
 /// The ranges the Models page and its cards offer (no year view, as designed).
 pub const MODEL_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
 
+/// What the Projects table is ordered by, biggest (or latest) first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectsSort {
+    Sessions,
+    Calls,
+    #[default]
+    Tokens,
+    Cost,
+    Last,
+}
+
+/// How a project card lists its sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionSort {
+    #[default]
+    Recent,
+    Biggest,
+}
+
+/// The open project card's own view state. Its data lives in `ProjectsUi::snap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectCardUi {
+    /// As it was opened (any folder that counts under the project).
+    pub project: String,
+    pub range: Range,
+    pub running_total: bool,
+    pub rolling: bool,
+    pub hover: Option<usize>,
+    pub sessions: SessionSort,
+    /// The swatches are open under the title.
+    pub picking: bool,
+    /// The stack tags show their × and the suggestions.
+    pub editing: bool,
+    /// What was copied last (the path, or a session id): its button reads "copied".
+    pub copied: Option<String>,
+}
+
+impl ProjectCardUi {
+    fn new(project: String, range: Range) -> Self {
+        ProjectCardUi {
+            project,
+            range,
+            running_total: false,
+            rolling: false,
+            hover: None,
+            sessions: SessionSort::Recent,
+            picking: false,
+            editing: false,
+            copied: None,
+        }
+    }
+}
+
+/// The last project card snapshot that landed, as `CardSnap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSnap {
+    pub project: String,
+    pub range: Range,
+    pub card: Option<Arc<ProjectCard>>,
+}
+
+/// (project, range, commands written when it was asked for, result).
+type ProjectCardResult = (String, Range, u64, Result<Option<ProjectCard>, String>);
+
+/// The Projects page and its cards.
+pub struct ProjectsUi {
+    pub range: Range,
+    pub sort: ProjectsSort,
+    /// Only projects tagged this, in the chart and the table.
+    pub stack: Option<String>,
+    pub search: TextEdit,
+    /// Grey every project without a pin, in the chart.
+    pub highlight_pinned: bool,
+    /// The chart column under the pointer.
+    pub hover: Option<usize>,
+    /// The table row under the pointer: its project lights up in the chart.
+    pub row_hover: Option<String>,
+    /// The project whose swatches are open in the table.
+    pub picking: Option<String>,
+    /// The open card's "add a tag" field.
+    pub tag: TextEdit,
+    pub page: Option<Arc<ProjectsPage>>,
+    pub error: Option<String>,
+    pub card: Option<ProjectCardUi>,
+    pub snap: Option<ProjectSnap>,
+    /// Pins (`None`: back to auto) and stacks sent to the service but not yet
+    /// in a snapshot, by project, with the command's number: what the view
+    /// shows in the meantime, so a click answers in its own frame.
+    pub pending_pins: HashMap<String, (u64, Option<String>)>,
+    pub pending_stacks: HashMap<String, (u64, Vec<String>)>,
+    query: Latest<(u64, Result<ProjectsPage, String>)>,
+    card_query: Latest<ProjectCardResult>,
+}
+
+impl Default for ProjectsUi {
+    fn default() -> Self {
+        ProjectsUi {
+            range: Range::All,
+            sort: ProjectsSort::Tokens,
+            stack: None,
+            search: TextEdit::default(),
+            highlight_pinned: false,
+            hover: None,
+            row_hover: None,
+            picking: None,
+            tag: TextEdit::default(),
+            page: None,
+            error: None,
+            card: None,
+            snap: None,
+            pending_pins: HashMap::new(),
+            pending_stacks: HashMap::new(),
+            query: Latest::default(),
+            card_query: Latest::default(),
+        }
+    }
+}
+
+impl ProjectsUi {
+    /// The open card's snapshot, if one has landed for its project.
+    pub fn card_page(&self) -> Option<&ProjectCard> {
+        let (ui, snap) = (self.card.as_ref()?, self.snap.as_ref()?);
+        if snap.project == ui.project { snap.card.as_deref() } else { None }
+    }
+
+    /// Whether the open card's project turned out to have no visible usage.
+    pub fn card_missing(&self) -> bool {
+        match (self.card.as_ref(), self.snap.as_ref()) {
+            (Some(ui), Some(snap)) => snap.project == ui.project && snap.range == ui.range && snap.card.is_none(),
+            _ => false,
+        }
+    }
+
+    /// A project's pin as shown: one just picked, else the stored one.
+    pub fn pin_of<'a>(&'a self, project: &str, stored: Option<&'a str>) -> Option<&'a str> {
+        match self.pending_pins.get(project) {
+            Some((_, pin)) => pin.as_deref(),
+            None => stored,
+        }
+    }
+
+    /// A project's stack as shown: one just edited, else the stored one.
+    pub fn stack_of<'a>(&'a self, project: &str, stored: &'a [String]) -> &'a [String] {
+        match self.pending_stacks.get(project) {
+            Some((_, stack)) => stack,
+            None => stored,
+        }
+    }
+
+    /// Drop what a snapshot asked for after `applied` commands now shows.
+    /// Whether anything shown changed.
+    pub(crate) fn settle_pending(&mut self, applied: u64) -> bool {
+        let before = self.pending_pins.len() + self.pending_stacks.len();
+        self.pending_pins.retain(|_, (seq, _)| *seq > applied);
+        self.pending_stacks.retain(|_, (seq, _)| *seq > applied);
+        self.pending_pins.len() + self.pending_stacks.len() != before
+    }
+}
+
+/// Where the user was: a page's list, or one of its cards.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Page(Page),
+    Model { model: String, range: Range },
+    Project { project: String, range: Range },
+}
+
+/// A place in the back history, with how far down it was scrolled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visit {
+    pub place: Place,
+    pub offset: f32,
+}
+
+/// How far back Back reaches.
+const HISTORY: usize = 20;
+
 /// The open model card's own view state. Its data lives in `ModelsUi::snap`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardUi {
@@ -121,9 +300,6 @@ pub struct ModelsUi {
     pub error: Option<String>,
     pub card: Option<CardUi>,
     pub snap: Option<CardSnap>,
-    /// Where the list is scrolled to, written by its viewport as it moves, so
-    /// coming back from a card puts it where it was.
-    pub list_offset: Rc<Cell<f32>>,
     /// The top-6 bar under the pointer, which shows its exact figure.
     pub share_hover: Option<String>,
     query: Latest<Result<ModelsPage, String>>,
@@ -171,7 +347,6 @@ impl Default for ModelsUi {
             error: None,
             card: None,
             snap: None,
-            list_offset: Rc::new(Cell::new(0.0)),
             share_hover: None,
             query: Latest::default(),
             card_query: Latest::default(),
@@ -198,9 +373,10 @@ impl ModelsUi {
 
 /// The key of the page's scroll viewport: each view keeps its own position.
 pub fn scroll_key(s: &State) -> String {
-    match (s.page, s.models.card.as_ref()) {
-        (Page::Models, Some(card)) => format!("page/models/card/{}", card.model),
-        (page, _) => format!("page/{}", page.label()),
+    match s.place() {
+        Place::Model { model, .. } => format!("page/models/card/{model}"),
+        Place::Project { project, .. } => format!("page/projects/card/{project}"),
+        Place::Page(page) => format!("page/{}", page.label()),
     }
 }
 
@@ -217,6 +393,13 @@ pub struct State {
     pub status: Status,
     pub error: Option<String>,
     pub models: ModelsUi,
+    pub projects: ProjectsUi,
+    /// Where the page is scrolled to, written by its viewport as it moves, so
+    /// Back puts a view where it was.
+    pub offset: Rc<Cell<f32>>,
+    /// Where Back goes: the places the user came through by a link, newest
+    /// last. A nav word starts it over.
+    pub history: Vec<Visit>,
     /// The figures counting, if a page just arrived or its numbers moved.
     pub counter: Option<Counter>,
     /// The system's Reduce Motion, as the last view saw it: figures then
@@ -237,6 +420,9 @@ impl State {
             status: Status::Opening,
             error: None,
             models: ModelsUi::default(),
+            projects: ProjectsUi::default(),
+            offset: Rc::new(Cell::new(0.0)),
+            history: Vec::new(),
             counter: None,
             reduce_motion: Cell::new(false),
             overview_query: Latest::default(),
@@ -262,13 +448,17 @@ impl State {
 
     /// The figures on screen, by key, at their values.
     fn raw_figures(&self) -> Vec<(String, f64)> {
-        match (self.page, self.models.card.as_ref()) {
-            (Page::Overview, _) => self.overview.as_deref().map(crate::pages::overview::figures).unwrap_or_default(),
-            (Page::Models, None) => {
+        match self.place() {
+            Place::Page(Page::Overview) => self.overview.as_deref().map(crate::pages::overview::figures).unwrap_or_default(),
+            Place::Page(Page::Models) => {
                 self.models.page.as_deref().map(|p| crate::pages::models::figures(p, self.models.measure)).unwrap_or_default()
             }
-            (Page::Models, Some(_)) => self.models.card_page().map(crate::pages::model_card::figures).unwrap_or_default(),
-            _ => Vec::new(),
+            Place::Model { .. } => self.models.card_page().map(crate::pages::model_card::figures).unwrap_or_default(),
+            Place::Page(Page::Projects) => {
+                self.projects.page.as_deref().map(|p| crate::pages::projects::figures(p, &self.projects)).unwrap_or_default()
+            }
+            Place::Project { .. } => self.projects.card_page().map(crate::pages::project_card::figures).unwrap_or_default(),
+            Place::Page(_) => Vec::new(),
         }
     }
 
@@ -279,12 +469,48 @@ impl State {
 
     /// Whether the page now on screen has its numbers to show.
     fn has_figures(&self) -> bool {
-        match (self.page, self.models.card.as_ref()) {
-            (Page::Overview, _) => self.overview.is_some(),
-            (Page::Models, None) => self.models.page.is_some(),
-            (Page::Models, Some(_)) => self.models.card_page().is_some(),
-            _ => false,
+        match self.place() {
+            Place::Page(Page::Overview) => self.overview.is_some(),
+            Place::Page(Page::Models) => self.models.page.is_some(),
+            Place::Model { .. } => self.models.card_page().is_some(),
+            Place::Page(Page::Projects) => self.projects.page.is_some(),
+            Place::Project { .. } => self.projects.card_page().is_some(),
+            Place::Page(_) => false,
         }
+    }
+
+    /// Where the user is.
+    pub fn place(&self) -> Place {
+        match (self.page, self.models.card.as_ref(), self.projects.card.as_ref()) {
+            (Page::Models, Some(c), _) => Place::Model { model: c.model.clone(), range: c.range },
+            (Page::Projects, _, Some(c)) => Place::Project { project: c.project.clone(), range: c.range },
+            (page, _, _) => Place::Page(page),
+        }
+    }
+
+    /// Filter the Projects page by a stack tag (or none), counting its
+    /// figures from what they showed.
+    pub fn set_stack_filter(&mut self, tag: Option<String>) {
+        if self.projects.stack == tag {
+            return;
+        }
+        let from = self.figures();
+        self.projects.stack = tag;
+        self.projects.hover = None;
+        self.counter = Some(Counter { start: None, secs: CHANGE_SECS, from, from_zero: false, progress: 0.0 });
+    }
+
+    /// Pin a project's colour (`None`: back to auto). It shows at once; the
+    /// service writes it a moment later.
+    pub fn pin_project(&mut self, project: &str, color: Option<String>) {
+        let seq = self.shared.send(Command::PinProjectColor { project: project.to_string(), color: color.clone() });
+        self.projects.pending_pins.insert(project.to_string(), (seq, color));
+    }
+
+    /// Replace a project's stack tags, as `pin_project`.
+    pub fn set_project_stack(&mut self, project: &str, stack: Vec<String>) {
+        let seq = self.shared.send(Command::SetProjectStack { project: project.to_string(), stack: stack.clone() });
+        self.projects.pending_stacks.insert(project.to_string(), (seq, stack));
     }
 
     /// Switch the Models measure, counting every figure from what it shows.
@@ -301,6 +527,8 @@ impl State {
         self.overview_query.set_waker(waker.clone());
         self.models.query.set_waker(waker.clone());
         self.models.card_query.set_waker(waker.clone());
+        self.projects.query.set_waker(waker.clone());
+        self.projects.card_query.set_waker(waker.clone());
         self.shared.set_waker(waker);
     }
 
@@ -311,50 +539,138 @@ impl State {
         }
     }
 
-    /// Show `page`. Picking Models while a card is open goes back to the list.
+    /// Show `page` from the nav. Its own word while one of its cards is open
+    /// goes back to the list. The back history starts over.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
-        if page == Page::Models && self.page == Page::Models && self.models.card.is_some() {
-            self.close_card(tx);
-            return;
-        }
         if page == self.page {
+            if self.place() != Place::Page(page) {
+                self.back_to_list(page, tx);
+            }
             return;
         }
+        self.history.clear();
         self.page = page;
-        // A page whose numbers are already here counts them in now; one still
-        // waiting counts them in when they land (`poll`).
+        self.offset.set(0.0);
+        self.arrived();
+    }
+
+    /// A view just came on screen by a link or the nav: it opens at its top,
+    /// and its numbers count in now, or when they land (`poll`).
+    fn arrived(&mut self) {
         self.counter = None;
         if self.has_figures() {
             self.arrive();
+        }
+    }
+
+    /// Remember where the user is, for Back.
+    fn push_here(&mut self) {
+        let visit = Visit { place: self.place(), offset: self.offset.get() };
+        if self.history.last() != Some(&visit) {
+            self.history.push(visit);
+        }
+        if self.history.len() > HISTORY {
+            self.history.remove(0);
         }
     }
 
     /// Open `model`'s card at the list's range, from anywhere in the app.
     pub fn open_card(&mut self, model: String) {
+        if matches!(self.place(), Place::Model { model: ref m, .. } if *m == model) {
+            return;
+        }
+        self.push_here();
         let range = self.models.range;
         self.page = Page::Models;
-        self.models.card = Some(CardUi {
-            model,
-            range,
-            running_total: false,
-            rolling: false,
-            hover: None,
-            sort: ProjectSort::Tokens,
-        });
-        self.counter = None;
-        if self.has_figures() {
-            self.arrive();
+        self.models.card = Some(CardUi::new(model, range));
+        self.offset.set(0.0);
+        self.arrived();
+    }
+
+    /// Open `project`'s card at the list's range, from anywhere in the app.
+    pub fn open_project(&mut self, project: String) {
+        if matches!(self.place(), Place::Project { project: ref p, .. } if *p == project) {
+            return;
+        }
+        self.push_here();
+        let range = self.projects.range;
+        self.page = Page::Projects;
+        self.projects.picking = None;
+        self.projects.card = Some(ProjectCardUi::new(project, range));
+        self.offset.set(0.0);
+        self.arrived();
+    }
+
+    /// Close the card on screen, if any, so its page shows its list next.
+    fn leave(&mut self) {
+        match self.page {
+            Page::Models => self.models.card = None,
+            Page::Projects => self.projects.card = None,
+            _ => {}
         }
     }
 
-    /// Back to the list, as it was left: scrolled to the same place, with its
-    /// measure, search and open leaderboard lines untouched.
-    pub fn close_card(&mut self, tx: &mut Tx) {
-        if self.models.card.take().is_some() {
-            tx.scroll_to_instant("page/models", 0.0, self.models.list_offset.get());
-            // The list is simply there again, as it was left: nothing counts.
-            self.counter = None;
+    /// Back where the user came from (Escape, the mouse's back button): the
+    /// view they left, as they left it, counting nothing. With nowhere
+    /// recorded, a card goes back to its list. Whether it went anywhere.
+    pub fn back(&mut self, tx: &mut Tx) -> bool {
+        let Some(visit) = self.history.pop() else {
+            return match self.place() {
+                Place::Page(_) => false,
+                _ => {
+                    self.back_to_list(self.page, tx);
+                    true
+                }
+            };
+        };
+        self.leave();
+        match visit.place {
+            Place::Page(page) => {
+                self.page = page;
+                self.leave();
+            }
+            Place::Model { model, range } => {
+                self.page = Page::Models;
+                if self.models.card.as_ref().is_none_or(|c| c.model != model) {
+                    self.models.card = Some(CardUi::new(model, range));
+                }
+            }
+            Place::Project { project, range } => {
+                self.page = Page::Projects;
+                if self.projects.card.as_ref().is_none_or(|c| c.project != project) {
+                    self.projects.card = Some(ProjectCardUi::new(project, range));
+                }
+            }
         }
+        self.offset.set(visit.offset);
+        tx.scroll_to_instant(scroll_key(self), 0.0, visit.offset);
+        self.counter = None;
+        true
+    }
+
+    /// A page's list, as it was left when a link led away from it ("← all
+    /// models", or its nav word): scrolled to the same place, with its
+    /// measure, search and filters untouched. Nothing counts. The back
+    /// history starts over.
+    pub fn back_to_list(&mut self, page: Page, tx: &mut Tx) {
+        let offset = self.history.iter().rev().find(|v| v.place == Place::Page(page)).map_or(0.0, |v| v.offset);
+        self.history.clear();
+        self.page = page;
+        self.leave();
+        self.offset.set(offset);
+        tx.scroll_to_instant(format!("page/{}", page.label()), 0.0, offset);
+        self.counter = None;
+    }
+
+    /// Back to the Models list ("← all models").
+    pub fn close_card(&mut self, tx: &mut Tx) {
+        self.back_to_list(Page::Models, tx);
+    }
+}
+
+impl CardUi {
+    fn new(model: String, range: Range) -> Self {
+        CardUi { model, range, running_total: false, rolling: false, hover: None, sort: ProjectSort::Tokens }
     }
 }
 
@@ -411,6 +727,63 @@ pub fn land_card(s: &mut State, (model, range, result): CardResult) -> bool {
     let shown = m.card.as_ref().is_some_and(|ui| ui.model == model);
     m.snap = Some(CardSnap { model, range, card: card.map(Arc::new) });
     m.error = None;
+    shown
+}
+
+/// Take in a Projects snapshot. As `land`: an identical one changes nothing,
+/// and hover survives while its column is still there.
+pub fn land_projects(s: &mut State, result: Result<ProjectsPage, String>) -> bool {
+    let p = &mut s.projects;
+    match result {
+        Ok(page) => {
+            if p.page.as_deref() == Some(&page) {
+                return false;
+            }
+            if p.hover.is_some_and(|h| h >= page.columns().len()) || p.page.as_ref().is_some_and(|old| old.range != page.range) {
+                p.hover = None;
+            }
+            p.page = Some(Arc::new(page));
+            p.error = None;
+            true
+        }
+        Err(e) => {
+            if p.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            p.error = Some(e);
+            true
+        }
+    }
+}
+
+/// Take in a project card snapshot, as `land_card`.
+pub fn land_project_card(s: &mut State, (project, range, result): (String, Range, Result<Option<ProjectCard>, String>)) -> bool {
+    let p = &mut s.projects;
+    let card = match result {
+        Ok(card) => card,
+        Err(e) => {
+            if p.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            p.error = Some(e);
+            return true;
+        }
+    };
+    if let Some(snap) = &p.snap
+        && snap.project == project
+        && snap.range == range
+        && snap.card.as_deref() == card.as_ref()
+    {
+        return false;
+    }
+    if let (Some(ui), Some(c)) = (p.card.as_mut(), card.as_ref())
+        && (ui.hover.is_some_and(|h| h >= c.columns().len()) || ui.range != range)
+    {
+        ui.hover = None;
+    }
+    let shown = p.card.as_ref().is_some_and(|ui| ui.project == project);
+    p.snap = Some(ProjectSnap { project, range, card: card.map(Arc::new) });
+    p.error = None;
     shown
 }
 
@@ -518,6 +891,36 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if let Some((applied, result)) = s.projects.query.take() {
+        let shown = s.place() == Place::Page(Page::Projects);
+        let first = s.projects.page.is_none();
+        let answers = s.projects.page.as_ref().map(|p| p.range) != Some(s.projects.range);
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_projects(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+        changed |= s.projects.settle_pending(applied);
+    }
+    if let Some((project, range, applied, result)) = s.projects.card_query.take() {
+        let shown = s.page == Page::Projects && s.projects.card.as_ref().is_some_and(|ui| ui.project == project);
+        let (first, answers) = match (s.projects.card.as_ref(), s.projects.snap.as_ref()) {
+            (Some(ui), Some(snap)) if snap.project == ui.project && snap.card.is_some() => (false, snap.range != ui.range),
+            _ => (true, true),
+        };
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_project_card(s, (project, range, result)) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
+        }
+        changed |= s.projects.settle_pending(applied);
+    }
     if let Some(result) = s.models.card_query.take() {
         let shown = s.page == Page::Models && s.models.card.as_ref().is_some_and(|ui| ui.model == result.0);
         let (first, answers) = match (s.models.card.as_ref(), s.models.snap.as_ref()) {
@@ -553,24 +956,38 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Only what is on screen is asked for.
     if let Some(store) = s.shared.store.get() {
         let generation = s.shared.generation.load(Ordering::SeqCst);
+        // Read after the generation: the service counts a command written
+        // before it moves the generation, so a page asked for at this
+        // generation shows every command counted here.
+        let applied = s.shared.applied.load(Ordering::SeqCst);
         let store = Arc::clone(store);
-        match (s.page, s.models.card.as_ref()) {
-            (Page::Overview, _) => s.overview_query.request_if_changed(&(s.range, generation), move |(range, _)| {
+        match s.place() {
+            Place::Page(Page::Overview) => s.overview_query.request_if_changed(&(s.range, generation), move |(range, _)| {
                 overview_page(&store, range).map_err(|e| e.to_string())
             }),
-            (Page::Models, None) => {
+            Place::Page(Page::Models) => {
                 s.models.query.request_if_changed(&(s.models.range, generation), move |(range, _)| {
                     models_page(&store, range).map_err(|e| e.to_string())
                 })
             }
-            (Page::Models, Some(card)) => s.models.card_query.request_if_changed(
-                &(card.model.clone(), card.range, generation),
-                move |(model, range, _)| {
+            Place::Model { model, range } => {
+                s.models.card_query.request_if_changed(&(model, range, generation), move |(model, range, _)| {
                     let result = model_card(&store, &model, range).map_err(|e| e.to_string());
                     (model, range, result)
-                },
-            ),
-            _ => {}
+                })
+            }
+            Place::Page(Page::Projects) => {
+                s.projects.query.request_if_changed(&(s.projects.range, generation), move |(range, _)| {
+                    (applied, projects_page(&store, range).map_err(|e| e.to_string()))
+                })
+            }
+            Place::Project { project, range } => {
+                s.projects.card_query.request_if_changed(&(project, range, generation), move |(project, range, _)| {
+                    let result = project_card(&store, &project, range).map_err(|e| e.to_string());
+                    (project, range, applied, result)
+                })
+            }
+            Place::Page(_) => {}
         }
     }
 

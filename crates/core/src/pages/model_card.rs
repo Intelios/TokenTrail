@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::aggregate::{self, Achievement, DbResult};
 use crate::families;
 use crate::pages::overview::Range;
-use crate::pages::{Column, fold_quiet, next_date, utc_date};
+use crate::pages::{CardDay, Column, ProjectPaint, card_columns, card_days, peak_day, range_palette};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,9 @@ pub struct ModelCard {
     pub harnesses: Vec<CardHarness>,
     /// Most tokens first.
     pub projects: Vec<CardProject>,
+    /// The range's pinned project colours, for colouring `projects` as the
+    /// Projects page does.
+    pub project_pins: Vec<String>,
     pub achievements: Vec<Achievement>,
 }
 
@@ -53,17 +56,8 @@ impl ModelCard {
     /// The daily chart's columns: `days` from the first active one to the
     /// last, idle runs of three days or more folded (`pages::fold_quiet`).
     pub fn columns(&self) -> Vec<Column> {
-        fold_quiet(&self.days.iter().map(|d| d.tokens > 0 || d.calls > 0).collect::<Vec<_>>())
+        card_columns(&self.days)
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CardDay {
-    /// `YYYY-MM-DD`, UTC.
-    pub date: String,
-    pub tokens: i64,
-    pub calls: i64,
-    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,8 +76,8 @@ pub struct CardProject {
     pub calls: i64,
     pub cost_usd: Option<f64>,
     pub last_ts: Option<i64>,
-    /// A colour the user pinned (`#rrggbb`); the view colours the rest.
-    pub color: Option<String>,
+    /// How the Projects page colours it over the same range.
+    pub paint: ProjectPaint,
 }
 
 /// `None` when the model has no visible usage at all.
@@ -94,37 +88,12 @@ pub fn model_card(store: &Store, model: &str, range: Range) -> DbResult<Option<M
     let (first_ts, last_ts) = aggregate::model_span(store, &d.model)?;
     let big6 = aggregate::model_big6(store, &d.model)?;
     let achievements = aggregate::model_achievements(store, &d.model)?;
-    let pinned: HashMap<String, String> =
-        store.get_project_colors()?.into_iter().map(|c| (c.project, c.color)).collect();
+    let (paints, project_pins) = range_palette(store, range)?;
 
-    // A gap-free run of days for the chart.
-    let today = utc_date(aggregate::now_ms());
-    let start = match range {
-        Range::All => d.daily.first().map(|x| x.date.clone()).unwrap_or_else(|| today.clone()),
-        _ => utc_date(aggregate::cutoff(range.days())),
-    };
-    let by_date: HashMap<&str, &aggregate::ModelDay> = d.daily.iter().map(|x| (x.date.as_str(), x)).collect();
-    let mut days = Vec::new();
-    let mut date = start;
-    loop {
-        let x = by_date.get(date.as_str());
-        days.push(CardDay {
-            date: date.clone(),
-            tokens: x.map_or(0, |x| x.tokens),
-            calls: x.map_or(0, |x| x.events),
-            cost_usd: x.and_then(|x| x.cost_usd),
-        });
-        if date >= today {
-            break;
-        }
-        date = next_date(&date);
-    }
-    let peak = days
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| x.tokens > 0)
-        .max_by_key(|(i, x)| (x.tokens, std::cmp::Reverse(*i)))
-        .map(|(i, _)| i);
+    let known: HashMap<String, (i64, i64, Option<f64>)> =
+        d.daily.iter().map(|x| (x.date.clone(), (x.tokens, x.events, x.cost_usd))).collect();
+    let days = card_days(range, &known);
+    let peak = peak_day(&days);
 
     Ok(Some(ModelCard {
         family: families::family_for(&d.model),
@@ -157,7 +126,7 @@ pub fn model_card(store: &Store, model: &str, range: Range) -> DbResult<Option<M
             .by_project
             .into_iter()
             .map(|p| CardProject {
-                color: pinned.get(&p.project).cloned(),
+                paint: paints.get(&p.project).cloned().unwrap_or_default(),
                 project: p.project,
                 tokens: p.tokens,
                 calls: p.events,
@@ -165,6 +134,7 @@ pub fn model_card(store: &Store, model: &str, range: Range) -> DbResult<Option<M
                 last_ts: p.last_ts,
             })
             .collect(),
+        project_pins,
         achievements,
         model: d.model,
     }))
@@ -248,7 +218,10 @@ mod tests {
         );
         assert!((card.share - card.tokens as f64 / (card.tokens + 1010) as f64).abs() < 1e-9);
         assert_eq!(card.projects.len(), 2);
-        assert_eq!(card.projects.iter().find(|p| p.project == "/tmp/two").unwrap().color.as_deref(), Some("#ff1f6f"));
+        let two = &card.projects.iter().find(|p| p.project == "/tmp/two").unwrap().paint;
+        assert_eq!((two.pin.as_deref(), two.slot), (Some("#ff1f6f"), None));
+        // The unpinned project takes the first auto slot.
+        assert_eq!(card.projects.iter().find(|p| p.project == "/tmp/one").unwrap().paint.slot, Some(0));
         assert!(card.first_ts.unwrap() < card.last_ts.unwrap());
     }
 

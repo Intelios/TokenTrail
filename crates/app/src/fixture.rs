@@ -3,7 +3,10 @@
 
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
-use tt_core::pages::model_card::{model_card, CardDay, CardHarness, CardProject, ModelCard};
+use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
+use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
+use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
+use tt_core::pages::{peak_day, project_names, CardDay, ProjectPaint};
 use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
 use tt_core::pages::overview::{overview_page, Busiest, DayPoint, ModelShare, OverviewPage, Range, SourceShare};
 use tt_core::store::Store;
@@ -35,6 +38,18 @@ pub fn live_models(range: Range) -> Option<(ModelsPage, Option<ModelCard>)> {
     // `TT_CARD_MODEL` opens another model's card (the top model's otherwise).
     let model = std::env::var("TT_CARD_MODEL").ok().or_else(|| page.rows.first().map(|r| r.model.clone()));
     let card = model.and_then(|m| model_card(&store, &m, range).ok().flatten());
+    Some((page, card))
+}
+
+/// The dev database's Projects page, and the card of its top project
+/// (`TT_CARD_PROJECT` names another).
+pub fn live_projects(range: Range) -> Option<(ProjectsPage, Option<ProjectCard>)> {
+    let store = live_store()?;
+    let page = projects_page(&store, range).ok()?;
+    let project = std::env::var("TT_CARD_PROJECT")
+        .ok()
+        .or_else(|| page.rows.iter().find(|r| r.project != "unknown").map(|r| r.project.clone()));
+    let card = project.and_then(|p| project_card(&store, &p, range).ok().flatten());
     Some((page, card))
 }
 
@@ -279,7 +294,11 @@ pub fn model_card_for(range: Range) -> ModelCard {
                 calls: t / 21_000,
                 cost_usd: Some(t as f64 / 1e6 * 2.7),
                 last_ts: Some(1_797_516_120_000 - (i as i64 * 7 % 40) * 86_400_000),
-                color: (i == 1).then(|| "#ff1f6f".to_string()),
+                paint: if i == 1 {
+                    ProjectPaint { pin: Some("#ff1f6f".into()), slot: None }
+                } else {
+                    ProjectPaint { pin: None, slot: Some(i.saturating_sub(1)) }
+                },
             }
         })
         .collect();
@@ -315,6 +334,7 @@ pub fn model_card_for(range: Range) -> ModelCard {
         in_big6: true,
         harnesses,
         projects,
+        project_pins: vec!["#ff1f6f".into()],
         achievements: vec![
             ach("peak_day", None, "Peak Day", "182M tokens", Some(1_797_000_000_000)),
             ach("longest_streak", None, "Longest Streak", "31 days in a row", Some(1_795_000_000_000)),
@@ -324,6 +344,347 @@ pub fn model_card_for(range: Range) -> ModelCard {
             ach("token_milestone", Some("1b"), "1B Tokens", "1B tokens", Some(1_789_000_000_000)),
             ach("big_spender", Some("1k"), "$1K Spent", "$1,000 spent", Some(1_792_000_000_000)),
             ach("project_explorer", None, "Project Explorer", "used in 60 projects", None),
+        ],
+    }
+}
+
+/// The fixture's last day, as the mockups have it.
+const LAST_DAY: (i16, i8, i8) = (2026, 12, 17);
+/// Days of history the Projects fixtures hold.
+const PROJECT_DAYS: usize = 120;
+
+fn fixture_date(back: usize) -> String {
+    jiff::civil::date(LAST_DAY.0, LAST_DAY.1, LAST_DAY.2).checked_sub(jiff::Span::new().days(back as i64)).unwrap().to_string()
+}
+
+/// A deterministic pseudo-random stream (the mockups' own generator).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0 * 16807 % 2_147_483_647;
+        (self.0 - 1) as f64 / 2_147_483_646.0
+    }
+}
+
+/// One fixture project: its folder, tags, how busy it is, its first and
+/// last day (index into the fixture's days), and how its models split.
+struct Def {
+    name: String,
+    path: String,
+    tags: Vec<&'static str>,
+    weight: f64,
+    start: usize,
+    last: usize,
+    models: Vec<(&'static str, f64)>,
+}
+
+/// A named project, as the mockup lists them: name, folder, tags, weight,
+/// first day, last day, models.
+type Named = (&'static str, &'static str, Vec<&'static str>, f64, usize, usize, Vec<(&'static str, f64)>);
+
+fn project_defs() -> Vec<Def> {
+    #[rustfmt::skip]
+    let named: Vec<Named> = vec![
+        ("TokenTrail", "/Users/me/Documents/GitHub/TokenTrail", vec!["tauri", "svelte", "rust"], 1.0, 0, 119, vec![("claude-opus-5-5", 0.55), ("gpt-6.3-astra", 0.25), ("claude-fable-5-2", 0.2)]),
+        ("WackChatter", "/Users/me/Documents/GitHub/WackChatter", vec!["tauri", "react"], 0.8, 0, 119, vec![("claude-fable-5-2", 0.5), ("claude-opus-5-5", 0.3), ("deepseek-v4-pro", 0.2)]),
+        ("wackcode", "/Users/me/Documents/GitHub/wackcode", vec!["rust", "tauri", "react"], 0.75, 0, 119, vec![("gpt-6.3-astra", 0.45), ("claude-opus-5-5", 0.35), ("glm-5.3-flash", 0.2)]),
+        ("TokenTrail2", "/Users/me/Documents/GitHub/TokenTrail2", vec!["rust", "rune"], 0.8, 96, 119, vec![("claude-opus-5-5", 0.6), ("gpt-6.3-astra", 0.4)]),
+        ("rune-playground", "/Users/me/dev/rune-playground", vec!["rust", "rune"], 0.45, 40, 118, vec![("gemini-4-argon", 0.5), ("claude-opus-5-5", 0.5)]),
+        ("dotfiles", "/Users/me/.dotfiles", vec!["shell", "nix"], 0.22, 0, 117, vec![("deepseek-v4-pro", 0.5), ("claude-haiku-5-5", 0.5)]),
+        ("site", "/Users/me/Documents/GitHub/site", vec!["astro", "typescript"], 0.3, 0, 112, vec![("gpt-6.3-astra", 0.4), ("kimi-k3.1-pro", 0.35), ("claude-sonnet-5-5", 0.25)]),
+        ("zed-extensions", "/Users/me/dev/zed-extensions", vec!["rust", "wasm"], 0.25, 20, 109, vec![("claude-fable-5-2", 1.0)]),
+        ("notes", "/Users/me/notes", vec!["markdown"], 0.2, 0, 119, vec![("glm-5.3-flash", 0.5), ("gemini-4-argon", 0.3), ("grok-4.7", 0.2)]),
+        ("homelab", "/Users/me/dev/homelab", vec!["docker", "nix"], 0.2, 10, 104, vec![("claude-sonnet-5-5", 0.6), ("deepseek-v4-pro", 0.4)]),
+        ("gpui-sandbox", "/Users/me/dev/gpui-sandbox", vec!["rust"], 0.22, 30, 88, vec![("claude-opus-5-5", 1.0)]),
+        ("api-gateway", "/Users/me/work/api-gateway", vec!["go", "docker"], 0.3, 0, 80, vec![("gpt-6.2-sol", 0.7), ("claude-sonnet-5-5", 0.3)]),
+        ("raytracer", "/Users/me/dev/raytracer", vec!["rust"], 0.15, 50, 95, vec![("gpt-6.3-astra", 0.5), ("claude-opus-5-5", 0.5)]),
+        ("ml-notebooks", "/Users/me/dev/ml-notebooks", vec!["python"], 0.18, 5, 100, vec![("gemini-4-argon", 0.7), ("gpt-6.2-sol", 0.3)]),
+        ("wasm-game", "/Users/me/dev/wasm-game", vec!["rust", "wasm"], 0.14, 60, 110, vec![("claude-opus-5-5", 0.6), ("kimi-k3.1-pro", 0.4)]),
+        ("cli-utils", "/Users/me/dev/cli-utils", vec!["rust"], 0.1, 0, 116, vec![("claude-haiku-5-5", 0.6), ("deepseek-v4-pro", 0.4)]),
+        ("budget-app", "/Users/me/dev/budget-app", vec!["sveltekit", "typescript"], 0.12, 25, 70, vec![("claude-sonnet-5-5", 1.0)]),
+        ("chess-engine", "/Users/me/dev/chess-engine", vec!["c++"], 0.1, 45, 90, vec![("gpt-6.2-sol", 0.6), ("grok-4.7", 0.4)]),
+        ("discord-bot", "/Users/me/dev/discord-bot", vec!["python"], 0.08, 0, 60, vec![("deepseek-v4-pro", 1.0)]),
+        ("portfolio", "/Users/me/Documents/GitHub/portfolio", vec!["astro"], 0.07, 15, 64, vec![("claude-sonnet-5-5", 1.0)]),
+        ("sqlite-viz", "/Users/me/dev/sqlite-viz", vec!["svelte", "rust"], 0.11, 72, 115, vec![("claude-fable-5-2", 0.5), ("gpt-6.3-astra", 0.5)]),
+        ("markdown-parser", "/Users/me/dev/markdown-parser", vec!["zig"], 0.06, 35, 75, vec![("claude-opus-5-5", 1.0)]),
+        ("shader-toy", "/Users/me/dev/shader-toy", vec!["c"], 0.06, 80, 112, vec![("gemini-4-argon", 1.0)]),
+        ("advent-2026", "/Users/me/dev/advent-2026", vec!["python", "rust"], 0.16, 104, 119, vec![("claude-opus-5-5", 0.5), ("gpt-6.3-astra", 0.5)]),
+        ("rss-reader", "/Users/me/dev/rss-reader", vec!["go"], 0.05, 20, 58, vec![("kimi-k3.1-pro", 1.0)]),
+        ("typing-game", "/Users/me/dev/typing-game", vec!["solid", "typescript"], 0.05, 55, 85, vec![("claude-haiku-5-5", 1.0)]),
+        ("music-tagger", "/Users/me/dev/music-tagger", vec!["python"], 0.05, 72, 99, vec![("glm-5.3-flash", 1.0)]),
+        ("k8s-lab", "/Users/me/work/k8s-lab", vec!["go", "docker"], 0.07, 0, 45, vec![("gpt-6.2-sol", 1.0)]),
+        ("invoice-tool", "/Users/me/work/invoice-tool", vec!["next.js", "typescript"], 0.08, 10, 63, vec![("claude-sonnet-5-5", 0.5), ("gpt-6.2-sol", 0.5)]),
+        ("voxel-engine", "/Users/me/dev/voxel-engine", vec!["rust", "wasm"], 0.09, 85, 118, vec![("claude-opus-5-5", 0.7), ("gemini-4-argon", 0.3)]),
+        ("pomodoro", "/Users/me/dev/pomodoro", vec!["swift"], 0.04, 30, 50, vec![("claude-haiku-5-5", 1.0)]),
+        ("blog", "/Users/me/Documents/GitHub/blog", vec!["astro", "markdown"], 0.05, 0, 108, vec![("glm-5.3-flash", 0.5), ("claude-haiku-5-5", 0.5)]),
+        ("emoji-picker", "/Users/me/dev/emoji-picker", vec!["tauri", "svelte"], 0.04, 90, 105, vec![("kimi-k3.1-pro", 1.0)]),
+        ("leetcode", "/Users/me/dev/leetcode", vec!["python"], 0.03, 0, 119, vec![("deepseek-v4-pro", 1.0)]),
+        ("unknown", "unknown", vec![], 0.18, 0, 119, vec![("claude-opus-5-5", 0.4), ("gpt-6.3-astra", 0.3), ("claude-haiku-5-5", 0.3)]),
+    ];
+    let mut defs: Vec<Def> = named
+        .into_iter()
+        .map(|(name, path, tags, weight, start, last, models)| Def { name: name.into(), path: path.into(), tags, weight, start, last, models })
+        .collect();
+    // The long tail: small one-off experiments, so the table scrolls at real scale.
+    let models = ["claude-sonnet-5-5", "gpt-6.3-astra", "deepseek-v4-pro", "claude-haiku-5-5", "glm-5.3-flash"];
+    for i in 0..85 {
+        let start = (i * 37) % 110;
+        defs.push(Def {
+            name: format!("experiment-{i:02}"),
+            path: format!("/Users/me/code/experiment-{i:02}"),
+            tags: if i % 4 == 0 { vec!["python"] } else if i % 5 == 0 { vec!["rust"] } else { vec![] },
+            weight: 0.012 + (i % 7) as f64 * 0.004,
+            start,
+            last: (start + 2 + i % 9).min(PROJECT_DAYS - 1),
+            models: vec![(models[i % models.len()], 1.0)],
+        });
+    }
+    defs
+}
+
+/// Each project's tokens a day over the fixture's days, oldest first, with
+/// a quiet week every project shares.
+fn project_daily(defs: &[Def]) -> Vec<Vec<i64>> {
+    let mut rng = Lcg(777);
+    let (q0, q1) = (66, 71);
+    defs.iter()
+        .map(|p| {
+            let phase = rng.next() * 6.0;
+            let active = (0.3 + p.weight * 0.85).min(0.95);
+            (0..PROJECT_DAYS)
+                .map(|d| {
+                    if d < p.start || d > p.last || (q0..=q1).contains(&d) {
+                        return 0;
+                    }
+                    let date: jiff::civil::Date = fixture_date(PROJECT_DAYS - 1 - d).parse().unwrap();
+                    let weekend = matches!(date.weekday(), jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday);
+                    let burst = (0.65 + 0.6 * (d as f64 / 10.0 + phase).sin()).max(0.12);
+                    let on = d == p.last || d == p.start || rng.next() < active * (0.6 + 0.4 * burst);
+                    if !on {
+                        return 0;
+                    }
+                    let m = 7.0 * p.weight * (0.45 + 0.55 * d as f64 / (PROJECT_DAYS - 1) as f64)
+                        * if weekend { 0.55 } else { 1.0 }
+                        * burst
+                        * (0.5 + rng.next());
+                    (m * 1e6 * 4.0) as i64
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn range_days(range: Range) -> usize {
+    match range {
+        Range::D7 => 7,
+        Range::D30 => 30,
+        Range::D90 => 90,
+        Range::Y1 | Range::All => PROJECT_DAYS,
+    }
+}
+
+fn pin_for(name: &str) -> Option<String> {
+    match name {
+        "TokenTrail" => Some("#ff4d00".into()),
+        "WackChatter" => Some("#c8e600".into()),
+        "wackcode" => Some("#00c2c2".into()),
+        "dotfiles" => Some("#7c5cff".into()),
+        _ => None,
+    }
+}
+
+const TOKENS_PER_CALL: i64 = 36_000;
+const PRICE_PER_M: f64 = 2.4;
+/// 14:02 on the fixture's last day, UTC.
+const FIXTURE_NOW: i64 = 1_797_516_120_000;
+
+fn day_ms(d: usize) -> i64 {
+    FIXTURE_NOW - (PROJECT_DAYS - 1 - d) as i64 * 86_400_000
+}
+
+/// A deterministic Projects page: 120 projects, four of them pinned, with
+/// stacks, an unknown and a quiet week.
+pub fn projects(range: Range) -> ProjectsPage {
+    let defs = project_defs();
+    let daily = project_daily(&defs);
+    let first = PROJECT_DAYS - range_days(range);
+    let mut order: Vec<usize> = (0..defs.len()).filter(|&i| daily[i][first..].iter().any(|&v| v > 0)).collect();
+    let total = |i: usize| daily[i][first..].iter().sum::<i64>();
+    order.sort_by_key(|&i| std::cmp::Reverse(total(i)));
+    let ranked: Vec<String> = order.iter().map(|&i| defs[i].path.clone()).collect();
+    let names = project_names(&ranked);
+    let mut slot = 0;
+    let rows: Vec<ProjectRow> = order
+        .iter()
+        .zip(names)
+        .map(|(&i, name)| {
+            let p = &defs[i];
+            let tokens = total(i);
+            let pin = pin_for(&p.name);
+            let auto = (pin.is_none() && p.path != "unknown").then(|| {
+                slot += 1;
+                slot - 1
+            });
+            let last = (first..PROJECT_DAYS).rev().find(|&d| daily[i][d] > 0).unwrap_or(first);
+            let calls = tokens / TOKENS_PER_CALL;
+            ProjectRow {
+                project: p.path.clone(),
+                name,
+                tokens,
+                calls,
+                sessions: (calls / (5 + i as i64 % 6)).max(1),
+                cost_usd: Some(tokens as f64 / 1e6 * PRICE_PER_M * (0.6 + (i % 5) as f64 * 0.2)),
+                first_seen: Some(day_ms(p.start) - 3 * 3_600_000),
+                last_ts: Some(day_ms(last) - (i as i64 % 5) * 3_600_000),
+                paint: ProjectPaint { pin, slot: auto },
+                stack: p.tags.iter().map(|t| t.to_string()).collect(),
+                models: p.models.iter().map(|(m, share)| (m.to_string(), (tokens as f64 * share) as i64)).collect(),
+            }
+        })
+        .collect();
+    let mut pins: Vec<String> = rows.iter().filter_map(|r| r.paint.pin.clone()).collect();
+    pins.sort();
+    let days = (first..PROJECT_DAYS)
+        .map(|d| {
+            let mut parts: Vec<(u32, i64)> =
+                order.iter().enumerate().filter(|(_, i)| daily[**i][d] > 0).map(|(row, i)| (row as u32, daily[*i][d])).collect();
+            parts.sort_by_key(|p| std::cmp::Reverse(p.1));
+            ProjectDay { date: fixture_date(PROJECT_DAYS - 1 - d), total: parts.iter().map(|p| p.1).sum(), parts }
+        })
+        .collect();
+    ProjectsPage { range, rows, days, pins }
+}
+
+/// A deterministic card for `project` (TokenTrail's by default, or
+/// 'unknown'), with a few hundred sessions.
+pub fn project_card_for(project: &str, range: Range) -> ProjectCard {
+    let defs = project_defs();
+    let daily = project_daily(&defs);
+    let i = defs.iter().position(|d| d.path == project || d.name == project).unwrap_or(0);
+    let p = &defs[i];
+    let first = PROJECT_DAYS - range_days(range);
+    let span_from = if range == Range::All { first.max(p.start) } else { first };
+    let days: Vec<CardDay> = (span_from..PROJECT_DAYS)
+        .map(|d| {
+            let tokens = daily[i][d];
+            CardDay {
+                date: fixture_date(PROJECT_DAYS - 1 - d),
+                tokens,
+                calls: tokens / TOKENS_PER_CALL,
+                cost_usd: (tokens > 0).then(|| tokens as f64 / 1e6 * PRICE_PER_M),
+            }
+        })
+        .collect();
+    let day_models: Vec<Vec<(String, i64)>> = days
+        .iter()
+        .enumerate()
+        .map(|(k, day)| {
+            if day.tokens == 0 {
+                return Vec::new();
+            }
+            // The split drifts a little day to day.
+            let mut split: Vec<(String, i64)> = p
+                .models
+                .iter()
+                .enumerate()
+                .map(|(j, (m, s))| (m.to_string(), (day.tokens as f64 * s * (1.0 + 0.3 * ((k + j * 3) as f64).sin())) as i64))
+                .collect();
+            let sum: i64 = split.iter().map(|x| x.1).sum();
+            split[0].1 += day.tokens - sum;
+            split.sort_by_key(|p| std::cmp::Reverse(p.1));
+            split
+        })
+        .collect();
+    let tokens: i64 = days.iter().map(|d| d.tokens).sum();
+    let calls: i64 = days.iter().map(|d| d.calls).sum();
+    let cost: f64 = days.iter().filter_map(|d| d.cost_usd).sum();
+    let models: Vec<CardModel> = p
+        .models
+        .iter()
+        .map(|(m, s)| {
+            let t = (tokens as f64 * s) as i64;
+            CardModel {
+                model: m.to_string(),
+                family: family_for(m),
+                tokens: t,
+                calls: t / TOKENS_PER_CALL,
+                cost_usd: Some(t as f64 / 1e6 * PRICE_PER_M),
+                first_ts: Some(day_ms(span_from.max(p.start))),
+                last_ts: Some(day_ms(p.last)),
+            }
+        })
+        .collect();
+    let harnesses = harnesses_for(i, tokens)
+        .into_iter()
+        .map(|(source, t)| project_card::CardHarness {
+            source,
+            tokens: t,
+            calls: t / TOKENS_PER_CALL,
+            sessions: (t / TOKENS_PER_CALL / 9).max(1),
+            cost_usd: Some(t as f64 / 1e6 * PRICE_PER_M),
+        })
+        .collect();
+    let sources = ["claude_code", "codex", "wackcode", "antigravity"];
+    let mut session_list: Vec<CardSession> = Vec::new();
+    for (k, day) in days.iter().enumerate().rev() {
+        let n = (day.calls / 30) as usize;
+        for j in 0..n.min(4) {
+            let t = day.tokens / n.max(1) as i64;
+            let start = day_ms(span_from + k) - (j as i64 * 3 + 1) * 3_600_000 - (k as i64 * 7 % 50) * 60_000;
+            let mins = 8 + (k * 13 + j * 29) % 170;
+            session_list.push(CardSession {
+                id: format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", 0x5f3a_0000 + k * 31 + j, k * 7 % 65_536, j, k % 4096, k * 1_000_003 + j),
+                source: sources[(k + j) % sources.len()].into(),
+                models: p.models.iter().take(1 + (k + j) % 2).map(|(m, _)| m.to_string()).collect(),
+                calls: t / TOKENS_PER_CALL,
+                tokens: t,
+                cost_usd: Some(t as f64 / 1e6 * PRICE_PER_M),
+                first_ts: start,
+                last_ts: start + mins as i64 * 60_000,
+            });
+        }
+    }
+    let unknown = p.path == "unknown";
+    let peak = peak_day(&days);
+    let active_days = days.iter().filter(|d| d.tokens > 0).count() as i64;
+    let all = projects(range);
+    let row = all.rows.iter().find(|r| r.project == p.path);
+    ProjectCard {
+        project: p.path.clone(),
+        name: row.map(|r| r.name.clone()).unwrap_or_else(|| p.name.clone()),
+        range,
+        tokens,
+        calls,
+        sessions: session_list.len() as i64,
+        cost_usd: Some(cost),
+        active_days,
+        current_streak: 6,
+        longest_streak: 24,
+        share: tokens as f64 / all.rows.iter().map(|r| r.tokens).sum::<i64>().max(1) as f64,
+        first_ts: Some(day_ms(p.start) - 5 * 3_600_000),
+        last_ts: Some(FIXTURE_NOW - 4 * 60_000),
+        days,
+        day_models,
+        peak,
+        models,
+        harnesses,
+        session_list,
+        exists: !unknown,
+        also: if unknown { vec![] } else { vec![format!("{}/app", p.path), format!("{}/crates/core", p.path)] },
+        paint: row.map(|r| r.paint.clone()).unwrap_or_default(),
+        pins: all.pins.clone(),
+        stack: p.tags.iter().map(|t| t.to_string()).collect(),
+        known_tags: vec![
+            ("rust".into(), 14),
+            ("python".into(), 26),
+            ("tauri".into(), 5),
+            ("typescript".into(), 4),
+            ("go".into(), 3),
+            ("docker".into(), 3),
+            ("astro".into(), 3),
+            ("svelte".into(), 3),
+            ("wasm".into(), 3),
         ],
     }
 }

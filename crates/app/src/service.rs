@@ -4,11 +4,13 @@
 //! runs TT1's startup repairs, then syncs every collector every 30 seconds.
 //! The UI thread never touches SQLite: it reads `Shared` in `poll` and asks for
 //! page snapshots through `rune::Latest`, which runs them on a worker pool.
+//! What the user changes (a project's colour, its stack) goes to this thread
+//! as a `Command`, which it applies between passes the moment it arrives.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rune::Waker;
 use tt_core::store::Store;
@@ -28,6 +30,27 @@ pub enum Status {
     Failed(String),
 }
 
+/// A change the user made, for the service to write.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Pin a project's colour (`#rrggbb`), or `None` to let it go back to auto.
+    PinProjectColor { project: String, color: Option<String> },
+    /// Replace a project's stack tags.
+    SetProjectStack { project: String, stack: Vec<String> },
+}
+
+/// Write one command. Every failure is the user's to see in the log only:
+/// the view drops what it showed in the meantime when the next snapshot lands.
+pub fn apply(store: &Store, command: &Command) -> Result<(), String> {
+    match command {
+        Command::PinProjectColor { project, color: Some(color) } => store.set_project_color(project, color),
+        Command::PinProjectColor { project, color: None } => {
+            store.clear_project_color(project).map(|_| ()).map_err(|e| format!("clear project color: {e}"))
+        }
+        Command::SetProjectStack { project, stack } => store.set_project_stack(project, stack),
+    }
+}
+
 /// What the service and the UI share. Everything here is cheap to read every
 /// frame; the store itself is only ever read by `Latest` workers.
 pub struct Shared {
@@ -40,8 +63,15 @@ pub struct Shared {
     pub generation: AtomicU64,
     /// When the last pass finished, epoch ms (0: none yet).
     pub synced_at: AtomicI64,
+    /// Commands sent so far, and how many of them have been written (or
+    /// failed): a snapshot asked for once `applied` reached a command's
+    /// number shows what it wrote.
+    pub sent: AtomicU64,
+    pub applied: AtomicU64,
     status: Mutex<Status>,
     waker: Mutex<Option<Waker>>,
+    commands: Mutex<Vec<(u64, Command)>>,
+    nudge: Condvar,
 }
 
 impl Default for Shared {
@@ -51,8 +81,12 @@ impl Default for Shared {
             store: OnceLock::new(),
             generation: AtomicU64::new(0),
             synced_at: AtomicI64::new(0),
+            sent: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
             status: Mutex::new(Status::Opening),
             waker: Mutex::new(None),
+            commands: Mutex::new(Vec::new()),
+            nudge: Condvar::new(),
         }
     }
 }
@@ -60,6 +94,38 @@ impl Default for Shared {
 impl Shared {
     pub fn set_waker(&self, waker: Waker) {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
+    }
+
+    /// Hand a change to the service; it is written within a moment (or on
+    /// the first pass, while the database is still opening). Returns the
+    /// command's number (see `applied`).
+    pub fn send(&self, command: Command) -> u64 {
+        let mut queue = self.commands.lock().unwrap_or_else(|p| p.into_inner());
+        let seq = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        queue.push((seq, command));
+        self.nudge.notify_one();
+        seq
+    }
+
+    /// The commands not yet taken by the service (headless runs have none).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn queued(&self) -> Vec<Command> {
+        self.commands.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(_, c)| c.clone()).collect()
+    }
+
+    /// Wait for commands until `deadline`; empty once it passes with none.
+    fn wait_commands(&self, deadline: Instant) -> Vec<(u64, Command)> {
+        let mut queue = self.commands.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if !queue.is_empty() {
+                return std::mem::take(&mut *queue);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            queue = self.nudge.wait_timeout(queue, deadline - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -184,8 +250,30 @@ fn run(shared: &Shared, options: &Options) {
         }
         shared.synced_at.store(now_ms(), Ordering::SeqCst);
         shared.wake();
-        std::thread::sleep(SYNC_INTERVAL);
+        // Rest until the next pass, writing what the user changes as it comes.
+        let next = Instant::now() + SYNC_INTERVAL;
+        loop {
+            let commands = shared.wait_commands(next);
+            if commands.is_empty() {
+                break;
+            }
+            apply_all(shared, &store, commands);
+        }
     }
+}
+
+/// Write `commands`, then let every page ask again.
+fn apply_all(shared: &Shared, store: &Store, commands: Vec<(u64, Command)>) {
+    for (seq, command) in commands {
+        if let Err(e) = apply(store, &command) {
+            eprintln!("tokentrail: {e}");
+        }
+        shared.applied.store(seq, Ordering::SeqCst);
+    }
+    store.checkpoint();
+    // After `applied`: a page that sees this generation sees the writes.
+    shared.generation.fetch_add(1, Ordering::SeqCst);
+    shared.wake();
 }
 
 fn home() -> PathBuf {
@@ -197,4 +285,34 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_is_written_and_moves_the_generation() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let shared = Shared::default();
+        let a = shared.send(Command::PinProjectColor { project: "/w/app".into(), color: Some("#FF1F6F".into()) });
+        let b = shared.send(Command::SetProjectStack { project: "/w/app".into(), stack: vec!["rust".into(), "tauri".into()] });
+        assert_eq!((a, b), (1, 2));
+        assert_eq!(shared.queued().len(), 2);
+        let commands = shared.wait_commands(Instant::now());
+        assert!(shared.queued().is_empty());
+        apply_all(&shared, &store, commands);
+        assert_eq!(shared.applied.load(Ordering::SeqCst), 2);
+        assert_eq!(shared.generation.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get_project_colors().unwrap()[0].color, "#ff1f6f");
+        assert_eq!(store.get_project_stacks().unwrap()[0].stack, ["rust", "tauri"]);
+        // Back to auto; a bad write still counts as applied, so nothing waits on it.
+        shared.send(Command::PinProjectColor { project: "/w/app".into(), color: None });
+        shared.send(Command::PinProjectColor { project: "unknown".into(), color: Some("#ffffff".into()) });
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert!(store.get_project_colors().unwrap().is_empty());
+        assert_eq!(shared.applied.load(Ordering::SeqCst), 4);
+        // Nothing queued: the wait ends at its deadline.
+        assert!(shared.wait_commands(Instant::now() + Duration::from_millis(5)).is_empty());
+    }
 }

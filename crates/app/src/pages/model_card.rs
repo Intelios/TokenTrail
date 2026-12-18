@@ -13,7 +13,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
 use crate::state::{CardUi, MODEL_RANGES, ProjectSort, State};
 use crate::theme::{self, GUTTER};
-use crate::widgets::daily_bars::{self, Layers};
+use crate::widgets::daily_bars::{self, Layers, Series};
 use crate::widgets::glyphs::{self, Fact};
 use crate::widgets::marks::{self, Tints};
 
@@ -272,18 +272,39 @@ fn daily(ui: &CardUi, card: &ModelCard, color: Color, text_color: Color) -> El {
                         .child(layer_switch("roll", "7-day average", ui.rolling, Color::WHITE, Color::WHITE, |c| c.rolling = !c.rolling)),
                 ),
         )
-        .child(daily_bars::view(card, color, text_color, Layers { running_total: ui.running_total, rolling: ui.rolling }, ui.hover))
+        .child(daily_bars::view(
+            &Series {
+                days: &card.days,
+                columns: card.columns(),
+                peak: card.peak,
+                range: card.range,
+                set_hover,
+                detail: None,
+            },
+            color,
+            text_color,
+            Layers { running_total: ui.running_total, rolling: ui.rolling },
+            ui.hover,
+        ))
 }
 
-fn heading(label: &str) -> El {
+fn set_hover(s: &mut State, k: Option<usize>) {
+    if let Some(card) = s.models.card.as_mut()
+        && card.hover != k
+    {
+        card.hover = k;
+    }
+}
+
+pub(crate) fn heading(label: &str) -> El {
     text(label.to_string()).font(theme::CAPTION).color(theme::dim())
 }
 
-fn th(label: &str, align: Align) -> El {
+pub(crate) fn th(label: &str, align: Align) -> El {
     text(label.to_string()).font(theme::LABEL).color(theme::axis()).align(align).w_full().px(10.0).pb(10.0)
 }
 
-fn td(value: String, lead: bool) -> El {
+pub(crate) fn td(value: String, lead: bool) -> El {
     let t = text(value).align(Align::End).w_full().px(10.0).py(9.0);
     if lead { t.font(theme::MONO_CELL).color(theme::bright()) } else { t.font(theme::MONO_SM).color(theme::dim()) }
 }
@@ -382,9 +403,13 @@ fn project_row(s: &State, i: usize) -> El {
     let order = project_order(s);
     let Some(card) = s.models.card_page() else { return el() };
     let Some(p) = order.get(i).and_then(|&k| card.projects.get(k)) else { return el() };
-    let rank = card.projects.iter().position(|q| q.project == p.project).unwrap_or(0);
-    let color = theme::project_color(p.color.as_deref(), rank);
+    // As the Projects page colours it over the same range, with any pin
+    // picked a moment ago.
+    let colors = theme::ProjectColors::new(card.project_pins.iter().map(String::as_str));
+    let pin = s.projects.pin_of(&p.project, p.paint.pin.as_deref());
+    let color = colors.color(&p.project, pin, p.paint.slot);
     let now = jiff::Timestamp::now().as_millisecond();
+    let project = p.project.clone();
     row()
         .w_full()
         .h(PROJECT_ROW)
@@ -392,6 +417,9 @@ fn project_row(s: &State, i: usize) -> El {
         .items_center()
         .radius(12.0)
         .hover_fill(Color::WHITE.alpha(0.04))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .on_press(move |s: &mut State| s.open_project(project.clone()))
         .label(p.project.clone())
         .child(
             row()
@@ -400,7 +428,12 @@ fn project_row(s: &State, i: usize) -> El {
                 .gap(9.0)
                 .min_w(0.0)
                 .child(el().size(7.0, 7.0).radius(3.5).fill(color).drop_shadow(0.0, 0.0, 8.0, color))
-                .child(text(project_name(&p.project).to_string()).font(theme::CAPTION).color(theme::text()).truncate()),
+                .child(
+                    text(if p.project == "unknown" { "unknown".to_string() } else { project_name(&p.project).to_string() })
+                        .font(theme::CAPTION)
+                        .color(theme::text())
+                        .truncate(),
+                ),
         )
         .child(td(format::tokens(p.tokens), true))
         .child(td(format::grouped(p.calls), false))

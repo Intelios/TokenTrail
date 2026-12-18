@@ -444,12 +444,19 @@ fn project_rows(row: &str, param: u8) -> String {
     )
 }
 
-/// Rows recorded with no folder or the literal folder 'unknown': the 'unknown'
-/// project's own narrowing, and its exact test, since 'unknown' is matched on
-/// the raw folder. `row` is `u` or a `usage_rows_where` row.
+/// The 'unknown' project's narrowing: rows recorded with no folder, the
+/// literal folder 'unknown', or a folder that counts as unknown (an ignored
+/// one, `project_ignore`). Its exact test is [`UNKNOWN_PROJECT`], beside it.
+/// `row` is `u` or a `usage_rows_where` row.
 fn unknown_project_rows(row: &str) -> String {
-    format!("({row}.project_ref = 0 OR {row}.project_ref IN (SELECT id FROM dict_folder WHERE text = 'unknown'))")
+    format!(
+        "({row}.project_ref = 0 OR {row}.project_ref IN (SELECT id FROM dict_folder WHERE text IN
+             (SELECT 'unknown' UNION SELECT alias FROM project_alias WHERE canonical = 'unknown')))"
+    )
 }
+
+/// The exact test for the 'unknown' project; needs the `project_alias pj` join.
+const UNKNOWN_PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown') = 'unknown'";
 
 /// Columns of a `usage_rows` row: an event's own, plus `n` (events it stands
 /// for) and `min_ts`/`max_ts` (its first and last). A bucket's `ts` is its
@@ -2908,7 +2915,9 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
     let is_unknown = project == "unknown";
     let exists_sql = if is_unknown {
         format!(
-            "SELECT 1 FROM usage_event u WHERE {U} AND {H} LIMIT 1",
+            "SELECT 1 FROM usage_event u
+             LEFT JOIN project_alias pj ON pj.alias = u.project
+             WHERE {U} AND {UNKNOWN_PROJECT} AND {H} LIMIT 1",
             U = unknown_project_rows("u"),
             H = NOT_HIDDEN
         )
@@ -2940,7 +2949,7 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
     let unknown_rows = |row: &str| unknown_project_rows(row);
     let named_rows = |row: &str| project_rows(row, 2);
     let (proj_filter, rows) = if is_unknown {
-        (unknown_rows("u"), usage_rows_where(Some("?1"), &unknown_rows))
+        (UNKNOWN_PROJECT.to_string(), usage_rows_where(Some("?1"), &unknown_rows))
     } else {
         (format!("{PROJECT} = ?2"), usage_rows_where(Some("?1"), &named_rows))
     };
@@ -3146,6 +3155,168 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
         sessions_list,
         total_window_tokens,
     }))
+}
+
+/// Tokens per model in each project over the window, for the Projects list's
+/// model capsules: one row per (project, display model), most tokens first
+/// within a project. 'unknown' is a project here like any other.
+pub fn project_models(store: &Store, days: i64) -> DbResult<Vec<(String, String, i64)>> {
+    let sql = format!(
+        "SELECT {P}, COALESCE(a.canonical, u.model, 'unknown'), COALESCE(SUM({T}),0)
+         FROM {R} u
+         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {H}
+         GROUP BY 1, 2 HAVING SUM({T}) > 0
+         ORDER BY 1, 3 DESC",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        P = PROJECT,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Tokens per project per UTC day over the window, 'unknown' included (the
+/// Projects chart stacks it on top in grey). `daily_by_project` leaves it out.
+pub fn project_days(store: &Store, days: i64) -> DbResult<Vec<DailyProjectRow>> {
+    let sql = format!(
+        "SELECT date(ts/1000,'unixepoch') AS d, {P}, COALESCE(SUM({T}),0), SUM(cost_usd)
+         FROM {R} u
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {H}
+         GROUP BY d, {P} HAVING SUM({T}) > 0
+         ORDER BY d, {P}",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        P = PROJECT,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([cutoff(days)], |r| {
+            Ok(DailyProjectRow { date: r.get(0)?, project: r.get(1)?, tokens: r.get(2)?, cost_usd: r.get(3)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Every project's tokens over the window, most first: the ranking that
+/// colours projects alike on every page (`pages::project_palette`).
+pub fn project_tokens(store: &Store, days: i64) -> DbResult<Vec<(String, i64)>> {
+    let sql = format!(
+        "SELECT {P}, COALESCE(SUM({T}),0)
+         FROM {R} u
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {H}
+         GROUP BY 1 ORDER BY 2 DESC, 1",
+        T = TOKENS,
+        H = NOT_HIDDEN,
+        P = PROJECT,
+        R = usage_rows(Some("?1"))
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Every project's first visible call, all time (epoch ms): "first seen"
+/// stays the same whatever range the page shows.
+pub fn project_first_seen(store: &Store) -> DbResult<HashMap<String, i64>> {
+    let sql = format!(
+        "SELECT {P}, MIN(u.min_ts)
+         FROM {R} u
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {H}
+         GROUP BY 1",
+        H = NOT_HIDDEN,
+        P = PROJECT,
+        R = usage_rows(None)
+    );
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (project, first) = row?;
+        if let Some(first) = first {
+            out.insert(project, first);
+        }
+    }
+    Ok(out)
+}
+
+/// One project's day by day, model by model: tokens, calls and cost per
+/// (UTC day, display model) over the window, oldest day first. `project` is
+/// the canonical name ('unknown' matches rows with no folder).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectDayModel {
+    pub date: String,
+    pub model: String,
+    pub tokens: i64,
+    pub calls: i64,
+    pub cost_usd: Option<f64>,
+}
+
+fn project_daily_models_sql(is_unknown: bool) -> String {
+    let (filter, rows) = if is_unknown {
+        (UNKNOWN_PROJECT.to_string(), usage_rows_where(Some("?1"), &unknown_project_rows))
+    } else {
+        (format!("{PROJECT} = ?2"), usage_rows_where(Some("?1"), &|r: &str| project_rows(r, 2)))
+    };
+    format!(
+        "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(a.canonical, u.model, 'unknown'),
+                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
+         FROM {rows} u
+         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {filter} AND {H}
+         GROUP BY d, 2 ORDER BY d, 3 DESC",
+        T = TOKENS,
+        H = NOT_HIDDEN
+    )
+}
+
+pub fn project_daily_models(store: &Store, project: &str, days: i64) -> DbResult<Vec<ProjectDayModel>> {
+    let is_unknown = project == "unknown";
+    let conn = store.read_conn();
+    let mut stmt = conn.prepare(&project_daily_models_sql(is_unknown))?;
+    let map = |r: &rusqlite::Row| {
+        Ok(ProjectDayModel { date: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, calls: r.get(3)?, cost_usd: r.get(4)? })
+    };
+    let rows = if is_unknown {
+        stmt.query_map(rusqlite::params![cutoff(days)], map)?.collect::<Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map(rusqlite::params![cutoff(days), project], map)?.collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(rows)
+}
+
+/// A project's first and last visible call, all time (epoch ms).
+pub fn project_span(store: &Store, project: &str) -> DbResult<(Option<i64>, Option<i64>)> {
+    let is_unknown = project == "unknown";
+    let (filter, rows) = if is_unknown {
+        (UNKNOWN_PROJECT.to_string(), usage_rows_where(None, &unknown_project_rows))
+    } else {
+        (format!("{PROJECT} = ?1"), usage_rows_where(None, &|r: &str| project_rows(r, 1)))
+    };
+    let sql = format!(
+        "SELECT MIN(u.min_ts), MAX(u.max_ts) FROM {rows} u
+         LEFT JOIN project_alias pj ON pj.alias = u.project
+         WHERE {filter} AND {H}",
+        H = NOT_HIDDEN
+    );
+    let conn = store.read_conn();
+    if is_unknown {
+        conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+    } else {
+        conn.query_row(&sql, [project], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
 }
 
 pub fn heatmap(store: &Store, days: i64) -> DbResult<Vec<HeatmapCell>> {
@@ -7059,6 +7230,8 @@ mod tests {
             ("unknown project", format!("SELECT COUNT(*) FROM usage_event u WHERE {}", unknown_project_rows("u")), "idx_event_project"),
             ("model over the rollup", format!("SELECT COUNT(*) FROM {} u", usage_rows_where(Some("?1"), &model_rows(2))), "idx_event"),
             ("project over the rollup", format!("SELECT COUNT(*) FROM {} u", usage_rows_where(None, &|r| project_rows(r, 1))), "idx_event"),
+            ("a project's days by model", project_daily_models_sql(false), "idx_event"),
+            ("unknown's days by model", project_daily_models_sql(true), "idx_event"),
         ];
         // The check itself: the old string narrowing does read every event.
         let strings = plan("SELECT COUNT(*) FROM usage_event u WHERE (u.model IN (SELECT ?1) OR u.model IS NULL)");

@@ -1,11 +1,10 @@
-//! A model card's daily tokens: TT1's columns in the model's colour
-//! (`widgets/columns.rs`), with two layers off by default: the running total
-//! (on its own right axis, with milestone marks) and the 7-day average.
+//! A card's daily tokens (a model's or a project's): TT1's columns in its
+//! colour (`widgets/columns.rs`), with two layers off by default: the running
+//! total (on its own right axis, with milestone marks) and the 7-day average.
 
 use rune::{Align, Color, El, LineCap, Path, Shape, canvas, col, el, row, text};
-use tt_core::pages::Column;
-use tt_core::pages::model_card::ModelCard;
 use tt_core::pages::overview::Range;
+use tt_core::pages::{CardDay, Column};
 
 use crate::format;
 use crate::state::State;
@@ -19,17 +18,21 @@ pub struct Layers {
     pub rolling: bool,
 }
 
-fn set_hover(s: &mut State, k: Option<usize>) {
-    if let Some(card) = s.models.card.as_mut()
-        && card.hover != k
-    {
-        card.hover = k;
-    }
+/// What a card's chart draws.
+pub struct Series<'a> {
+    pub days: &'a [CardDay],
+    pub columns: Vec<Column>,
+    pub peak: Option<usize>,
+    pub range: Range,
+    /// Where the hovered column goes.
+    pub set_hover: fn(&mut State, Option<usize>),
+    /// What a day's tooltip lists under its total (a project's models).
+    pub detail: Option<&'a dyn Fn(usize) -> El>,
 }
 
-pub fn view(card: &ModelCard, color: Color, text_color: Color, layers: Layers, hover: Option<usize>) -> El {
-    let geo = Geometry::new(card.columns());
-    let days = &card.days;
+pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hover: Option<usize>) -> El {
+    let geo = Geometry::new(card.columns.clone());
+    let days = card.days;
     if geo.cols.is_empty() {
         return col()
             .key("daily")
@@ -137,9 +140,9 @@ pub fn view(card: &ModelCard, color: Color, text_color: Color, layers: Layers, h
     }
 
     if let Some(k) = hover {
-        plot = plot.child(tooltip(card, &geo, k, &rolls, &cum, text_color));
+        plot = plot.child(tooltip(card, &geo, k));
     }
-    plot = plot.child(columns::pointer("daily", &geo, H, set_hover));
+    plot = plot.child(columns::pointer("daily", &geo, H, card.set_hover));
 
     let mut chart = row()
         .key("daily/chart")
@@ -158,7 +161,7 @@ pub fn view(card: &ModelCard, color: Color, text_color: Color, layers: Layers, h
 /// crossed (the four largest crossed); otherwise the window's total. Each is
 /// a column index with its label. Totals only grow on active days, so every
 /// mark sits on a day column.
-fn milestones(card: &ModelCard, geo: &Geometry, cum: &[f64]) -> Vec<(usize, String)> {
+fn milestones(card: &Series, geo: &Geometry, cum: &[f64]) -> Vec<(usize, String)> {
     let Some(last) = geo.cols.len().checked_sub(1) else { return Vec::new() };
     if card.range != Range::All {
         return vec![(last, format::tokens(cum[geo.last_day(last)] as i64))];
@@ -185,17 +188,11 @@ fn milestones(card: &ModelCard, geo: &Geometry, cum: &[f64]) -> Vec<(usize, Stri
     marks
 }
 
-fn tooltip(card: &ModelCard, geo: &Geometry, k: usize, rolls: &[f64], cum: &[f64], text_color: Color) -> El {
-    const W: f32 = 196.0;
-    let line = |label: &str, value: String, color: Color| {
-        row()
-            .key(format!("daily/tip/{label}"))
-            .justify_between()
-            .gap(14.0)
-            .child(text(label.to_string()).font(theme::LABEL).color(theme::soft()))
-            .child(text(value).font(theme::MONO_SM).color(color))
-    };
-    let tip = columns::tip("daily", W);
+/// A day's box, as TT1 kept it: the date, the day's tokens, a project's
+/// models, what it cost. Nothing else, so it stays clean.
+fn tooltip(card: &Series, geo: &Geometry, k: usize) -> El {
+    let w: f32 = if card.detail.is_some() { 220.0 } else { 196.0 };
+    let tip = columns::tip("daily", w);
     let tip = match geo.cols[k] {
         Column::Quiet { first, days } => {
             let from = &card.days[first].date;
@@ -206,28 +203,27 @@ fn tooltip(card: &ModelCard, geo: &Geometry, k: usize, rolls: &[f64], cum: &[f64
         }
         Column::Day(i) => {
             let d = &card.days[i];
-            let avg = if card.active_days > 0 { card.tokens as f64 / card.active_days as f64 } else { 0.0 };
-            let vs = if avg > 0.0 { (d.tokens as f64 / avg - 1.0) * 100.0 } else { 0.0 };
-            let mut lines = col().gap(5.0);
-            if d.tokens > 0 {
-                lines = lines.child(line(
-                    "vs average",
-                    format!("{}{:.0}%", if vs >= 0.0 { "+" } else { "−" }, vs.abs()),
-                    if vs >= 0.0 { theme::gain() } else { Color::srgb(0xffa3b4) },
-                ));
+            let tip = tip.child(text(format::day_label(&d.date)).font(theme::LABEL).color(theme::dim()));
+            if d.tokens <= 0 {
+                return columns::place(tip.child(text("no usage").font(theme::SMALL_STAT).color(theme::bright()).mt(5.0)), geo, k, w);
             }
-            lines = lines
-                .child(line("running total", format::tokens_exact(cum[i] as i64), text_color))
-                .child(line("7-day average", format::tokens_exact(rolls[i].round() as i64), theme::text()))
-                .child(line("calls", format::grouped(d.calls), theme::text()))
-                .child(line("est. cost", format::cost(d.cost_usd), theme::text()));
-            let head = if d.tokens > 0 { format!("{} tokens", format::tokens_exact(d.tokens)) } else { "no usage".to_string() };
-            tip.child(text(format::day_label(&d.date)).font(theme::LABEL).color(theme::dim()))
-                .child(text(head).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0).mb(9.0))
+            let mut lines = col().gap(5.0);
+            if let Some(detail) = card.detail {
+                lines = lines.child(detail(i).mb(4.0));
+            }
+            lines = lines.child(
+                row()
+                    .key("daily/tip/est. cost")
+                    .justify_between()
+                    .gap(14.0)
+                    .child(text("est. cost").font(theme::LABEL).color(theme::soft()))
+                    .child(text(format::cost(d.cost_usd)).font(theme::MONO_SM).color(theme::text())),
+            );
+            tip.child(text(format!("{} tokens", format::tokens_exact(d.tokens))).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0).mb(9.0))
                 .child(lines)
         }
     };
-    columns::place(tip, geo, k, W)
+    columns::place(tip, geo, k, w)
 }
 
 /// A smooth line through `pts` (Catmull-Rom, as the mockup draws its average).

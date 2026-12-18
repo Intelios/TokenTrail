@@ -18,7 +18,7 @@ use rune::{AppSpec, Cx, El, ScrollSpec, col, text};
 use tt_core::pages::overview::Range;
 
 use crate::service::{Options, Shared};
-use crate::state::{Measure, Page, State};
+use crate::state::{Measure, Page, Place, State};
 
 static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-ExtraLight.ttf"),
@@ -61,15 +61,18 @@ fn main() {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.reduce_motion.set(cx.is_reduced_motion());
-    let body = match (s.page, s.models.card.is_some()) {
-        (Page::Overview, _) => pages::overview::view(s, cx),
-        (Page::Models, false) => pages::models::view(s, cx),
-        (Page::Models, true) => pages::model_card::view(s, cx),
-        (other, _) => unbuilt(other),
+    let body = match s.place() {
+        Place::Page(Page::Overview) => pages::overview::view(s, cx),
+        Place::Page(Page::Models) => pages::models::view(s, cx),
+        Place::Model { .. } => pages::model_card::view(s, cx),
+        Place::Page(Page::Projects) => pages::projects::view(s, cx),
+        Place::Project { .. } => pages::project_card::view(s, cx),
+        Place::Page(other) => unbuilt(other),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
     // and the list keeps its place underneath.
-    let mut scroller = col()
+    let offset = std::rc::Rc::clone(&s.offset);
+    let scroller = col()
         .key(state::scroll_key(s))
         .w_full()
         .grow(1.0)
@@ -78,26 +81,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // The page swaps whole in the frame of the click; its sections bring
         // themselves in (`shell::rise`).
         .transition(rune::Transition::none())
-        .child(body);
-    if s.page == Page::Models && s.models.card.is_none() {
-        let offset = std::rc::Rc::clone(&s.models.list_offset);
-        scroller = scroller.on_scroll_offset(move |pos| offset.set(pos.offset[1]));
-    }
-    // Escape backs out of a card, wherever focus is; on the list it clears the search.
-    let scroller = scroller.on_escape(|s: &mut State, tx: &mut rune::Tx| {
-        if s.models.card.is_some() {
-            s.close_card(tx);
-        } else if s.page == Page::Models && !s.models.search.text.is_empty() {
-            s.models.search = rune::TextEdit::default();
+        .child(body)
+        // Where the view is scrolled to, so Back can put it there again.
+        .on_scroll_offset(move |pos| offset.set(pos.offset[1]));
+    // Escape goes back where a card was opened from, wherever focus is; on a
+    // list it closes the swatches, then clears the search.
+    let scroller = scroller.on_escape(|s: &mut State, tx: &mut rune::Tx| match s.place() {
+        Place::Model { .. } | Place::Project { .. } => {
+            s.back(tx);
         }
+        Place::Page(Page::Models) if !s.models.search.text.is_empty() => s.models.search = rune::TextEdit::default(),
+        Place::Page(Page::Projects) if s.projects.picking.is_some() => s.projects.picking = None,
+        Place::Page(Page::Projects) if !s.projects.search.text.is_empty() => s.projects.search = rune::TextEdit::default(),
+        _ => {}
     });
-    // The mouse's back button backs out of a card too.
+    // The mouse's back button goes back too.
     let scroller = scroller.on_button(|s: &mut State, button: rune::PointerButton, tx: &mut rune::Tx| {
-        if button == rune::PointerButton::Back && s.models.card.is_some() {
-            s.close_card(tx);
-            return true;
-        }
-        false
+        button == rune::PointerButton::Back && s.back(tx)
     });
     shell::view(s, cx, scroller)
 }
@@ -166,6 +166,56 @@ const SCENES: &[Scene] = &[
         s.page = Page::Models;
         s.models.page = fixture::live_models(Range::All).map(|(page, _)| Arc::new(page));
     }),
+    ("projects", |s| projects_scene(s, Range::All)),
+    ("projects-30d", |s| projects_scene(s, Range::D30)),
+    ("projects-filtered", |s| {
+        projects_scene(s, Range::All);
+        s.projects.stack = Some("rust".into());
+    }),
+    ("projects-hover", |s| {
+        projects_scene(s, Range::All);
+        s.projects.row_hover = Some("/Users/me/dev/rune-playground".into());
+    }),
+    ("projects-chart-hover", |s| {
+        projects_scene(s, Range::All);
+        s.projects.hover = Some(70);
+    }),
+    ("projects-highlight", |s| {
+        projects_scene(s, Range::All);
+        s.projects.highlight_pinned = true;
+    }),
+    ("projects-pick", |s| {
+        projects_scene(s, Range::All);
+        s.projects.picking = Some("/Users/me/dev/rune-playground".into());
+    }),
+    ("project-card", |s| project_card_scene(s, "/Users/me/Documents/GitHub/TokenTrail", Range::All, |_| {})),
+    ("project-card-layers", |s| {
+        project_card_scene(s, "/Users/me/Documents/GitHub/TokenTrail", Range::All, |ui| {
+            ui.running_total = true;
+            ui.rolling = true;
+            ui.hover = Some(80);
+        })
+    }),
+    ("project-card-edit", |s| {
+        project_card_scene(s, "/Users/me/dev/rune-playground", Range::All, |ui| {
+            ui.editing = true;
+            ui.picking = true;
+        })
+    }),
+    ("project-card-unknown", |s| project_card_scene(s, "unknown", Range::D30, |_| {})),
+    ("live-projects", |s| {
+        synced(s);
+        s.page = Page::Projects;
+        s.projects.page = fixture::live_projects(Range::All).map(|(page, _)| Arc::new(page));
+    }),
+    ("live-project-card", |s| {
+        synced(s);
+        if let Some((page, Some(card))) = fixture::live_projects(Range::All) {
+            s.projects.page = Some(Arc::new(page));
+            s.open_project(card.project.clone());
+            s.projects.snap = Some(state::ProjectSnap { project: card.project.clone(), range: Range::All, card: Some(Arc::new(card)) });
+        }
+    }),
     ("live-card", |s| {
         synced(s);
         s.page = Page::Models;
@@ -182,6 +232,24 @@ fn models_scene(s: &mut State, measure: Measure) {
     s.page = Page::Models;
     s.models.measure = measure;
     s.models.page = Some(Arc::new(fixture::models(Range::All)));
+}
+
+fn projects_scene(s: &mut State, range: Range) {
+    synced(s);
+    s.page = Page::Projects;
+    s.projects.range = range;
+    s.projects.page = Some(Arc::new(fixture::projects(range)));
+}
+
+fn project_card_scene(s: &mut State, project: &str, range: Range, tweak: fn(&mut state::ProjectCardUi)) {
+    projects_scene(s, range);
+    let card = fixture::project_card_for(project, range);
+    s.open_project(card.project.clone());
+    if let Some(ui) = s.projects.card.as_mut() {
+        ui.range = range;
+        tweak(ui);
+    }
+    s.projects.snap = Some(state::ProjectSnap { project: card.project.clone(), range, card: Some(Arc::new(card)) });
 }
 
 fn card_scene(s: &mut State, range: Range, layers: bool, hover: Option<usize>) {
@@ -290,7 +358,7 @@ mod tests {
         settle(&mut rt);
         let scrolled = rt.scroll_offset_f64("page/models").unwrap().1;
         assert!(scrolled > 400.0, "the list scrolled ({scrolled})");
-        assert!((rt.state.models.list_offset.get() as f64 - scrolled).abs() < 1.0, "and the state saw where to");
+        assert!((rt.state.offset.get() as f64 - scrolled).abs() < 1.0, "and the state saw where to");
 
         let row = "models/row/claude-opus-4-6";
         click(&mut rt, row);
@@ -541,6 +609,227 @@ mod tests {
         assert!(rt.find(&format!("daily/slot/{}", card.days[46].date)).is_none());
         assert!(rt.find(&format!("daily/quiet/{gap}")).is_none(), "a two-day gap does not");
         assert!(rt.find(&format!("daily/slot/{}", card.days[39].date)).is_some());
+    }
+
+    const TT: &str = "/Users/me/Documents/GitHub/TokenTrail";
+    const RUNE: &str = "/Users/me/dev/rune-playground";
+
+    fn projects_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Projects;
+        s.projects.page = Some(Arc::new(fixture::projects(Range::All)));
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn open_project_card(rt: &mut Runtime<State>, project: &str) {
+        let card = fixture::project_card_for(project, Range::All);
+        rt.update(move |s, _| {
+            s.open_project(card.project.clone());
+            // An identical card already here lands nothing; it shows as it is.
+            state::land_project_card(s, (card.project.clone(), Range::All, Ok(Some(card))));
+        });
+        settle(rt);
+    }
+
+    fn scroll_down(rt: &mut Runtime<State>, steps: usize) {
+        for _ in 0..steps {
+            rt.wheel_xy(620.0, 400.0, 0.0, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(rt);
+    }
+
+    /// Back goes where the user came from: a project card opened off a
+    /// model card goes back to that card, scrolled as it was, then to the
+    /// list; "← all projects" and the nav word start the history over.
+    #[test]
+    fn back_returns_through_model_and_project_cards() {
+        let mut rt = models_runtime();
+        let card = fixture::model_card_for(Range::All);
+        let landed = card.clone();
+        rt.update(move |s, _| {
+            s.open_card(landed.model.clone());
+            state::land_card(s, (landed.model.clone(), Range::All, Ok(Some(landed))));
+        });
+        settle(&mut rt);
+        let (x, y) = rt.find("card/head").unwrap();
+        for _ in 0..6 {
+            rt.wheel_xy(x, y, 0.0, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let scrolled = rt.scroll_offset_f64(&state::scroll_key(&rt.state)).unwrap().1;
+        assert!(scrolled > 200.0, "the card scrolled ({scrolled})");
+
+        // A project line on the model card opens that project's card.
+        rt.click_by_role("button", TT);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.place(), state::Place::Project { project: TT.into(), range: Range::All });
+        assert_eq!(rt.state.history.len(), 2, "the list, then the model card");
+
+        // Back: the model card, where it was.
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.place(), state::Place::Model { model: card.model.clone(), range: Range::All });
+        assert!(rt.state.projects.card.is_none(), "leaving the project card closed it");
+        let back = rt.scroll_offset_f64(&state::scroll_key(&rt.state)).unwrap().1;
+        assert!((back - scrolled).abs() < 1.0, "back at {scrolled}, not {back}");
+        // The mouse's back button: the list.
+        rt.button_down(600.0, 400.0, rune::PointerButton::Back);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Models));
+        assert!(rt.state.history.is_empty());
+
+        // "← all projects" goes to the list and forgets the way here.
+        open_project_card(&mut rt, TT);
+        assert_eq!(rt.state.history.len(), 1);
+        click(&mut rt, "pcard/back");
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Projects));
+        assert!(rt.state.history.is_empty());
+        // So does the nav word, from a card.
+        open_project_card(&mut rt, TT);
+        click(&mut rt, "nav/projects");
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Projects));
+        assert!(rt.state.history.is_empty());
+    }
+
+    #[test]
+    fn a_project_row_opens_its_card_and_its_models_open_theirs() {
+        let mut rt = projects_runtime();
+        click(&mut rt, &format!("projects/row/{TT}"));
+        assert_eq!(rt.state.place(), state::Place::Project { project: TT.into(), range: Range::All });
+        open_project_card(&mut rt, TT);
+        scroll_down(&mut rt, 8);
+        click(&mut rt, "pcard/model/claude-opus-5-5");
+        assert_eq!(rt.state.place(), state::Place::Model { model: "claude-opus-5-5".into(), range: Range::All });
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.place(), state::Place::Project { project: TT.into(), range: Range::All });
+    }
+
+    /// A pin answers in the click's frame: the dot fills, a command goes to
+    /// the service, and the overlay goes once a snapshot shows the write.
+    #[test]
+    fn pinning_a_colour_shows_at_once_and_queues_its_write() {
+        let mut rt = projects_runtime();
+        scroll_down(&mut rt, 6);
+        let dot = format!("projects/row/{RUNE}/dot");
+        click(&mut rt, &dot);
+        assert_eq!(rt.state.projects.picking.as_deref(), Some(RUNE), "the dot opened the swatches");
+        assert!(rt.state.projects.card.is_none(), "and not the row's card");
+        click(&mut rt, &format!("projects/row/{RUNE}/swatch/magenta"));
+        assert_eq!(rt.state.projects.picking, None);
+        assert_eq!(
+            rt.state.shared.queued(),
+            vec![service::Command::PinProjectColor { project: RUNE.into(), color: Some("#ff1f6f".into()) }]
+        );
+        let page = Arc::clone(rt.state.projects.page.as_ref().unwrap());
+        let i = page.rows.iter().position(|r| r.project == RUNE).unwrap();
+        let paints = pages::projects::Paints::new(&page, &rt.state.projects);
+        assert_eq!(paints.color(&page, i), rune::Color::srgb(0xff1f6f), "the new colour shows before the write");
+        // Back to auto, then a snapshot that saw both writes drops the overlay.
+        click(&mut rt, &dot);
+        click(&mut rt, &format!("projects/row/{RUNE}/swatch/auto"));
+        assert_eq!(rt.state.shared.queued().len(), 2);
+        assert!(!rt.state.projects.settle_pending(1), "the second write is still on its way");
+        assert!(rt.state.projects.settle_pending(2));
+        assert!(rt.state.projects.pending_pins.is_empty());
+    }
+
+    #[test]
+    fn a_cards_stack_edits_queue_and_its_path_copies_and_reveals() {
+        let mut rt = projects_runtime();
+        open_project_card(&mut rt, RUNE);
+        click(&mut rt, "pcard/edit");
+        assert!(rt.state.projects.card.as_ref().unwrap().editing);
+        click(&mut rt, "pcard/suggest/python");
+        let want = vec!["rust".to_string(), "rune".into(), "python".into()];
+        assert_eq!(rt.state.shared.queued(), vec![service::Command::SetProjectStack { project: RUNE.into(), stack: want }]);
+        assert!(rt.find("pcard/tag/python").is_some(), "the tag shows at once");
+        click(&mut rt, "pcard/tag/rust");
+        assert_eq!(
+            rt.state.shared.queued().last(),
+            Some(&service::Command::SetProjectStack { project: RUNE.into(), stack: vec!["rune".into(), "python".into()] })
+        );
+        click(&mut rt, "pcard/copy");
+        assert_eq!(rt.state.projects.card.as_ref().unwrap().copied.as_deref(), Some(RUNE));
+        click(&mut rt, "pcard/reveal");
+        assert_eq!(rt.take_path_requests().len(), 1);
+    }
+
+    /// The stack filter narrows the chart and the table, search the table
+    /// alone, and a header sorts: none of them asks for a snapshot.
+    #[test]
+    fn filters_search_and_sorting_stay_in_the_view() {
+        let mut rt = projects_runtime();
+        let page = Arc::clone(rt.state.projects.page.as_ref().unwrap());
+        let all_cols = page.columns().len();
+        click(&mut rt, "projects/stack/rust");
+        assert_eq!(rt.state.projects.stack.as_deref(), Some("rust"));
+        assert!(rt.state.counter.is_some(), "the figures count to the filtered totals");
+        assert!(rt.find(&format!("projects/row/{RUNE}")).is_some());
+        assert!(rt.find("projects/row//Users/me/Documents/GitHub/WackChatter").is_none(), "untagged projects leave the table");
+        let rust: Vec<bool> = page.rows.iter().map(|r| r.stack.iter().any(|t| t == "rust")).collect();
+        assert!(page.columns_for(&|r| rust[r]).len() <= all_cols);
+        click(&mut rt, "projects/stack/all");
+        assert_eq!(rt.state.projects.stack, None);
+
+        rt.update(|s, _| s.projects.search = rune::TextEdit::new("wack"));
+        settle(&mut rt);
+        assert!(rt.find("projects/row//Users/me/Documents/GitHub/wackcode").is_some());
+        assert!(rt.find(&format!("projects/row/{TT}")).is_none());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.projects.search.text.is_empty(), "Escape clears the search");
+
+        click(&mut rt, "projects/sort/est. cost");
+        assert_eq!(rt.state.projects.sort, state::ProjectsSort::Cost);
+        assert!(Arc::ptr_eq(&page, rt.state.projects.page.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn hovering_a_row_lights_its_project_and_the_chart_opens_its_day() {
+        let mut rt = projects_runtime();
+        let (x, y) = rt.find(&format!("projects/row/{TT}")).unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.projects.row_hover.as_deref(), Some(TT));
+        let (x, y) = rt.find("pchart/hover").expect("the chart's pointer layer");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.projects.row_hover, None, "leaving the table lets the chart go");
+        assert!(rt.state.projects.hover.is_some());
+        assert!(rt.find("pchart/tip").is_some(), "the day's tooltip opens");
+
+        // An identical snapshot lands nothing and keeps the hover.
+        let hovered = rt.state.projects.hover;
+        assert!(!state::land_projects(&mut rt.state, Ok(fixture::projects(Range::All))));
+        assert_eq!(rt.state.projects.hover, hovered);
+    }
+
+    #[test]
+    fn projects_count_their_figures_up_as_they_arrive() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.projects.page = Some(Arc::new(fixture::projects(Range::All)));
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        let mut tx = rune::Tx::at(0.0);
+        s.go(Page::Projects, &mut tx);
+        assert!(at(&mut s, 1.0));
+        assert_eq!(s.counted("projects/stat/cost", 500.0), 0.0, "from zero");
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS));
+        assert!(!at(&mut s, 2.5), "then rests");
+
+        // A card arriving counts its own.
+        let card = fixture::project_card_for(TT, Range::All);
+        s.open_project(TT.into());
+        state::land_project_card(&mut s, (TT.into(), Range::All, Ok(Some(card.clone()))));
+        state::settle_count(&mut s, true, true, true, None);
+        assert!(at(&mut s, 3.0));
+        assert_eq!(s.counted("pcard/tokens", card.tokens as f64), 0.0);
+        assert!(!state::land_project_card(&mut s, (TT.into(), Range::All, Ok(Some(card)))), "an identical card lands nothing");
     }
 
     /// The header is the title bar: a press there moves the window and a

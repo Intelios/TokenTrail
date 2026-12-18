@@ -56,6 +56,12 @@ pub const MONO_LEAD: TextStyle = TextStyle::new(15.0, 500.0).lh(18.0).mono();
 /// A small table's lead figure.
 pub const MONO_CELL: TextStyle = TextStyle::new(14.0, 500.0).lh(17.0).mono();
 pub const CAPSULE: TextStyle = TextStyle::new(11.0, 500.0);
+/// A project's name in its table row.
+pub const ROW_NAME: TextStyle = TextStyle::new(13.5, 500.0).lh(16.0);
+/// A stack tag: a word, no chip.
+pub const TAG: TextStyle = TextStyle::new(11.0, 400.0);
+/// A headline stat whose value is a name (the top project), beside figures.
+pub const STAT_NAME: TextStyle = TextStyle::new(28.0, 300.0).lh(28.0).tracking(-0.3);
 pub const MONO_XXS: TextStyle = TextStyle::new(10.0, 400.0).mono();
 /// A soft green for gains (an overtake's lead).
 pub fn gain() -> Color { Color::srgb(0x8fe8bc) }
@@ -158,13 +164,113 @@ pub fn source_text(source: &str) -> Color {
     source_color(source).mix(Color::WHITE, 0.15)
 }
 
-/// Projects TokenTrail colours itself cycle these by rank (TT1's palette).
-const PROJECT_PALETTE: [u32; 9] = [0xd97757, 0x00c2c2, 0xc8e600, 0xff1f6f, 0x7c5cff, 0x4796e3, 0x10a37f, 0x8a8578, 0x4a473e];
+/// Projects with no pin take these by rank in the range (the void's eight:
+/// TT1's palette with its two dark greys folded into one stone).
+const PROJECT_AUTO: [u32; 8] = [0xd97757, 0x00c2c2, 0xc8e600, 0xff1f6f, 0x7c5cff, 0x4796e3, 0x10a37f, 0xb5b0a3];
+/// TT1's clash rule: an auto colour this close to a pin in the range (redmean
+/// distance; the orange preset sits at 164 from Claude orange) reads as the
+/// same project in a stack, so it is skipped.
+const CLASH: f64 = 175.0;
 
-/// A project's colour: the one the user pinned (`#rrggbb`), else its rank's.
-pub fn project_color(pinned: Option<&str>, rank: usize) -> Color {
-    pinned
-        .and_then(|p| u32::from_str_radix(p.trim_start_matches('#'), 16).ok())
-        .map(Color::srgb)
-        .unwrap_or_else(|| Color::srgb(PROJECT_PALETTE[rank % PROJECT_PALETTE.len()]))
+/// The swatches a project can be pinned to, with their names.
+pub const PIN_SWATCHES: [(u32, &str); 8] = [
+    (0xff4d00, "orange"),
+    (0x00c2c2, "cyan"),
+    (0xc8e600, "acid"),
+    (0xff1f6f, "magenta"),
+    (0x7c5cff, "violet"),
+    (0x3d8eff, "blue"),
+    (0x10a37f, "green"),
+    (0xe8e8e8, "white"),
+];
+
+/// Projects past the named colours share one dim band.
+pub fn project_other() -> Color { Color::srgb(0x3c3c3c) }
+/// Calls with no project.
+pub fn project_unknown() -> Color { Color::srgb(0x6a6a6a) }
+
+fn hex_rgb(hex: &str) -> Option<u32> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() == 6 { u32::from_str_radix(h, 16).ok() } else { None }
+}
+
+/// "Redmean" weighted RGB distance, as TT1 measured clashes.
+fn redmean(a: u32, b: u32) -> f64 {
+    let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f64;
+    let (r1, g1, b1, r2, g2, b2) = (ch(a, 16), ch(a, 8), ch(a, 0), ch(b, 16), ch(b, 8), ch(b, 0));
+    let rm = (r1 + r2) / 2.0;
+    let (dr, dg, db) = (r1 - r2, g1 - g2, b1 - b2);
+    ((2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db).sqrt()
+}
+
+/// A pinned colour as it shows on black: one too dark to see (TT1's "ink")
+/// is lifted to a readable lightness, keeping its hue. The stored pin is
+/// never touched.
+pub fn lift(c: Color) -> Color {
+    const MIN_L: f32 = 0.5;
+    let [l, a, b, alpha] = c.to_oklab();
+    if l >= MIN_L { c } else { Color::from_oklab_mapped([MIN_L, a, b, alpha]) }
+}
+
+/// A pin's colour, lifted for black; `None` for a malformed value.
+pub fn pin_color(pin: &str) -> Option<Color> {
+    hex_rgb(pin).map(|rgb| lift(Color::srgb(rgb)))
+}
+
+/// How projects are coloured over one range: pins as pinned (lifted), the
+/// rest by their auto slot from the colours no pin in the range clashes
+/// with; past those, the shared "others" band. 'unknown' is grey.
+pub struct ProjectColors {
+    pool: Vec<Color>,
+}
+
+impl ProjectColors {
+    pub fn new<'a>(pins: impl IntoIterator<Item = &'a str>) -> Self {
+        let pins: Vec<u32> = pins.into_iter().filter_map(hex_rgb).collect();
+        let free: Vec<u32> = PROJECT_AUTO.into_iter().filter(|&c| pins.iter().all(|&p| redmean(c, p) > CLASH)).collect();
+        // As TT1: if every colour clashes, clashing beats none.
+        let pool = if free.is_empty() { PROJECT_AUTO.to_vec() } else { free };
+        ProjectColors { pool: pool.into_iter().map(Color::srgb).collect() }
+    }
+
+    /// The colour of a project with this pin or auto slot.
+    pub fn color(&self, project: &str, pin: Option<&str>, slot: Option<usize>) -> Color {
+        if project == "unknown" {
+            return project_unknown();
+        }
+        if let Some(c) = pin.and_then(pin_color) {
+            return c;
+        }
+        slot.and_then(|k| self.pool.get(k).copied()).unwrap_or_else(project_other)
+    }
+
+    /// Whether a project has a colour of its own, rather than the shared band.
+    pub fn named(&self, project: &str, pin: Option<&str>, slot: Option<usize>) -> bool {
+        project == "unknown" || pin.is_some() || slot.is_some_and(|k| k < self.pool.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_colours_keep_clear_of_the_ranges_pins() {
+        // The orange preset rules out Claude orange; magenta, its own.
+        let colors = ProjectColors::new(["#ff4d00", "#FF1F6F"]);
+        assert_eq!(colors.pool.len(), 6);
+        assert_eq!(colors.color("/a", None, Some(0)), Color::srgb(0x00c2c2));
+        assert_eq!(colors.color("/a", None, Some(6)), project_other());
+        assert!(!colors.named("/a", None, Some(6)) && colors.named("/a", Some("#ff4d00"), None));
+        assert_eq!(colors.color("unknown", None, Some(0)), project_unknown());
+        assert_eq!(colors.color("/a", Some("#ff1f6f"), None), Color::srgb(0xff1f6f));
+    }
+
+    #[test]
+    fn ink_pins_lift_and_bright_ones_stay() {
+        let ink = pin_color("#0d0d0b").unwrap();
+        assert!((ink.to_oklab()[0] - 0.5).abs() < 0.01, "{:?}", ink.to_oklab());
+        assert_eq!(pin_color("#ff4d00"), Some(Color::srgb(0xff4d00)));
+        assert_eq!(pin_color("nope"), None);
+    }
 }
