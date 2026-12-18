@@ -33,11 +33,11 @@ impl Page {
     pub const ALL: [Page; 9] = [
         Page::Overview,
         Page::Models,
-        Page::Compare,
         Page::Families,
-        Page::Trends,
         Page::Projects,
+        Page::Trends,
         Page::Activity,
+        Page::Compare,
         Page::WackCode,
         Page::WackChatter,
     ];
