@@ -18,6 +18,7 @@ use tt_core::export::{self, Format};
 use tt_core::models::IngestStats;
 use tt_core::names::NameChange;
 use tt_core::pages::project_folders::FolderChange;
+use tt_core::prices::{self, Answer};
 use tt_core::store::{Store, Undo};
 use tt_core::{collectors, tt1_import, wackchatter};
 
@@ -63,6 +64,17 @@ pub struct Pass {
     pub stats: Vec<(String, Result<usize, String>)>,
 }
 
+/// Where asking models.dev for prices has got to. When it last answered is in
+/// the database (`prices::CHECKED_AT`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PriceCheck {
+    pub asking: bool,
+    /// When it was last asked since the app started, epoch ms.
+    tried: i64,
+    /// Why the last try came to nothing.
+    pub failed: Option<String>,
+}
+
 /// A change the user made, for the service to write.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -76,6 +88,10 @@ pub enum Command {
     Export(Format),
     /// Add whatever TokenTrail 1 has that this database lacks.
     BringOverTt1,
+    /// Ask models.dev for its prices now rather than when they are due.
+    CheckPrices,
+    /// What it said: sent by the thread that asked, since only this one writes.
+    TakePrices(Box<Result<Answer, String>>),
     /// Pin a project's colour (`#rrggbb`), or `None` to let it go back to auto.
     PinProjectColor { project: String, color: Option<String> },
     /// Replace a project's stack tags.
@@ -97,7 +113,13 @@ pub fn apply(store: &Store, command: &Command) -> Result<(), String> {
         Command::Change(Change::Names(change)) => store.change_names(change),
         Command::Change(Change::Folders(change)) => store.change_folders(change),
         // Not writes of one value: `apply_all` sees to these itself.
-        Command::Undo(_) | Command::SyncNow | Command::Export(_) | Command::BringOverTt1 | Command::OpenWackChatter { .. } => Ok(()),
+        Command::Undo(_)
+        | Command::SyncNow
+        | Command::Export(_)
+        | Command::BringOverTt1
+        | Command::CheckPrices
+        | Command::TakePrices(_)
+        | Command::OpenWackChatter { .. } => Ok(()),
     }
 }
 
@@ -129,6 +151,10 @@ pub struct Shared {
     pub export: Mutex<Option<Export>>,
     /// The last `BringOverTt1`, by command number, and how many calls it added.
     pub brought: Mutex<Option<(u64, Result<usize, String>)>>,
+    /// Whether to ask models.dev for prices whenever they are due. Off, it is
+    /// only asked by `CheckPrices`.
+    pub keep_prices: AtomicBool,
+    pub prices: Mutex<PriceCheck>,
     undos: Mutex<VecDeque<(u64, Undo)>>,
     status: Mutex<Status>,
     waker: Mutex<Option<Waker>>,
@@ -150,6 +176,8 @@ impl Default for Shared {
             pass: Mutex::default(),
             export: Mutex::new(None),
             brought: Mutex::new(None),
+            keep_prices: AtomicBool::new(true),
+            prices: Mutex::default(),
             undos: Mutex::default(),
             status: Mutex::new(Status::Opening),
             waker: Mutex::new(None),
@@ -330,6 +358,12 @@ fn run(shared: &Arc<Shared>, options: &Options) {
         shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
         shared.synced_at.store(now_ms(), Ordering::SeqCst);
         shared.wake();
+        if shared.keep_prices.load(Ordering::SeqCst) {
+            let tried = shared.prices.lock().unwrap_or_else(|p| p.into_inner()).tried;
+            if prices::due(&store, tried, now_ms()) {
+                ask_prices(shared, &store);
+            }
+        }
         // Rest until the next pass, writing what the user changes as it comes.
         let next = Instant::now() + SYNC_INTERVAL;
         loop {
@@ -348,7 +382,7 @@ fn run(shared: &Arc<Shared>, options: &Options) {
 }
 
 /// Write `commands`, then let every page ask again.
-fn apply_all(shared: &Arc<Shared>, store: &Store, commands: Vec<(u64, Command)>) {
+fn apply_all(shared: &Arc<Shared>, store: &Arc<Store>, commands: Vec<(u64, Command)>) {
     let mut wrote = false;
     for (seq, command) in commands {
         let result = match &command {
@@ -371,6 +405,18 @@ fn apply_all(shared: &Arc<Shared>, store: &Store, commands: Vec<(u64, Command)>)
                 let result = bring_over(store);
                 *shared.brought.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result.clone()));
                 result.map(|_| ())
+            }
+            Command::CheckPrices => {
+                ask_prices(shared, store);
+                Ok(())
+            }
+            Command::TakePrices(said) => {
+                let result = said.as_ref().clone().and_then(|answer| take_prices(store, answer));
+                let mut check = shared.prices.lock().unwrap_or_else(|p| p.into_inner());
+                check.asking = false;
+                check.failed = result.as_ref().err().cloned();
+                wrote |= result.is_ok();
+                result
             }
             Command::Change(_) => {
                 wrote = true;
@@ -428,6 +474,35 @@ fn bring_over(store: &Store) -> Result<usize, String> {
     let report = tt1_import::merge_from_tt1(store, &tt1)?;
     store.set_watermark("tt1_imported_at", now_ms());
     Ok(report.events)
+}
+
+/// Ask models.dev for a newer price list on a thread of its own, so a slow
+/// network never holds a sync up. What it says comes back as `TakePrices`.
+fn ask_prices(shared: &Arc<Shared>, store: &Store) {
+    {
+        let mut check = shared.prices.lock().unwrap_or_else(|p| p.into_inner());
+        if check.asking {
+            return;
+        }
+        (check.asking, check.tried) = (true, now_ms());
+    }
+    shared.wake();
+    let (shared, tag) = (Arc::clone(shared), store.price_list_tag());
+    std::thread::spawn(move || {
+        let said = prices::fetch(tag.as_deref(), now_ms() as u64);
+        shared.send(Command::TakePrices(Box::new(said)));
+    });
+}
+
+fn take_prices(store: &Store, answer: Answer) -> Result<(), String> {
+    if let Answer::New { prices, tag } = answer {
+        let moved = store.take_prices(prices, tag.as_deref()).map_err(|e| format!("couldn't store the new prices: {e}"))?;
+        if moved > 0 {
+            eprintln!("tokentrail: new prices from models.dev moved {moved} calls");
+        }
+    }
+    store.set_watermark(prices::CHECKED_AT, now_ms());
+    Ok(())
 }
 
 /// Write an export on a thread of its own: it reads the whole history, and a
@@ -493,7 +568,7 @@ mod tests {
 
     #[test]
     fn a_command_is_written_and_moves_the_generation() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
         let shared = Arc::new(Shared::default());
         let a = shared.send(Command::PinProjectColor { project: "/w/app".into(), color: Some("#FF1F6F".into()) });
         let b = shared.send(Command::SetProjectStack { project: "/w/app".into(), stack: vec!["rust".into(), "tauri".into()] });
@@ -518,7 +593,7 @@ mod tests {
 
     #[test]
     fn undo_takes_back_the_change_it_names() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
         let shared = Arc::new(Shared::default());
         let hide = |name: &str| Command::Change(Change::Names(NameChange::Hide { name: name.into() }));
         let (a, b) = (shared.send(hide("a")), shared.send(hide("b")));
@@ -534,8 +609,33 @@ mod tests {
     }
 
     #[test]
+    fn what_models_dev_said_is_written_and_a_failure_changes_nothing() {
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let shared = Arc::new(Shared::default());
+        let say = |said: Result<Answer, String>| {
+            shared.prices.lock().unwrap().asking = true;
+            shared.send(Command::TakePrices(Box::new(said)));
+            apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+            shared.prices.lock().unwrap().clone()
+        };
+        let check = say(Err("Couldn't reach models.dev.".into()));
+        assert_eq!((check.asking, check.failed.as_deref()), (false, Some("Couldn't reach models.dev.")));
+        assert_eq!((store.get_watermark(prices::CHECKED_AT), shared.generation.load(Ordering::SeqCst)), (0, 0));
+
+        let mut list = store.pricing().list().clone();
+        list.captured += 1;
+        let check = say(Ok(Answer::New { prices: list, tag: Some("a".into()) }));
+        assert_eq!((check.asking, check.failed), (false, None));
+        assert_eq!(store.price_list_tag().as_deref(), Some("a"));
+        assert!(store.get_watermark(prices::CHECKED_AT) > 0);
+        assert_eq!(shared.generation.load(Ordering::SeqCst), 1, "Settings says when");
+        assert_eq!(say(Ok(Answer::Same)).failed, None);
+        assert_eq!(store.price_list_tag().as_deref(), Some("a"));
+    }
+
+    #[test]
     fn open_wackchatter_is_not_a_store_write() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
         let shared = Arc::new(Shared::default());
         let seq = shared.send(Command::OpenWackChatter { library: "no-such-library".into() });
         apply_all(&shared, &store, shared.wait_commands(Instant::now()));

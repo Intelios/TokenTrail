@@ -1369,6 +1369,22 @@ impl Store {
         self.reprice_if_changed()
     }
 
+    /// Whether a model first used at or after `since` (epoch ms) has no price
+    /// of its own: none at all, or only a broader name's.
+    pub fn new_model_without_a_price(&self, since: i64) -> bool {
+        let pricing = self.pricing();
+        let new = |conn: &Connection| -> rusqlite::Result<Vec<String>> {
+            conn.prepare_cached(
+                "SELECT text FROM dict_model d WHERE text <> ''
+                   AND (SELECT MIN(e.ts) FROM event e WHERE e.model_ref = d.id) >= ?1",
+            )?
+            .query_map([since], |r| r.get(0))?
+            .collect()
+        };
+        let new = new(&self.read_conn()).unwrap_or_default();
+        new.iter().any(|model| !pricing.quote(model).is_some_and(|quote| quote.exact))
+    }
+
     /// Price history again if anything a price depends on has changed since it
     /// last was: `pricing.json`, models.dev's list, or the rules.
     pub fn reprice_if_changed(&self) -> rusqlite::Result<usize> {
@@ -4019,6 +4035,58 @@ mod tests {
             .query_row("SELECT cost_usd FROM usage_event", [], |r| r.get(0))
             .unwrap();
         assert!((after - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_fetched_list_prices_only_what_it_changes_and_is_kept() {
+        use wackcore_catalog::prices::{Listed, Price, Rates};
+        let path = tmp_dir("take-prices").join("usage.db");
+        let store = Store::open(&path).unwrap();
+        let first = store.pricing().list().captured + 1;
+        let day = 86_400_000;
+        let call = |id: &str, model: &str, ts: u64| {
+            UsageEvent { model: Some(model.into()), ts: ts as i64, input_tokens: 1_000_000, output_tokens: 0, ..ev(id, None) }
+        };
+        let cost = |store: &Store, id: &str| -> Option<f64> {
+            store.read_conn().query_row("SELECT cost_usd FROM usage_event WHERE source_event_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        // What models.dev would send: today's price, and nothing of the past.
+        let list = |captured: u64, input: f64| {
+            let mut list = store.pricing().list().clone();
+            list.captured = captured;
+            let now = Price { rates: Rates { input, output: 1.0, ..Rates::default() }, long: vec![] };
+            list.names.insert("nova-9".into(), Listed { now, ..Listed::default() });
+            list
+        };
+        let writes = |store: &Store| store.writer().total_changes();
+        store.insert_events(&[call("new", "nova-9", first), call("known", "claude-sonnet-4.5", first)]).unwrap();
+        assert_eq!((cost(&store, "new"), cost(&store, "known")), (None, Some(3.0)));
+
+        assert_eq!(store.take_prices(list(first, 2.0), Some("a")).unwrap(), 1);
+        assert_eq!((cost(&store, "new"), cost(&store, "known")), (Some(2.0), Some(3.0)));
+        assert_eq!(store.price_list_tag().as_deref(), Some("a"));
+
+        // The same prices under a new tag: one row, and no page asks again.
+        let (generation, written) = (store.generation(), writes(&store));
+        assert_eq!(store.take_prices(list(first + day, 2.0), Some("b")).unwrap(), 0);
+        assert_eq!((store.generation(), writes(&store)), (generation, written + 1));
+        assert_eq!(store.take_prices(list(first + day, 2.0), Some("b")).unwrap(), 0);
+        assert_eq!(writes(&store), written + 1, "nothing new to write");
+
+        // A price that changes later leaves the calls before it alone.
+        let later = first + 40 * day;
+        assert_eq!(store.take_prices(list(later, 5.0), Some("c")).unwrap(), 0);
+        store.insert_events(&[call("after", "nova-9", later)]).unwrap();
+        assert_eq!((cost(&store, "new"), cost(&store, "after")), (Some(2.0), Some(5.0)));
+
+        // Both prices are still there next time, and nothing is priced again.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let quote = store.pricing().quote("nova-9").unwrap();
+        assert_eq!((quote.at(first as i64).rates.input, quote.now().rates.input), (2.0, 5.0));
+        let written = writes(&store);
+        assert_eq!((store.reprice_if_changed().unwrap(), store.price_unlisted().unwrap()), (0, 0));
+        assert_eq!(writes(&store), written);
     }
 
     /// The reader pool and the writer are separate connections, so reads must
