@@ -36,5 +36,5 @@ category = "public.app-category.developer-tools"
 copyright = "© Intelios. MIT licensed."
 publisher = "CN=Intelios"
 schemes = ["tokentrail"]
-# The prices built in are models.dev's (MIT).
-resources = ["assets/LICENSE.models.dev"]
+# The prices built in are models.dev's and most logos Lobe Icons' (both MIT).
+resources = ["assets/LICENSE.models.dev", "assets/LICENSE.lobe-icons"]

@@ -6,6 +6,7 @@ pub mod daily_stack;
 pub mod family_chart;
 pub mod feed;
 pub mod glyphs;
+pub mod logos;
 pub mod marks;
 pub mod months;
 pub mod project_stack;

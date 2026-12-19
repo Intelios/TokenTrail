@@ -14,7 +14,7 @@ use crate::state::{MODEL_RANGES, Measure, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::marks::{self, Tints};
 use crate::widgets::share_bars::{self, Bar};
-use crate::widgets::{feed, glyphs, sparkline};
+use crate::widgets::{feed, glyphs, logos, sparkline};
 
 
 pub fn range_text(r: Range) -> &'static str {
@@ -133,6 +133,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                                 .take(6)
                                 .map(|r| Bar {
                                     model: &r.model,
+                                    logo: r.logo,
                                     value: value(r, m),
                                     label: show(s.counted(&format!("share/{}", r.model), value(r, m)), m),
                                     exact: show_exact(value(r, m), m),
@@ -169,14 +170,17 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
     let m = s.models.measure;
     let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
     let note = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(6.0);
-    let mut stats = row().key("models/stats").gap(48.0).items_start();
+    // The two names give way before the figures or the ranges do.
+    let mut stats = row().key("models/stats").gap(36.0).items_start().shrink().min_w(0.0);
     if let Some(lead) = rows.first() {
         let (family, rank) = tints.of(&lead.model);
         let color = theme::family_color(family, rank);
         stats = stats.child(
             col()
                 .key("stat/lead")
-                .max_w(220.0)
+                .max_w(246.0)
+                .shrink()
+                .min_w(0.0)
                 .child(label("top model"))
                 .child(
                     row()
@@ -184,6 +188,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                         .gap(7.0)
                         .mt(8.0)
                         .child(glyphs::crown(color, 15.0))
+                        .child(logos::mark(lead.logo, color, 18.0))
                         .child(
                             text(lead.model.clone())
                                 .font(theme::NAME_STAT)
@@ -205,9 +210,18 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
         stats = stats.child(
             col()
                 .key("stat/dear")
-                .max_w(210.0)
+                .max_w(236.0)
+                .shrink()
+                .min_w(0.0)
                 .child(label("costliest"))
-                .child(text(dear.model.clone()).font(theme::NAME_STAT).color(tints.text(&dear.model)).mt(8.0).truncate())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .mt(8.0)
+                        .child(logos::mark(dear.logo, tints.color(&dear.model), 18.0))
+                        .child(text(dear.model.clone()).font(theme::NAME_STAT).color(tints.text(&dear.model)).truncate()),
+                )
                 .child(note(format!("{} est.", format::cost(dear.cost_usd)))),
         );
     }
@@ -254,7 +268,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
         .pt(40.0)
         .items_end()
         .justify_between()
-        .gap(48.0)
+        .gap(36.0)
         .child(
             col()
                 .child(
@@ -286,7 +300,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
 fn columns() -> [GridTrack; 8] {
     [
         GridTrack::fixed(50.0),
-        GridTrack::new(190.0, 1.0),
+        GridTrack::new(214.0, 1.0),
         GridTrack::new(268.0, 0.8),
         GridTrack::new(92.0, 0.45),
         GridTrack::new(220.0, 0.35),
@@ -415,7 +429,7 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
         .label(r.model.clone())
         .on_press(move |s: &mut State| s.open_card(model.clone()))
         .child(cell().child(marks::rank_tile(rank + 1, family, frank)))
-        .child(cell().child(
+        .child(cell().gap(9.0).child(logos::mark(r.logo, color, logos::SMALL)).child(
             text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(theme::family_text(family, frank)).truncate(),
         ))
         .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))

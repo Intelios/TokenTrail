@@ -1,19 +1,21 @@
-//! The top six by the page's measure: a rank tile, the name (a crown on the
+//! The top six by the page's measure: a rank tile, the logo and name (a crown on the
 //! leader), a glowing bar of its share of the leader, the figure and its share
 //! of the whole.
 
 use rune::{Align, Anim, Color, Cursor, El, Transition, col, el, row, text};
+use tt_core::logos::Brand;
 
 use crate::motion;
 use crate::state::State;
 use crate::theme;
-use crate::widgets::glyphs;
+use crate::widgets::{glyphs, logos};
 use crate::widgets::marks::{self, Tints};
 
 /// One bar: the model, its value under the measure, that value as shown
 /// (counting, just after a measure switch) and in full for the hover.
 pub struct Bar<'a> {
     pub model: &'a str,
+    pub logo: Option<Brand>,
     pub value: f64,
     pub label: String,
     pub exact: String,
@@ -25,9 +27,10 @@ pub fn view(bars: &[Bar], total: f64, tints: &Tints, hover: Option<&str>) -> El 
         let (family, rank) = tints.of(b.model);
         let color = theme::family_color(family, rank);
         let mut name = row()
-            .w(148.0)
+            .w(172.0)
             .items_center()
-            .gap(6.0)
+            .gap(8.0)
+            .child(logos::mark(b.logo, color, logos::SMALL))
             .child(text(b.model.to_string()).font(theme::BODY).color(theme::text()).truncate());
         if i == 0 {
             name = name.child(glyphs::crown(color, 12.0));

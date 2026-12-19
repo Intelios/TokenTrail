@@ -7,6 +7,7 @@ use crate::aggregate::{self, Achievement, DbResult};
 use crate::families;
 use crate::pages::overview::Range;
 use crate::pages::{CardDay, Column, ProjectPaint, card_columns, card_days, peak_day, range_palette};
+use crate::logos::{self, Brand};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +15,8 @@ pub struct ModelCard {
     /// The display name.
     pub model: String,
     pub family: &'static str,
+    /// Its maker's logo, when the name says who that is.
+    pub logo: Option<Brand>,
     pub range: Range,
     pub tokens: i64,
     pub input_tokens: i64,
@@ -97,6 +100,7 @@ pub fn model_card(store: &Store, model: &str, range: Range) -> DbResult<Option<M
 
     Ok(Some(ModelCard {
         family: families::family_for(&d.model),
+        logo: logos::for_model(&d.model),
         range,
         tokens: d.tokens,
         input_tokens: d.input_tokens,

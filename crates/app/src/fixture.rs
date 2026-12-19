@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
+use tt_core::logos::for_model;
 use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
 use tt_core::pages::compare::{
     compare_page, ComparePage, Matchup, Mileage, MileageKind, ModelChoice, PlaceShare, Places, ProjectPlace,
@@ -379,6 +380,7 @@ pub fn models(range: Range) -> ModelsPage {
             let model = fixture_name(i);
             ModelRow {
                 family: family_for(&model),
+                logo: for_model(&model),
                 harnesses: harnesses_for(i, tokens),
                 active_days: ((140.0 * scale.max(0.06)) as i64 - i as i64 / 2).max(1),
                 model,
@@ -650,6 +652,7 @@ pub fn model_card_for(range: Range) -> ModelCard {
     ModelCard {
         model: "claude-opus-5-5".into(),
         family: "Claude",
+        logo: for_model("claude-opus-5-5"),
         range,
         tokens,
         input_tokens: tokens / 9,

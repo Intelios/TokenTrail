@@ -15,6 +15,7 @@ use crate::state::{CardUi, MODEL_RANGES, ProjectSort, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::daily_bars::{self, Layers, Series};
 use crate::widgets::glyphs::{self, Fact};
+use crate::widgets::logos;
 use crate::widgets::marks::{self, Tints};
 
 const PROJECT_ROW: f32 = 36.0;
@@ -35,7 +36,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("card")
         .w_full()
-        .child(rise(head(ui, card, family, rank, color, text_color), 0))
+        .child(rise(head(ui, card, family, color, text_color), 0))
         .child(rise(numbers(s, ui, card, color), 1))
         .child(rise(facts(card, color), 2))
         .child(rise(daily(ui, card, color, text_color), 3))
@@ -76,7 +77,7 @@ fn back() -> El {
         .on_press(|s: &mut State, tx: &mut rune::Tx| s.close_card(tx))
 }
 
-fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, text_color: Color) -> El {
+fn head(ui: &CardUi, card: &ModelCard, family: &str, color: Color, text_color: Color) -> El {
     let n = card.harnesses.len();
     let mut sub = format!("{} calls across {} harness{}", format::grouped(card.calls), n, if n == 1 { "" } else { "es" });
     sub.push_str(" · ");
@@ -86,7 +87,7 @@ fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, 
             s.set_model_card_range(r);
         })
     }));
-    let dot = marks::family_fill(el(), family, rank).size(14.0, 14.0).radius(7.0).drop_shadow(0.0, 0.0, 18.0, color);
+    let logo = theme::glow(logos::mark(card.logo, color, 30.0), color.alpha(0.7), 18.0);
     row()
         .key("card/head")
         .w_full()
@@ -104,7 +105,7 @@ fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, 
                         .items_center()
                         .gap(16.0)
                         .mt(14.0)
-                        .child(dot)
+                        .child(logo)
                         .child(
                             text(card.model.clone())
                                 .font(theme::CARD_TITLE)

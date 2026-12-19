@@ -32,6 +32,12 @@ pub fn crown(color: Color, w: f32) -> El {
     theme::glow(glyph(shape, 16.0, 13.0, w, w * 13.0 / 16.0), color, 4.0)
 }
 
+/// A model whose maker has no logo: a hexagon with a dot in it.
+pub fn model(color: Color, size: f32) -> El {
+    let shape = Shape::new().stroke_svg_styled("M12 2.5 L20.2 7.25 V16.75 L12 21.5 L3.8 16.75 V7.25 Z", 2.0, &round(), color);
+    glyph(disc(shape, [12.0, 12.0], 3.2, color), 24.0, 24.0, size, size)
+}
+
 /// What a leaderboard line tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Move {

@@ -855,6 +855,23 @@ mod tests {
         rt
     }
 
+    /// The two model names in the header, logos and all, shorten before the
+    /// ranges are pushed past the page's edge.
+    #[test]
+    fn the_models_header_keeps_its_ranges_in_the_window() {
+        for width in [1240.0, 940.0] {
+            let mut s = State::new(Arc::new(Shared::default()));
+            s.page = Page::Models;
+            let mut page = fixture::models(Range::All);
+            page.rows[0].model = "a-model-with-quite-a-long-name-of-its-own".into();
+            s.models.page = Some(Arc::new(page));
+            let mut rt = Runtime::new(s, view, (width, 820.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            let [x, _, w, _] = rect_of(&rt, "models/range/all");
+            assert!(x + w <= width - theme::GUTTER + 1.0, "{} at {width}", x + w);
+        }
+    }
+
     #[test]
     fn remember_range_and_measure_clicks_through_the_page_controls() {
         let dir = std::env::temp_dir().join(format!("tokentrail-ui-prefs-{}", std::process::id()));

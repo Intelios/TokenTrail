@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::aggregate::{self, DbResult};
 use crate::families;
+use crate::logos::{self, Brand};
 use crate::pages::overview::Range;
 use crate::pages::{days_between, utc_date};
 use crate::store::Store;
@@ -36,6 +37,8 @@ pub struct ModelRow {
     pub model: String,
     /// Brand family from `families::family_for`, for the model's colour.
     pub family: &'static str,
+    /// Its maker's logo, when the name says who that is.
+    pub logo: Option<Brand>,
     pub tokens: i64,
     pub calls: i64,
     pub cost_usd: Option<f64>,
@@ -133,6 +136,7 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
         }
         page.rows.push(ModelRow {
             family: families::family_for(&s.model),
+            logo: logos::for_model(&s.model),
             harnesses: harnesses.remove(&s.model).unwrap_or_default(),
             trend: trends.remove(&s.model).unwrap_or([0; TREND_DAYS]),
             model: s.model,
@@ -276,6 +280,32 @@ mod tests {
         assert_eq!(page.rows[1].trend.iter().sum::<i64>(), 400);
         assert_eq!((page.tokens, page.calls), (1550, 5));
         assert_eq!(page.rows[0].family, "Claude");
+        assert_eq!((page.rows[0].logo, page.rows[1].logo), (Some(Brand::Claude), Some(Brand::Openai)));
+    }
+
+    /// Names as harnesses write them, vendors, tags and all.
+    #[test]
+    fn a_row_carries_its_makers_logo_or_none() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let cases = [
+            ("devin/swe-2-max", Some(Brand::Cognition)),
+            ("hy4:cloud", Some(Brand::Hunyuan)),
+            ("ergo:cloud", Some(Brand::Nova)),
+            ("beam:cloud", Some(Brand::Reflection)),
+            ("longcat-2.5-preview-free", Some(Brand::Longcat)),
+            ("meta/muse-ember-1.1:free", Some(Brand::Meta)),
+            ("deepseek-v4.1-flash:1017-cloud", Some(Brand::Deepseek)),
+            ("stealth/ox-alpha", None),
+            ("subq-savant-1.4", None),
+        ];
+        let now = aggregate::now_ms();
+        let events: Vec<_> = cases.iter().map(|(m, _)| event(m, Source::Opencode, m, now - DAY, 100)).collect();
+        store.insert_events(&events).unwrap();
+        let page = models_page(&store, Range::All).unwrap();
+        for (model, logo) in cases {
+            let row = page.rows.iter().find(|r| r.model == model).unwrap_or_else(|| panic!("no row for {model}"));
+            assert_eq!(row.logo, logo, "{model}");
+        }
     }
 
     #[test]

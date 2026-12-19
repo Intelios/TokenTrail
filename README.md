@@ -89,4 +89,4 @@ Rust, with a native interface drawn on the GPU by [Rune](https://github.com/anom
 
 ## License
 
-[MIT](LICENSE): do whatever you want with it. The model prices are from [models.dev](https://models.dev), also [MIT](crates/app/assets/LICENSE.models.dev).
+[MIT](LICENSE): do whatever you want with it. The model prices are from [models.dev](https://models.dev), also [MIT](crates/app/assets/LICENSE.models.dev). Most model logos are drawn by [Lobe Icons](https://github.com/lobehub/lobe-icons), [MIT](crates/app/assets/LICENSE.lobe-icons) too, and come through [WackCore](https://github.com/Intelios/WackCore). The logos are trademarks of their owners.

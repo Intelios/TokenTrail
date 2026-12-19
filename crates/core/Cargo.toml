@@ -26,6 +26,7 @@ base64 = "0.22"
 ureq = { version = "3", default-features = false, features = ["json", "gzip", "rustls", "platform-verifier"] }
 url = "2"
 wackcore-catalog.workspace = true
+wackcore-logos.workspace = true
 
 # A `.git` folder's identity, which follows a repository that moves.
 [target.'cfg(windows)'.dependencies]
