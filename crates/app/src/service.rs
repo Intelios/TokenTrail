@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use rune::Waker;
 use tt_core::store::Store;
-use tt_core::{collectors, pricing, tt1_import};
+use tt_core::{collectors, pricing, tt1_import, wackchatter};
 
 /// Full scan on launch, then an incremental pass every 30 seconds, as TT1.
 const SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -37,6 +37,9 @@ pub enum Command {
     PinProjectColor { project: String, color: Option<String> },
     /// Replace a project's stack tags.
     SetProjectStack { project: String, stack: Vec<String> },
+    /// Open WackChatter's verified frontend for this library. Not a store
+    /// write: the service hands it to a short worker and reports the result.
+    OpenWackChatter { library: String },
 }
 
 /// Write one command. Every failure is the user's to see in the log only:
@@ -48,6 +51,7 @@ pub fn apply(store: &Store, command: &Command) -> Result<(), String> {
             store.clear_project_color(project).map(|_| ()).map_err(|e| format!("clear project color: {e}"))
         }
         Command::SetProjectStack { project, stack } => store.set_project_stack(project, stack),
+        Command::OpenWackChatter { .. } => Ok(()),
     }
 }
 
@@ -68,6 +72,11 @@ pub struct Shared {
     /// number shows what it wrote.
     pub sent: AtomicU64,
     pub applied: AtomicU64,
+    /// Filesystem fingerprint of the current WackChatter library, refreshed by
+    /// the sync thread so the UI never walks files or opens SQLite itself.
+    pub wackchatter_stamp: AtomicU64,
+    /// The latest `OpenWackChatter` answer, by command number.
+    pub open_result: Mutex<Option<(u64, Result<(), String>)>>,
     status: Mutex<Status>,
     waker: Mutex<Option<Waker>>,
     commands: Mutex<Vec<(u64, Command)>>,
@@ -83,6 +92,8 @@ impl Default for Shared {
             synced_at: AtomicI64::new(0),
             sent: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            wackchatter_stamp: AtomicU64::new(0),
+            open_result: Mutex::new(None),
             status: Mutex::new(Status::Opening),
             waker: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
@@ -159,15 +170,16 @@ pub struct Options {
 
 pub fn start(shared: Arc<Shared>, options: Options) {
     shared.running.store(true, Ordering::SeqCst);
+    let run_shared = Arc::clone(&shared);
     let spawned = std::thread::Builder::new()
         .name("tokentrail-sync".into())
-        .spawn(move || run(&shared, &options));
+        .spawn(move || run(&run_shared, &options));
     if let Err(e) = spawned {
         eprintln!("tokentrail: could not start the sync thread: {e}");
     }
 }
 
-fn run(shared: &Shared, options: &Options) {
+fn run(shared: &Arc<Shared>, options: &Options) {
     let Some(dir) = tt1_import::data_dir() else {
         shared.set_status(Status::Failed("no data folder on this system".into()));
         return;
@@ -227,9 +239,9 @@ fn run(shared: &Shared, options: &Options) {
 
     let _ = shared.store.set(Arc::clone(&store));
     shared.generation.fetch_add(1, Ordering::SeqCst);
-    shared.set_status(Status::Ready);
-
     let home = home();
+    shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
+    shared.set_status(Status::Ready);
     loop {
         // Before the first pass too: a one-time re-read (a collector's new
         // format) then always has a restore point from just before it.
@@ -248,6 +260,7 @@ fn run(shared: &Shared, options: &Options) {
             store.checkpoint();
             shared.generation.fetch_add(1, Ordering::SeqCst);
         }
+        shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
         shared.synced_at.store(now_ms(), Ordering::SeqCst);
         shared.wake();
         // Rest until the next pass, writing what the user changes as it comes.
@@ -263,20 +276,62 @@ fn run(shared: &Shared, options: &Options) {
 }
 
 /// Write `commands`, then let every page ask again.
-fn apply_all(shared: &Shared, store: &Store, commands: Vec<(u64, Command)>) {
+fn apply_all(shared: &Arc<Shared>, store: &Store, commands: Vec<(u64, Command)>) {
+    let mut wrote = false;
     for (seq, command) in commands {
+        if let Command::OpenWackChatter { library } = command {
+            shared.applied.store(seq, Ordering::SeqCst);
+            let shared = Arc::clone(shared);
+            let home = home();
+            std::thread::spawn(move || {
+                let result = open_wackchatter(&home, &library);
+                *shared.open_result.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result));
+                shared.wake();
+            });
+            continue;
+        }
+        wrote = true;
         if let Err(e) = apply(store, &command) {
             eprintln!("tokentrail: {e}");
         }
         shared.applied.store(seq, Ordering::SeqCst);
     }
-    store.checkpoint();
-    // After `applied`: a page that sees this generation sees the writes.
-    shared.generation.fetch_add(1, Ordering::SeqCst);
+    if wrote {
+        store.checkpoint();
+        // After `applied`: a page that sees this generation sees the writes.
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+    }
     shared.wake();
 }
 
-fn home() -> PathBuf {
+fn open_wackchatter(home: &std::path::Path, library: &str) -> Result<(), String> {
+    let url = wackchatter::destination(home, library, None, None)?;
+    launch_url(&url)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_url(url: &str) -> Result<(), String> {
+    let status = std::process::Command::new("open").arg(url).status().map_err(|e| e.to_string())?;
+    status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
+}
+
+#[cfg(windows)]
+fn launch_url(url: &str) -> Result<(), String> {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(url)
+        .status()
+        .map_err(|e| e.to_string())?;
+    status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_url(url: &str) -> Result<(), String> {
+    let status = std::process::Command::new("xdg-open").arg(url).status().map_err(|e| e.to_string())?;
+    status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
+}
+
+pub(crate) fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()))
 }
 
@@ -294,7 +349,7 @@ mod tests {
     #[test]
     fn a_command_is_written_and_moves_the_generation() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let shared = Shared::default();
+        let shared = Arc::new(Shared::default());
         let a = shared.send(Command::PinProjectColor { project: "/w/app".into(), color: Some("#FF1F6F".into()) });
         let b = shared.send(Command::SetProjectStack { project: "/w/app".into(), stack: vec!["rust".into(), "tauri".into()] });
         assert_eq!((a, b), (1, 2));
@@ -314,5 +369,25 @@ mod tests {
         assert_eq!(shared.applied.load(Ordering::SeqCst), 4);
         // Nothing queued: the wait ends at its deadline.
         assert!(shared.wait_commands(Instant::now() + Duration::from_millis(5)).is_empty());
+    }
+
+    #[test]
+    fn open_wackchatter_is_not_a_store_write() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let shared = Arc::new(Shared::default());
+        let seq = shared.send(Command::OpenWackChatter { library: "no-such-library".into() });
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert_eq!(shared.generation.load(Ordering::SeqCst), 0, "opening does not refresh data");
+        assert_eq!(shared.applied.load(Ordering::SeqCst), seq);
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some((got, result)) = shared.open_result.lock().unwrap().take() {
+                assert_eq!(got, seq);
+                assert!(result.is_err(), "a missing running WackChatter is reported, not launched");
+                break;
+            }
+            assert!(Instant::now() < until, "the open worker reports back");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

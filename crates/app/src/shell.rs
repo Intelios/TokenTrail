@@ -68,6 +68,22 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
             );
         }
     }
+    if let Some((left, right)) = crate::pages::wackchatter::washes(s) {
+        for (key, color, at, size) in [
+            ("wc-wash/a", left, [0.10, 0.0], [900.0, 560.0]),
+            ("wc-wash/b", right, [0.85, 0.10], [640.0, 480.0]),
+        ] {
+            root = root.child(
+                el().key(key)
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h(640.0)
+                    .inert()
+                    .blend_mode(rune::BlendMode::Screen)
+                    .radial_gradient(at, size, [(0.0, color.alpha(0.10)), (0.72, Color::TRANSPARENT)]),
+            );
+        }
+    }
     root
 }
 

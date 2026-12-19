@@ -12,7 +12,22 @@ pub mod overview;
 pub mod project_card;
 pub mod projects;
 pub mod trends;
+pub mod wackchatter;
 pub mod wackcode;
+
+/// Direct `event` read with its raw model and hidden-model check. Queries that
+/// scan a source's events use this instead of the ten-join `usage_event` view.
+pub(crate) const EVENT_ROW: &str = "event u LEFT JOIN dict_model jm ON jm.id = u.model_ref";
+pub(crate) const EVENT_MODEL_ALIAS: &str =
+    "LEFT JOIN model_alias a ON a.alias = jm.text AND u.ts >= a.from_ts AND u.ts < a.until_ts";
+pub(crate) const EVENT_NOT_HIDDEN: &str = "(COALESCE(jm.text,'unknown') NOT IN (SELECT name FROM hidden_model)
+    AND (jm.text NOT IN (
+            SELECT x.alias FROM model_alias x JOIN hidden_model h ON h.name = x.canonical
+        )
+        OR NOT EXISTS (
+            SELECT 1 FROM model_alias x JOIN hidden_model h ON h.name = x.canonical
+            WHERE x.alias = jm.text AND u.ts >= x.from_ts AND u.ts < x.until_ts
+        )))";
 
 use std::collections::HashMap;
 

@@ -174,7 +174,7 @@ fn root(store: &Store, home: &Path, id: &str) -> Result<PathBuf> {
 /// that cannot join TokenTrail's `model_alias` (the counterpart of
 /// `store::MODEL_ALIAS_JOIN`). Values are user-chosen names, so they are
 /// quoted as SQL literals rather than trusted.
-fn alias_case_sql(aliases: &[crate::models::ModelAlias], model: &str, ts: &str) -> String {
+pub(crate) fn alias_case_sql(aliases: &[crate::models::ModelAlias], model: &str, ts: &str) -> String {
     if aliases.is_empty() {
         return model.to_string();
     }
@@ -227,12 +227,12 @@ fn rows<T: serde::de::DeserializeOwned>(
 fn scalar(db: &Connection, sql: &str) -> i64 {
     db.query_row(sql, [], |r| r.get(0)).unwrap_or(0)
 }
-fn has(db: &Connection, table: &str, col: &str) -> bool {
+pub(crate) fn has(db: &Connection, table: &str, col: &str) -> bool {
     db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
         .and_then(|mut s| s.exists(params![table, col]))
         .unwrap_or(false)
 }
-fn names(root: &Path) -> BTreeMap<String, String> {
+pub(crate) fn names(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for p in cards(&root.join("characters")) {
         if let Some(id) = p.file_name().and_then(|s| s.to_str()) {
@@ -244,7 +244,7 @@ fn names(root: &Path) -> BTreeMap<String, String> {
     }
     out
 }
-fn cards(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn cards(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
@@ -259,7 +259,7 @@ fn cards(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
-fn card_name(path: &Path) -> Option<String> {
+pub(crate) fn card_name(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -318,7 +318,7 @@ fn persona_name(root: &Path, id: Option<&str>) -> String {
 /// Only the colour lists in `dialogueColors` are read; nothing else in settings.json
 /// is parsed out or sent. A legacy hex string is a pinned single colour, an object
 /// with `source: "custom"` carries its own list, and anything else follows the portrait.
-fn pinned_colors(root: &Path) -> Colors {
+pub(crate) fn pinned_colors(root: &Path) -> Colors {
     let settings: Value = fs::read(root.join("settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -358,7 +358,7 @@ fn pinned_colors(root: &Path) -> Colors {
         personas: read("personas"),
     }
 }
-fn safe_file(root: &Path, base: &Path, id: &str) -> Result<PathBuf> {
+pub(crate) fn safe_file(root: &Path, base: &Path, id: &str) -> Result<PathBuf> {
     if id.is_empty() || id.contains('/') || id.contains('\\') || id == ".." {
         return Err("Invalid asset identity".into());
     }
@@ -371,6 +371,283 @@ fn safe_file(root: &Path, base: &Path, id: &str) -> Result<PathBuf> {
         return Err("Asset outside library".into());
     }
     Ok(p)
+}
+
+/// The library WackChatter's pointer names, whether or not it is reachable.
+pub fn current_library_path(home: &Path) -> Option<PathBuf> {
+    let raw = fs::read(home.join(".wackchatter/library.json")).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    Some(PathBuf::from(v.get("dataDir")?.as_str()?))
+}
+
+fn metadata_ns_len(path: &Path) -> (i64, u64) {
+    let Ok(meta) = fs::metadata(path) else { return (0, 0) };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    (mtime, meta.len())
+}
+
+fn hash_u64(h: &mut u64, v: u64) {
+    for b in v.to_le_bytes() {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_bytes(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    hash_u64(h, 0xff);
+}
+
+fn hash_file_state(h: &mut u64, tag: &str, path: &Path) {
+    hash_bytes(h, tag.as_bytes());
+    let (mtime, len) = metadata_ns_len(path);
+    hash_u64(h, mtime as u64);
+    hash_u64(h, len);
+}
+
+fn hash_tree(h: &mut u64, tag: &str, dir: &Path) {
+    hash_bytes(h, tag.as_bytes());
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(p);
+            } else if e.file_type().is_ok_and(|t| t.is_file()) {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    for p in paths {
+        let rel = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy();
+        hash_bytes(h, rel.as_bytes());
+        let (mtime, len) = metadata_ns_len(&p);
+        hash_u64(h, mtime as u64);
+        hash_u64(h, len);
+    }
+}
+
+/// A cheap filesystem fingerprint of everything the WackChatter page reads:
+/// the current pointer, the database and its WAL, settings, character assets
+/// and backup metadata. No file contents are read.
+pub fn source_stamp(home: &Path) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let ptr = home.join(".wackchatter/library.json");
+    hash_file_state(&mut h, "pointer", &ptr);
+    let Some(root) = current_library_path(home) else {
+        hash_bytes(&mut h, b"missing");
+        return h;
+    };
+    hash_bytes(&mut h, root.to_string_lossy().as_bytes());
+    hash_bytes(&mut h, library_key(&root).as_bytes());
+    for (tag, path) in [
+        ("db", root.join("chats.db")),
+        ("wal", root.join("chats.db-wal")),
+        ("settings", root.join("settings.json")),
+        ("marker", root.join(".wackchatter")),
+    ] {
+        hash_file_state(&mut h, tag, &path);
+    }
+    hash_tree(&mut h, "characters", &root.join("characters"));
+    hash_tree(&mut h, "backups", &root.join("backups"));
+    h
+}
+
+/// Character card files by bare filename, as WackChatter identities spell them.
+pub(crate) fn character_files(root: &Path) -> BTreeMap<String, PathBuf> {
+    let mut out = BTreeMap::new();
+    for p in cards(&root.join("characters")) {
+        if let Some(id) = p.file_name().and_then(|s| s.to_str()) {
+            out.insert(id.to_string(), p);
+        }
+    }
+    out
+}
+
+pub(crate) fn file_version(path: &Path) -> u64 {
+    let (mtime, len) = metadata_ns_len(path);
+    let mut h = 0xcbf29ce484222325u64;
+    hash_u64(&mut h, mtime as u64);
+    hash_u64(&mut h, len);
+    h
+}
+
+fn character_image(root: &Path, id: &str) -> Result<image::DynamicImage> {
+    if id.contains('/') || id.contains('\\') {
+        return Err("Invalid character identity".into());
+    }
+    let p = character_files(root)
+        .remove(id)
+        .ok_or("No portrait")?;
+    let p = safe_file(root, p.parent().ok_or("No portrait")?, id)?;
+    let bytes = fs::read(p).map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("Portrait too large".into());
+    }
+    image::load_from_memory(&bytes).map_err(|_| "Invalid portrait".into())
+}
+
+/// A 2:3 character portrait as straight-alpha sRGB RGBA, cropped and resized
+/// off the UI thread. Only pixels leave this function; card metadata never does.
+pub fn portrait_rgba(root: &Path, id: &str, width: u32, height: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let img = character_image(root, id)?;
+    let (iw, ih) = (img.width().max(1), img.height().max(1));
+    let target = width as f64 / height.max(1) as f64;
+    let (cw, ch) = if iw as f64 / ih as f64 > target {
+        (((ih as f64 * target).round() as u32).max(1), ih)
+    } else {
+        (iw, ((iw as f64 / target).round() as u32).max(1))
+    };
+    let x = (iw.saturating_sub(cw)) / 2;
+    let y = (ih.saturating_sub(ch)) / 2;
+    let out = img.crop_imm(x, y, cw, ch).resize_exact(width.max(1), height.max(1), image::imageops::FilterType::Lanczos3).to_rgba8();
+    Ok((out.width(), out.height(), out.into_raw()))
+}
+
+fn rgb_lab(rgb: [f32; 3]) -> [f64; 3] {
+    let linear = |v: f32| {
+        let v = v as f64 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let r = linear(rgb[0]);
+    let g = linear(rgb[1]);
+    let b = linear(rgb[2]);
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ]
+}
+
+/// The portrait's most characteristic colour, ported from TT1/WackChatter:
+/// centre-weighted, scenery-damped, clustered in OKLab.
+pub fn palette_from_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<[u8; 3]> {
+    #[derive(Clone, Copy)]
+    struct Region {
+        mass: f64,
+        weight: f64,
+        edge: f64,
+        rgb: [f64; 3],
+    }
+    let mut histogram: BTreeMap<u32, Region> = BTreeMap::new();
+    let mut total = 0.0f64;
+    let w = width.max(1) as f64;
+    let h = height.max(1) as f64;
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        let alpha = px[3] as f64 / 255.0;
+        if alpha < 0.125 { continue; }
+        let (x, y) = (i as f64 % w, i as f64 / w);
+        let (x, y) = (x / (w - 1.0).max(1.0), y / (h - 1.0).max(1.0));
+        let radius = (x * 2.0 - 1.0).powi(2) + ((y - 0.46) * 2.0).powi(2);
+        let weight = alpha * (0.25 + (-2.5 * radius).exp());
+        let edge = if x < 0.14 || x > 0.86 || y < 0.1 || y > 0.9 { alpha } else { 0.0 };
+        let key = ((px[0] as u32 >> 4) << 8) | ((px[1] as u32 >> 4) << 4) | (px[2] as u32 >> 4);
+        let entry = histogram.entry(key).or_insert(Region {
+            mass: 0.0, weight: 0.0, edge: 0.0, rgb: [0.0; 3],
+        });
+        let old = entry.mass;
+        let mass = old + alpha;
+        for (c, v) in px.iter().take(3).enumerate() {
+            entry.rgb[c] = (entry.rgb[c] * old + *v as f64 * alpha) / mass;
+        }
+        entry.mass = mass;
+        entry.weight += weight;
+        entry.edge += edge;
+        total += alpha;
+    }
+    if total <= 0.0 { return Vec::new(); }
+    let mut regions: Vec<Region> = histogram.into_values().collect();
+    regions.sort_by(|a, b| b.mass.total_cmp(&a.mass).then_with(|| a.rgb[0].total_cmp(&b.rgb[0])));
+    let mut clusters: Vec<(Region, [f64; 3])> = Vec::new();
+    let dist = |a: [f64; 3], b: [f64; 3]| ((a[0]-b[0]).powi(2)+(a[1]-b[1]).powi(2)+(a[2]-b[2]).powi(2)).sqrt();
+    for region in regions {
+        let lab = rgb_lab([region.rgb[0] as f32, region.rgb[1] as f32, region.rgb[2] as f32]);
+        let mut nearest: Option<usize> = None;
+        let mut delta = f64::INFINITY;
+        for (i, (_, clab)) in clusters.iter().enumerate() {
+            let d = dist(lab, *clab);
+            if d < delta { delta = d; nearest = Some(i); }
+        }
+        if let Some(i) = nearest.filter(|_| delta < 0.065 || clusters.len() >= 24) {
+            let (target, clab) = &mut clusters[i];
+            let old = target.mass;
+            let mass = old + region.mass;
+            for c in 0..3 {
+                target.rgb[c] = (target.rgb[c] * old + region.rgb[c] * region.mass) / mass;
+            }
+            target.mass = mass;
+            target.weight += region.weight;
+            target.edge += region.edge;
+            *clab = rgb_lab([target.rgb[0] as f32, target.rgb[1] as f32, target.rgb[2] as f32]);
+        } else {
+            clusters.push((region, lab));
+        }
+    }
+    let min_mass = (total * 0.0125).max(1.0);
+    let mut scored: Vec<(f64, Region)> = clusters
+        .into_iter()
+        .filter(|(r, _)| r.mass >= min_mass)
+        .map(|(r, lab)| {
+            let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
+            let edge_weight = (1.0 - (1.6 * r.edge) / r.mass).max(0.18);
+            (r.weight.sqrt() * (0.18 + 4.0 * chroma) * edge_weight, r)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, r)| [
+            r.rgb[0].round().clamp(0.0, 255.0) as u8,
+            r.rgb[1].round().clamp(0.0, 255.0) as u8,
+            r.rgb[2].round().clamp(0.0, 255.0) as u8,
+        ])
+        .collect()
+}
+
+pub fn portrait_palette(root: &Path, id: &str) -> Option<[u8; 3]> {
+    let img = character_image(root, id).ok()?;
+    let thumb = img.thumbnail(96, 96 * 3 / 2).to_rgba8();
+    palette_from_rgba(thumb.as_raw(), thumb.width(), thumb.height()).into_iter().next()
+}
+
+fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    let (r, g, b) = match s.len() {
+        3 => (u8::from_str_radix(&s[0..1].repeat(2), 16).ok()?, u8::from_str_radix(&s[1..2].repeat(2), 16).ok()?, u8::from_str_radix(&s[2..3].repeat(2), 16).ok()?),
+        6 => (u8::from_str_radix(&s[0..2], 16).ok()?, u8::from_str_radix(&s[2..4], 16).ok()?, u8::from_str_radix(&s[4..6], 16).ok()?),
+        _ => return None,
+    };
+    Some([r, g, b])
+}
+
+/// Pinned colour, then portrait palette, then a deterministic id-seeded fallback.
+pub fn character_aura(root: &Path, id: &str, pinned: Option<&[String]>) -> u32 {
+    let rgb = pinned
+        .and_then(|list| list.first())
+        .and_then(|hex| parse_hex(hex))
+        .or_else(|| portrait_palette(root, id))
+        .unwrap_or_else(|| {
+            let mut h = 0u32;
+            for ch in id.chars() { h = h.wrapping_mul(31).wrapping_add(ch as u32); }
+            const FALLBACK: [[u8; 3]; 6] = [[0x00,0xc2,0xc2],[0xc8,0xe6,0x00],[0xff,0x1f,0x6f],[0x7c,0x5c,0xff],[0xff,0x4d,0x00],[0x3d,0x8e,0xff]];
+            FALLBACK[h as usize % FALLBACK.len()]
+        });
+    ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
 }
 pub fn portrait(
     store: &Store,

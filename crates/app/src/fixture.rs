@@ -15,6 +15,11 @@ use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
 use tt_core::pages::trends::{trends_page, History, TrendsPage};
+use tt_core::pages::wackchatter::{
+    BucketUnit, WackBucket, WackBuckets, WackCastActivity, WackCharacter, WackChatterLibrary,
+    WackChatterRange, WackFeature, WackFeatureDay, WackHabits, WackLibraryState, WackModelRow,
+    WackOutcomes, WackWhen,
+};
 use tt_core::pages::wackcode::{WackCodeCall, WackCodeChat, WackCodeDay, WackCodePage, WackCodeProject, WackCodeShare};
 use tt_core::pages::{peak_day, project_names, CardDay, ProjectPaint};
 use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
@@ -1479,4 +1484,239 @@ pub fn wackcode_calls_for(c: &WackCodeChat) -> Vec<WackCodeCall> {
         });
     }
     out
+}
+
+
+// ---------------------------------------------------------------------------
+// WackChatter
+
+/// The dev database and current WackChatter library, for `live-wackchatter`.
+pub fn live_wackchatter(range: Range) -> Option<(WackChatterLibrary, WackChatterRange)> {
+    let home = dirs::home_dir()?;
+    let lib = tt_core::pages::wackchatter::wackchatter_library(&home).ok()?;
+    let store = live_store()?;
+    let page = tt_core::pages::wackchatter::wackchatter_range(&store, &home, range).ok()?;
+    Some((lib, page))
+}
+
+const WC_CHARS: [(&str, u32, usize); 24] = [
+    ("Seraphine Vale", 0xe0566f, 420), ("Captain Ito", 0x3d8eff, 380), ("Mara Quill", 0xc9a45c, 210),
+    ("The Archivist", 0x8a6cff, 300), ("Nyx", 0x45c7bd, 220), ("Bram Holloway", 0xd9894a, 410),
+    ("Juniper", 0x7fcf6a, 160), ("Ezra Kade", 0xa9b4c8, 120), ("Lady Ashgrove", 0xc75fb8, 340),
+    ("Pip", 0xf2c94c, 270), ("Dr. Okonkwo", 0x4fb3a1, 90), ("Wren", 0x9fb4ff, 60),
+    ("Old Tom", 0xa08a6e, 420), ("Vesper", 0xff7aa8, 40), ("Corvin Black", 0x7d8aa0, 360),
+    ("Saoirse", 0x5fd08a, 200), ("Hollis", 0xe3b07a, 390), ("Kestrel", 0x7aa6c2, 150),
+    ("Madame Lune", 0xb48cff, 240), ("Tamsin Rook", 0xd96a8f, 80), ("Ilya", 0x8fc0e8, 320),
+    ("Fen", 0x9bc46b, 130), ("Oriel", 0xe6c46e, 25), ("Grey Warden", 0x9a9a9a, 420),
+];
+
+const WC_FEATURES: [(&str, f64); 9] = [
+    ("chat", 1.0), ("summary", 0.09), ("memory", 0.06), ("recap", 0.03), ("arena", 0.04),
+    ("impersonate", 0.015), ("cocreator", 0.02), ("persona", 0.01), ("groupDirector", 0.012),
+];
+
+/// A deterministic WackChatter library and range in the mockup's shape:
+/// 24 characters, a year of months and days, and all known features.
+pub fn wackchatter() -> (WackChatterLibrary, WackChatterRange) {
+    let mut rng = Lcg(5150);
+    let ids: Vec<String> = WC_CHARS.iter().map(|(name, _, _)| format!("{name}.png")).collect();
+    let characters: Vec<WackCharacter> = WC_CHARS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, color, _span))| WackCharacter {
+            id: ids[i].clone(),
+            name: (*name).to_string(),
+            color: *color,
+            first_chat: Some(1_790_000_000_000 + i as i64 * 86_400_000 * 3),
+            total_replies: (3200 - i as i64 * 90).max(10),
+            has_portrait: false,
+            portrait_version: 0,
+        })
+        .collect();
+    let top_character = Some(ids[0].clone());
+    let habits = WackHabits {
+        user_messages: 12_480,
+        replies: 12_460,
+        swipes: 15_230,
+        avg_user_chars: 182.0,
+        avg_reply_chars: 1240.0,
+        longest_reply_chars: 9812,
+        rerolls: 2770,
+        rerolled_replies: 2866,
+        reasoning_swipes: 4721,
+        branched_chats: 47,
+        deleted_chats: 12,
+        co_creator_sessions: 9,
+        longest_chat_messages: 1204,
+    };
+    let lib = WackChatterLibrary {
+        state: WackLibraryState::Ready,
+        id: "fixture-library".into(),
+        name: "main library".into(),
+        since: Some(1_790_000_000_000),
+        characters,
+        top_character,
+        habits,
+        has_messages: true,
+    };
+
+    let days_n = 420usize;
+    let mut days = Vec::with_capacity(days_n);
+    let mut features: Vec<WackFeature> = WC_FEATURES
+        .iter()
+        .map(|(name, _)| WackFeature { name: (*name).to_string(), tokens: 0, estimated: 0, calls: 0 })
+        .collect();
+    let mut quiet_runs = 0usize;
+    for d in 0..days_n {
+        let date = fixture_date(days_n - 1 - d);
+        if (140..=146).contains(&d) {
+            days.push(WackFeatureDay { date, tokens: 0, estimated: 0, by_feature: vec![0; features.len()] });
+            continue;
+        }
+        if rng.next() < if d % 7 == 0 || d % 7 == 6 { 0.12 } else { 0.16 } {
+            quiet_runs += 1;
+            if quiet_runs < 2 {
+                days.push(WackFeatureDay { date, tokens: 0, estimated: 0, by_feature: vec![0; features.len()] });
+                continue;
+            }
+        }
+        quiet_runs = 0;
+        let growth = 0.55 + 0.45 * d as f64 / (days_n - 1) as f64;
+        let total = ((0.8e6 + rng.next() * rng.next() * 7.5e6) * growth) as i64;
+        let mut by = Vec::with_capacity(features.len());
+        let mut others = 0i64;
+        for (i, (_, share)) in WC_FEATURES.iter().enumerate() {
+            let burst = if *share < 0.05 { 0.6 + rng.next() * 2.6 } else { 0.7 + rng.next() * 0.6 };
+            let v = if i == 0 { 0 } else { (total as f64 * share * burst) as i64 };
+            if i > 0 {
+                others += v;
+            }
+            by.push(v);
+        }
+        by[0] = (total - others).max(0);
+        let day_total: i64 = by.iter().sum();
+        for (i, f) in features.iter_mut().enumerate() {
+            f.tokens += by[i];
+            f.calls += (by[i] / 9000).max(if by[i] > 0 { 1 } else { 0 });
+        }
+        days.push(WackFeatureDay {
+            date,
+            tokens: day_total,
+            estimated: if d < 95 { day_total / 25 } else { day_total / 200 },
+            by_feature: by,
+        });
+    }
+    let estimated: i64 = days.iter().map(|d| d.estimated).sum();
+    let tokens: i64 = features.iter().map(|f| f.tokens).sum();
+    let generations: i64 = features.iter().map(|f| f.calls).sum();
+    let cost = Some(tokens as f64 / 1_000_000.0 * 0.94);
+
+    let cast: Vec<WackCastActivity> = WC_CHARS
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let mut spark = [0i64; 12];
+            for slot in &mut spark {
+                *slot = ((3200 - i as i64 * 90).max(10) / 12 + (rng.next() * 120.0) as i64).max(0);
+            }
+            WackCastActivity {
+                character_id: ids[i].clone(),
+                replies: (3200 - i as i64 * 90).max(10),
+                chats: (24 - i as i64 / 3).max(1),
+                spark,
+            }
+        })
+        .collect();
+
+    type BucketDef = (&'static str, &'static str, i64, bool, bool, Option<i64>);
+    let bucket_defs: [BucketDef; 14] = [
+        ("2025-11-01", "2025-11-30", 12_400, false, false, None),
+        ("2025-12-01", "2025-12-31", 14_100, false, false, None),
+        ("2026-01-01", "2026-01-31", 17_800, false, false, None),
+        ("2026-02-01", "2026-02-28", 16_200, false, false, None),
+        ("2026-03-01", "2026-03-31", 18_900, false, false, None),
+        ("2026-04-01", "2026-04-30", 19_400, false, false, None),
+        ("2026-05-01", "2026-05-31", 21_800, false, false, None),
+        ("2026-06-01", "2026-06-30", 23_100, false, false, None),
+        ("2026-07-01", "2026-07-31", 25_500, false, false, None),
+        ("2026-08-01", "2026-08-31", 24_900, false, false, None),
+        ("2026-09-01", "2026-09-30", 28_700, false, false, None),
+        ("2026-10-01", "2026-10-31", 27_300, false, false, None),
+        ("2026-11-01", "2026-11-30", 31_200, false, false, None),
+        ("2026-12-01", "2026-12-17", 18_600, true, true, Some(32_200)),
+    ];
+    let items: Vec<WackBucket> = bucket_defs
+        .iter()
+        .enumerate()
+        .map(|(i, (start, end, messages, partial, current, pace))| {
+            let top = vec![
+                (ids[i % ids.len()].clone(), messages / 2),
+                (ids[(i + 3) % ids.len()].clone(), messages / 4),
+                (ids[(i + 7) % ids.len()].clone(), messages / 8),
+            ];
+            WackBucket {
+                start: (*start).into(),
+                end: (*end).into(),
+                messages: *messages,
+                top,
+                partial: *partial,
+                current: *current,
+                pace: *pace,
+            }
+        })
+        .collect();
+    let buckets = WackBuckets { unit: BucketUnit::Month, items, best: Some(12) };
+
+    let models = vec![
+        WackModelRow { model: "claude-sonnet-5.5".into(), swipes: 6400, kept: 5248, timed_swipes: 6000, total_ms: 17_400_000.0, timed_tokens: 384_000 },
+        WackModelRow { model: "deepseek-v4-pro".into(), swipes: 3100, kept: 2294, timed_swipes: 3000, total_ms: 12_300_000.0, timed_tokens: 126_300 },
+        WackModelRow { model: "kimi-k3.1-pro".into(), swipes: 2800, kept: 1932, timed_swipes: 2600, total_ms: 9_360_000.0, timed_tokens: 121_900 },
+        WackModelRow { model: "gemini-4-argon".into(), swipes: 1700, kept: 1207, timed_swipes: 1600, total_ms: 3_840_000.0, timed_tokens: 115_200 },
+        WackModelRow { model: "claude-opus-5.5".into(), swipes: 1000, kept: 880, timed_swipes: 950, total_ms: 4_940_000.0, timed_tokens: 37_050 },
+        WackModelRow { model: "grok-4.7".into(), swipes: 700, kept: 406, timed_swipes: 650, total_ms: 2_015_000.0, timed_tokens: 41_600 },
+    ];
+    let swipes: i64 = models.iter().map(|m| m.swipes).sum();
+    let when_hp = [5.0, 3.0, 1.5, 0.6, 0.2, 0.1, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.3, 1.4, 1.6, 2.0, 2.6, 3.4, 4.6, 6.0, 7.5, 8.6, 8.0];
+    let hsum: f64 = when_hp.iter().sum();
+    let dated = 28_000.0;
+    let hours: [i64; 24] = std::array::from_fn(|h| (dated * when_hp[h] / hsum).round() as i64);
+    let weekdays = [2400, 3900, 3100, 5200, 4300, 6100, 3000];
+    let night: i64 = (0..6).chain(22..24).map(|h| hours[h]).sum();
+    let when = WackWhen {
+        hours,
+        weekdays,
+        peak_hour: Some(22),
+        best_weekday: Some(3),
+        night_share: night as f64 / dated,
+        current_streak: 12,
+        longest_streak: 47,
+        active_days: 320,
+        range_days: 420,
+        busiest_day: Some((fixture_date(9), 812)),
+        dated_messages: dated as i64,
+    };
+    let page = WackChatterRange {
+        range: Range::All,
+        library_id: "fixture-library".into(),
+        has_messages: true,
+        has_usage: true,
+        tokens,
+        estimated_tokens: estimated,
+        generations,
+        cost_usd: cost,
+        messages: 24_940,
+        user_messages: 12_480,
+        replies: 12_460,
+        swipes,
+        chats: 52,
+        groups: 3,
+        cast,
+        buckets,
+        features,
+        days,
+        outcomes: WackOutcomes { completed: (generations as f64 * 0.971) as i64, cancelled: (generations as f64 * 0.021) as i64, failed: (generations as f64 * 0.008) as i64 },
+        models,
+        when,
+    };
+    (lib, page)
 }

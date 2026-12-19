@@ -17,6 +17,9 @@ use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 use tt_core::pages::project_card::{project_card, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectsPage};
 use tt_core::pages::trends::{trends_page, TrendsPage};
+use tt_core::pages::wackchatter::{
+    wackchatter_library, wackchatter_range, WackChatterLibrary, WackChatterRange, WackLibraryState,
+};
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, WackCodePage};
 use tt_core::store::Store;
 
@@ -98,6 +101,8 @@ pub const MODEL_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::
 pub const TREND_RANGES: [Range; 4] = [Range::D30, Range::D90, Range::Y1, Range::All];
 /// The windows WackCode's ledger page offers.
 pub const WACKCODE_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
+/// The windows WackChatter offers.
+pub const WACKCHATTER_RANGES: [Range; 4] = [Range::D7, Range::D30, Range::D90, Range::All];
 
 /// What the share-over-time ridgeline shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -222,6 +227,64 @@ impl WackCodeUi {
         self.calls.clear();
         self.timeline_queries.clear();
     }
+}
+
+type PortraitBatch = (
+    String,
+    Vec<(String, u64)>,
+    Vec<(String, u64, u32, u32, Vec<u8>)>,
+);
+
+/// WackChatter: the current library snapshot (when the library's source
+/// stamp moves) and the selected range snapshot (when the range or stored
+/// usage changes). Hover, focus, show-all and portrait choices are local.
+#[derive(Default)]
+pub struct WackChatterUi {
+    pub range: Range,
+    pub library: Option<Arc<WackChatterLibrary>>,
+    pub range_snap: Option<Arc<WackChatterRange>>,
+    /// The source stamp the visible library snapshot came from.
+    pub library_stamp: u64,
+    pub error: Option<String>,
+    pub focus: Option<String>,
+    pub hover_day: Option<usize>,
+    pub hover_bucket: Option<usize>,
+    pub hover_hour: Option<u8>,
+    pub all_cast: bool,
+    pub notice: Option<String>,
+    pub open_seq: u64,
+    pub portraits: HashMap<(String, String, u64), rune::Pixels>,
+    library_query: Latest<(u64, Result<WackChatterLibrary, String>)>,
+    range_query: Latest<(Range, u64, Result<WackChatterRange, String>)>,
+    portrait_query: Latest<PortraitBatch>,
+    portrait_key: Option<(String, Vec<(String, u64)>)>,
+}
+
+impl WackChatterUi {
+    pub fn set_range(&mut self, range: Range) {
+        if self.range == range {
+            return;
+        }
+        self.range = range;
+        self.hover_day = None;
+        self.hover_bucket = None;
+        self.hover_hour = None;
+    }
+}
+
+fn visible_portrait_keys(s: &State) -> Vec<(String, u64)> {
+    let Some(lib) = s.wackchatter.library.as_deref() else { return Vec::new() };
+    let Some(range) = s.wackchatter.range_snap.as_deref() else { return Vec::new() };
+    let take = if s.wackchatter.all_cast { usize::MAX } else { 17 };
+    let mut out = Vec::new();
+    for c in range.cast.iter().take(take) {
+        if let Some(ch) = lib.characters.iter().find(|x| x.id == c.character_id)
+            && ch.has_portrait
+        {
+            out.push((ch.id.clone(), ch.portrait_version));
+        }
+    }
+    out
 }
 
 /// Which quiet comparison fills the side panel.
@@ -732,6 +795,7 @@ pub struct State {
     pub activity: ActivityUi,
     pub compare: CompareUi,
     pub wackcode: WackCodeUi,
+    pub wackchatter: WackChatterUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -764,6 +828,7 @@ impl State {
             activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
             compare: CompareUi::default(),
             wackcode: WackCodeUi { range: Range::All, ..WackCodeUi::default() },
+            wackchatter: WackChatterUi { range: Range::All, ..WackChatterUi::default() },
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -827,7 +892,10 @@ impl State {
                 .as_deref()
                 .map(crate::pages::wackcode::figures)
                 .unwrap_or_default(),
-            Place::Page(_) => Vec::new(),
+            Place::Page(Page::WackChatter) => match (self.wackchatter.library.as_deref(), self.wackchatter.range_snap.as_deref()) {
+                (Some(lib), Some(range)) => crate::pages::wackchatter::figures(lib, range),
+                _ => Vec::new(),
+            },
         }
     }
 
@@ -854,7 +922,9 @@ impl State {
                 .as_ref()
                 .is_some_and(|p| p.matchup.is_some()),
             Place::Page(Page::WackCode) => self.wackcode.page.is_some(),
-            Place::Page(_) => false,
+            Place::Page(Page::WackChatter) => self.wackchatter.library.as_ref().is_some_and(|l| {
+                l.state != WackLibraryState::Ready || self.wackchatter.range_snap.is_some()
+            }),
         }
     }
 
@@ -1037,13 +1107,8 @@ impl State {
     /// recorded, a card goes back to its list. Whether it went anywhere.
     pub fn back(&mut self, tx: &mut Tx) -> bool {
         let Some(visit) = self.history.pop() else {
-            return match self.place() {
-                Place::Page(_) => false,
-                _ => {
-                    self.back_to_list(self.page, tx);
-                    true
-                }
-            };
+            self.back_to_list(self.page, tx);
+            return true;
         };
         self.leave();
         match visit.place {
@@ -1443,6 +1508,96 @@ pub fn land_project_card(s: &mut State, (project, range, result): (String, Range
     shown
 }
 
+/// Take in the current-library snapshot. A new library identity clears the
+/// old range view; a refresh of the same library keeps it until the range
+/// refresh lands.
+pub fn land_wackchatter_library(
+    s: &mut State,
+    stamp: u64,
+    result: Result<WackChatterLibrary, String>,
+) -> bool {
+    let w = &mut s.wackchatter;
+    match result {
+        Ok(lib) => {
+            if w.library_stamp == stamp && w.library.as_deref() == Some(&lib) {
+                return false;
+            }
+            let new_id = lib.id.clone();
+            let old_id = w.library.as_ref().map(|l| l.id.clone());
+            if old_id.as_deref() != Some(new_id.as_str()) {
+                w.range_snap = None;
+                w.focus = None;
+                w.hover_day = None;
+                w.hover_bucket = None;
+                w.hover_hour = None;
+                w.all_cast = false;
+                w.portraits.clear();
+                w.portrait_key = None;
+            }
+            if lib.state != WackLibraryState::Ready {
+                w.range_snap = None;
+            }
+            w.library_stamp = stamp;
+            w.library = Some(Arc::new(lib));
+            w.error = None;
+            true
+        }
+        Err(e) => {
+            if w.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            w.error = Some(e);
+            true
+        }
+    }
+}
+
+/// Take in a range snapshot. Results for an older library or range are
+/// ignored; an identical snapshot keeps its Arc and the old view.
+pub fn land_wackchatter_range(
+    s: &mut State,
+    range: Range,
+    stamp: u64,
+    result: Result<WackChatterRange, String>,
+) -> bool {
+    let w = &mut s.wackchatter;
+    if w.library_stamp != stamp || w.range != range {
+        return false;
+    }
+    if let Ok(snap) = &result
+        && let Some(lib) = w.library.as_deref()
+        && lib.state == WackLibraryState::Ready
+        && lib.id != snap.library_id
+    {
+        return false;
+    }
+    match result {
+        Ok(snap) => {
+            let previous = w.range_snap.as_deref();
+            if previous == Some(&snap) {
+                return false;
+            }
+            let range_changed = previous.is_none_or(|p| p.range != snap.range);
+            if range_changed {
+                w.hover_day = None;
+                w.hover_bucket = None;
+                w.hover_hour = None;
+            }
+            w.focus = w.focus.take().filter(|f| snap.features.iter().any(|x| &x.name == f));
+            w.range_snap = Some(Arc::new(snap));
+            w.error = None;
+            true
+        }
+        Err(e) => {
+            if w.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            w.error = Some(e);
+            true
+        }
+    }
+}
+
 /// Take in a snapshot (or a failure) from the overview query. Returns whether
 /// anything visible changed. An identical snapshot leaves the old one in place
 /// (the same `Arc`), so nothing re-renders, and hover survives any refresh
@@ -1535,6 +1690,18 @@ fn poll_wackcode_calls(s: &mut State, store: &Arc<Store>, generation: u64) -> bo
 /// re-read the same files changes nothing and draws nothing.
 pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+
+    if let Some((seq, result)) = s
+        .shared
+        .open_result
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        && seq == s.wackchatter.open_seq
+    {
+        s.wackchatter.notice = result.err();
+        changed = true;
+    }
 
     // Figures counting: a frame at a time until they land, then nothing
     // more, so the window rests again. Under Reduce Motion they show their
@@ -1664,6 +1831,47 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             if answers {
                 tx.animated();
             }
+        }
+    }
+    if let Some((stamp, result)) = s.wackchatter.library_query.take() {
+        let shown = s.place() == Place::Page(Page::WackChatter);
+        let had_range = s.wackchatter.range_snap.is_some();
+        let from = if shown && had_range { Some(s.figures()) } else { None };
+        if land_wackchatter_library(s, stamp, result) {
+            changed = true;
+            if shown && s.wackchatter.range_snap.is_some() && had_range {
+                settle_count(s, true, false, false, from);
+            }
+        }
+    }
+    if let Some((range, stamp, result)) = s.wackchatter.range_query.take() {
+        let current_stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
+        if range == s.wackchatter.range && stamp == current_stamp {
+            let shown = s.place() == Place::Page(Page::WackChatter);
+            let first = s.wackchatter.range_snap.is_none();
+            let answers = s.wackchatter.range_snap.as_ref().is_some_and(|p| p.range != range);
+            let from = if shown && !first { Some(s.figures()) } else { None };
+            if land_wackchatter_range(s, range, stamp, result) {
+                changed = true;
+                settle_count(s, shown, first, answers, from);
+                if answers {
+                    tx.animated();
+                }
+            }
+        }
+    }
+    if let Some((lib_id, requested, images)) = s.wackchatter.portrait_query.take() {
+        let current = s.wackchatter.library.as_ref().map(|l| l.id.clone());
+        if current.as_deref() == Some(lib_id.as_str()) {
+            if !images.is_empty() {
+                for (id, ver, w, h, rgba) in images {
+                    s.wackchatter
+                        .portraits
+                        .insert((lib_id.clone(), id, ver), rune::Pixels::from_rgba(w, h, rgba));
+                }
+                changed = true;
+            }
+            let _ = requested;
         }
     }
     if let Some((a, b, range, spend, result)) = s.compare.query.take() {
@@ -1843,7 +2051,50 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 &(s.wackcode.range, generation),
                 move |(range, _)| wackcode_page(&store, range).map_err(|e| e.to_string()),
             ),
-            Place::Page(_) => {}
+            Place::Page(Page::WackChatter) => {
+                let stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
+                let home = crate::service::home();
+                s.wackchatter.library_query.request_if_changed(&stamp, move |stamp| {
+                    let result = wackchatter_library(&home).map_err(|e| e.to_string());
+                    (stamp, result)
+                });
+                if s.wackchatter.library_stamp == stamp
+                    && s.wackchatter.library.as_ref().is_some_and(|l| l.state == WackLibraryState::Ready)
+                {
+                    let home = crate::service::home();
+                    let range = s.wackchatter.range;
+                    s.wackchatter.range_query.request_if_changed(
+                        &(range, generation, stamp),
+                        move |(range, _, stamp)| {
+                            let result = wackchatter_range(&store, &home, range).map_err(|e| e.to_string());
+                            (range, stamp, result)
+                        },
+                    );
+                }
+                if let Some(lib) = s.wackchatter.library.clone() {
+                    let missing: Vec<(String, u64)> = visible_portrait_keys(s)
+                        .into_iter()
+                        .filter(|(id, ver)| !s.wackchatter.portraits.contains_key(&(lib.id.clone(), id.clone(), *ver)))
+                        .collect();
+                    let key = (lib.id.clone(), missing.clone());
+                    if !missing.is_empty() && s.wackchatter.portrait_key.as_ref() != Some(&key) {
+                        s.wackchatter.portrait_key = Some(key.clone());
+                        let home = crate::service::home();
+                        s.wackchatter.portrait_query.request_if_changed(&key, move |(id, missing)| {
+                            let root = tt_core::wackchatter::current_library_path(&home);
+                            let mut out = Vec::new();
+                            if let Some(root) = root {
+                                for (cid, ver) in &missing {
+                                    if let Ok((w, h, rgba)) = tt_core::wackchatter::portrait_rgba(&root, cid, 360, 540) {
+                                        out.push((cid.clone(), *ver, w, h, rgba));
+                                    }
+                                }
+                            }
+                            (id, missing, out)
+                        });
+                    }
+                }
+            }
         }
         if s.place() == Place::Page(Page::WackCode) {
             changed |= poll_wackcode_calls(s, &timeline_store, generation);

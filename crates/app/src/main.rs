@@ -14,7 +14,7 @@ mod widgets;
 
 use std::sync::Arc;
 
-use rune::{AppSpec, Cx, El, ScrollSpec, col, text};
+use rune::{AppSpec, Cx, El, ScrollSpec, col};
 use tt_core::pages::overview::Range;
 
 use crate::service::{Options, Shared};
@@ -73,7 +73,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Activity) => pages::activity::view(s, cx),
         Place::Page(Page::Compare) => pages::compare::view(s, cx),
         Place::Page(Page::WackCode) => pages::wackcode::view(s, cx),
-        Place::Page(other) => unbuilt(other),
+        Place::Page(Page::WackChatter) => pages::wackchatter::view(s, cx),
     };
     // Each view scrolls on its own, keyed apart, so a card opens at its top
     // and the list keeps its place underneath.
@@ -134,14 +134,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Sections not rebuilt yet: an empty void page.
-fn unbuilt(page: Page) -> El {
-    col()
-        .w_full()
-        .px(theme::GUTTER)
-        .pt(60.0)
-        .child(text(format!("{} · not rebuilt yet", page.label())).font(theme::BODY).color(theme::dim()))
-}
-
 type Scene = (&'static str, fn(&mut State));
 
 /// Scenes show a finished sync at a fixed time, like a running app.
@@ -345,6 +337,56 @@ const SCENES: &[Scene] = &[
         s.wackcode.range = Range::All;
         s.wackcode.page = fixture::live_wackcode(Range::All).map(Arc::new);
     }),
+    ("wackchatter", |s| wackchatter_scene(s)),
+    ("wackchatter-focus", |s| {
+        wackchatter_scene(s);
+        s.wackchatter.focus = Some("summary".into());
+    }),
+    ("wackchatter-hover", |s| {
+        wackchatter_scene(s);
+        s.wackchatter.hover_bucket = Some(12);
+    }),
+    ("wackchatter-hour", |s| {
+        wackchatter_scene(s);
+        s.wackchatter.hover_hour = Some(22);
+    }),
+    ("wackchatter-all", |s| {
+        wackchatter_scene(s);
+        s.wackchatter.all_cast = true;
+    }),
+    ("wackchatter-portraits", |s| {
+        wackchatter_scene(s);
+        if let Some(lib) = s.wackchatter.library.clone() {
+            for ch in lib.characters.iter().take(9) {
+                let (r, g, b) = (((ch.color >> 16) & 255) as u8, ((ch.color >> 8) & 255) as u8, (ch.color & 255) as u8);
+                let mut rgba = Vec::with_capacity(120 * 180 * 4);
+                for y in 0..180u32 {
+                    for x in 0..120u32 {
+                        let t = (x as f32 / 120.0 * 0.5 + y as f32 / 180.0 * 0.5).clamp(0.0, 1.0);
+                        rgba.extend_from_slice(&[
+                            (r as f32 * (0.45 + 0.55 * t)) as u8,
+                            (g as f32 * (0.45 + 0.55 * t)) as u8,
+                            (b as f32 * (0.45 + 0.55 * t)) as u8,
+                            255,
+                        ]);
+                    }
+                }
+                s.wackchatter.portraits.insert(
+                    (lib.id.clone(), ch.id.clone(), ch.portrait_version),
+                    rune::Pixels::from_rgba(120, 180, rgba),
+                );
+            }
+        }
+    }),
+    ("live-wackchatter", |s| {
+        synced(s);
+        s.page = Page::WackChatter;
+        s.wackchatter.range = Range::All;
+        if let Some((lib, page)) = fixture::live_wackchatter(Range::All) {
+            s.wackchatter.library = Some(Arc::new(lib));
+            s.wackchatter.range_snap = Some(Arc::new(page));
+        }
+    }),
     ("compare", |s| {
         synced(s);
         s.page = Page::Compare;
@@ -428,6 +470,16 @@ fn activity_scene(s: &mut State, window: Range) {
     s.activity.page = Some(Arc::new(fixture::activity()));
 }
 
+fn wackchatter_scene(s: &mut State) {
+    synced(s);
+    s.page = Page::WackChatter;
+    s.wackchatter.range = Range::All;
+    let (lib, page) = fixture::wackchatter();
+    s.wackchatter.library = Some(Arc::new(lib));
+    s.wackchatter.range_snap = Some(Arc::new(page));
+    s.wackchatter.library_stamp = 1;
+}
+
 fn wackcode_scene(s: &mut State, focus: Option<&str>, open_first: bool) {
     synced(s);
     s.page = Page::WackCode;
@@ -496,6 +548,7 @@ fn card_scene(s: &mut State, range: Range, layers: bool, hover: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::Command;
     use rune::{Env, Runtime};
 
     fn runtime() -> Runtime<State> {
@@ -1961,6 +2014,82 @@ mod tests {
         assert!(rt.state.wackcode.is_open("session-w"));
         assert!(!rt.state.wackcode.calls.contains_key("session-w"));
         settle_query(&mut rt, &|st| st.wackcode.calls.contains_key("session-w"));
+    }
+
+    fn wackchatter_runtime() -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::WackChatter;
+        s.wackchatter.range = Range::All;
+        let (lib, page) = fixture::wackchatter();
+        s.wackchatter.library = Some(Arc::new(lib));
+        s.wackchatter.range_snap = Some(Arc::new(page));
+        s.wackchatter.library_stamp = 1;
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1240.0, 2200.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn wackchatter_actions_show_all_and_focus_stay_local() {
+        let mut rt = wackchatter_runtime();
+        assert!(rt.find("wackchatter/cast").is_some());
+        assert!(rt.find("wackchatter/features").is_some());
+        click(&mut rt, "wackchatter/open");
+        assert!(matches!(
+            rt.state.shared.queued().last(),
+            Some(Command::OpenWackChatter { library }) if library == "fixture-library"
+        ));
+        let seq = rt.state.wackchatter.open_seq;
+        *rt.state.shared.open_result.lock().unwrap() = Some((seq, Err("Start WackChatter with this library to open it.".into())));
+        let mut tx = rune::Tx::at(0.0);
+        state::poll(&mut rt.state, 0.0, &mut tx);
+        assert_eq!(rt.state.wackchatter.notice.as_deref(), Some("Start WackChatter with this library to open it."));
+
+        rt.update(|s, _| s.wackchatter.notice = None);
+        click_in_view(&mut rt, "wackchatter/show-all");
+        assert!(rt.state.wackchatter.all_cast);
+        assert!(rt.find("wackchatter/card/Oriel.png").is_some(), "the eighteenth character appears");
+        click_in_view(&mut rt, "wackchatter/show-all");
+        assert!(!rt.state.wackchatter.all_cast);
+
+        click(&mut rt, "wackchatter/legend/summary");
+        assert_eq!(rt.state.wackchatter.focus.as_deref(), Some("summary"));
+        click(&mut rt, "wackchatter/legend/summary");
+        assert_eq!(rt.state.wackchatter.focus, None);
+    }
+
+    #[test]
+    fn wackchatter_landing_clears_stale_focus_and_hover_and_ignores_old_stamps() {
+        let mut rt = wackchatter_runtime();
+        rt.update(|s, _| {
+            s.wackchatter.range = Range::D30;
+            s.wackchatter.focus = Some("summary".into());
+            s.wackchatter.hover_bucket = Some(2);
+        });
+        let mut next = (**rt.state.wackchatter.range_snap.as_ref().unwrap()).clone();
+        next.range = Range::D30;
+        next.features.retain(|f| f.name != "summary");
+        let changed = state::land_wackchatter_range(&mut rt.state, Range::D30, 1, Ok(next.clone()));
+        assert!(changed);
+        assert_eq!(rt.state.wackchatter.focus, None, "a feature not in the new range clears");
+        assert_eq!(rt.state.wackchatter.hover_bucket, None);
+        assert!(!state::land_wackchatter_range(&mut rt.state, Range::D30, 99, Ok(next)), "an old stamp is ignored");
+    }
+
+    #[test]
+    fn wackchatter_missing_library_is_an_explicit_state_not_an_empty_page() {
+        let mut rt = wackchatter_runtime();
+        let missing = tt_core::pages::wackchatter::wackchatter_library(std::path::Path::new("/nonexistent-home"))
+            .unwrap();
+        rt.update(|s, _| {
+            s.wackchatter.library = Some(Arc::new(missing));
+            s.wackchatter.range_snap = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.state.wackchatter.library.as_ref().unwrap().state == tt_core::pages::wackchatter::WackLibraryState::Missing);
+        assert!(rt.find("wackchatter").is_some());
+        assert!(rt.find("wackchatter/stats").is_none());
     }
 
 }

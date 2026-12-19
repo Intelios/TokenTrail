@@ -37,20 +37,11 @@ const HOUSEKEEPING: [&str; 6] = [
     "step_summary",
 ];
 
-/// The event row with its raw model and hidden-model check. Querying `event`
-/// directly joins only the dictionaries a read needs; the `usage_event` view
-/// would join ten per row for every aggregate.
-const EVENT: &str = "event u LEFT JOIN dict_model jm ON jm.id = u.model_ref";
-const MODEL_ALIAS: &str =
-    "LEFT JOIN model_alias a ON a.alias = jm.text AND u.ts >= a.from_ts AND u.ts < a.until_ts";
-const HIDDEN: &str = "(COALESCE(jm.text,'unknown') NOT IN (SELECT name FROM hidden_model)
-    AND (jm.text NOT IN (
-            SELECT x.alias FROM model_alias x JOIN hidden_model h ON h.name = x.canonical
-        )
-        OR NOT EXISTS (
-            SELECT 1 FROM model_alias x JOIN hidden_model h ON h.name = x.canonical
-            WHERE x.alias = jm.text AND u.ts >= x.from_ts AND u.ts < x.until_ts
-        )))";
+/// Shared direct-event reads (the `usage_event` view joins ten dictionaries
+/// per row; WackCode and WackChatter need only the model and its aliases).
+const EVENT: &str = super::EVENT_ROW;
+const MODEL_ALIAS: &str = super::EVENT_MODEL_ALIAS;
+const HIDDEN: &str = super::EVENT_NOT_HIDDEN;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WackCodeShare {
