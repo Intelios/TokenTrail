@@ -1,6 +1,8 @@
 //! TokenTrail 2: every AI token you burn while coding, in one native window.
 
 #![forbid(unsafe_code)]
+// A release build on Windows is a window, with no console behind it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod fixture;
 mod format;
@@ -34,7 +36,28 @@ static FONTS: &[&[u8]] = &[
 const HEADLESS_FLAGS: &[&str] =
     &["--snap", "--tree", "--script", "--list-scenes", "--strip", "--video", "--trace", "--html", "--list-windows"];
 
+/// Run as the installer or the uninstaller, do that and exit; return at once on
+/// an ordinary launch. No data folder is named, so uninstalling can never delete
+/// the history: for most of it this database is the only copy.
+#[cfg(windows)]
+fn install_if_asked() {
+    use rune_update::win_install::{ProductSpec, run_if_asked_with_product};
+    run_if_asked_with_product(
+        || {
+            let spec = ProductSpec::new("TokenTrail", "com.tokentrail.app", "tokentrail.exe", env!("CARGO_PKG_VERSION"))
+                .with_publisher("Intelios")
+                .with_homepage("https://github.com/Intelios/TokenTrail")
+                // It defaults to `tokentrail://`, which the app doesn't open yet.
+                .with_scheme("");
+            Some(spec)
+        },
+        || None,
+    );
+}
+
 fn main() {
+    #[cfg(windows)]
+    install_if_asked();
     rune::prewarm_gpu();
     let args: Vec<String> = std::env::args().collect();
     let headless = args.iter().any(|a| HEADLESS_FLAGS.contains(&a.as_str()));

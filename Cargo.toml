@@ -11,6 +11,7 @@ license = "MIT"
 tokentrail-core = { path = "crates/core" }
 # Rune is pre-release: pin one `dev` rev and bump it deliberately (see AGENTS.md).
 rune = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a" }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

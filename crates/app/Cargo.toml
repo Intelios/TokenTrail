@@ -12,6 +12,25 @@ rune.workspace = true
 jiff = "0.2"
 dirs = "6"
 
+# The Windows installer is the app's own exe with the files packed behind it:
+# `main` unpacks them when it is run as setup (`rune bundle --format win-setup`).
+[target.'cfg(windows)'.dependencies]
+rune-update = { workspace = true, features = ["win-install"] }
+
+# `build.rs` gives the Windows exe its icon, version and manifest.
+[target.'cfg(windows)'.build-dependencies]
+rune-update = { workspace = true, features = ["win-resources"] }
+
 [dev-dependencies]
 # `Tx::at`, to call `poll` at a chosen clock in tests.
 rune = { workspace = true, features = ["test-support"] }
+
+# `rune bundle` (see AGENTS.md). Each system's icon and formats are passed on the
+# command line by `.github/workflows/build.yml`; these are the Mac's.
+[package.metadata.rune.bundle]
+name = "TokenTrail"
+id = "com.tokentrail.app"
+icon = "assets/icons/icon.icns"
+category = "public.app-category.developer-tools"
+copyright = "© Intelios. MIT licensed."
+publisher = "CN=Intelios"

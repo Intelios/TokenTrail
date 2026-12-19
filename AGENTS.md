@@ -65,7 +65,16 @@ cargo run -p tokentrail -- --snap /tmp/overview.png --scene overview --settle --
 cargo run -p tokentrail -- --snap /tmp/live.png --scene live --settle   # real data, read-only
 ```
 
-`rust-toolchain.toml` pins the toolchain to Rune's (`1.99.1`); bump both together. Rune is pre-release and pinned to one `dev` rev in the workspace `Cargo.toml` . To bump: read `git show <rev>:Cargo.toml` upstream, update the line, `cargo update -p rune`, build, run every test and re-check the headless snapshots.
+Installers come from Rune's bundler (`[package.metadata.rune.bundle]` in `crates/app/Cargo.toml`), installed from the pinned rev:
+
+```bash
+cargo install --locked --git https://github.com/anomalyco/rune --rev <pinned rev> rune-cli
+rune bundle -p tokentrail --format app   # target/bundle/TokenTrail.app, ad-hoc signed
+```
+
+`.github/workflows/build.yml` makes the `.dmg` and the Windows `-setup.exe` for a release whose notes contain `<!-- build -->`, versioned from its tag; run by hand with no tag it is a trial build that touches no release. The Windows setup is the app's own exe with its files packed behind it, so `install_if_asked` must stay the first thing `main` does. It names no data folder on purpose: uninstalling must never delete the history. `build.rs` gives the exe its icon, version and manifest (Windows only). A release build uses `tokentrail2.db`: set `TOKENTRAIL_DB` to a scratch path when trying one. The bundle doesn't claim `tokentrail://`, since the app has no link handler yet; add the scheme to the bundle and to `install_if_asked` with one.
+
+`rust-toolchain.toml` pins the toolchain to Rune's (`1.99.1`); bump both together. Rune is pre-release and pinned to one `dev` rev in the workspace `Cargo.toml` . To bump: read `git show <rev>:Cargo.toml` upstream, update both lines (`rune` and `rune-update`), `cargo update -p rune`, build, run every test and re-check the headless snapshots.
 
 ## Data and files
 

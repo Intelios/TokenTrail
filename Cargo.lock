@@ -1243,6 +1243,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=c0929cf01c5f910e68aff025c488c9bd97d1fe1a#c0929cf01c5f910e68aff025c488c9bd97d1fe1a"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=c0929cf01c5f910e68aff025c488c9bd97d1fe1a#c0929cf01c5f910e68aff025c488c9bd97d1fe1a"
@@ -1423,6 +1428,18 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=c0929cf01c5f910e68aff025c488c9bd97d1fe1a#c0929cf01c5f910e68aff025c488c9bd97d1fe1a"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=c0929cf01c5f910e68aff025c488c9bd97d1fe1a#c0929cf01c5f910e68aff025c488c9bd97d1fe1a"
+dependencies = [
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]
@@ -1728,6 +1745,7 @@ dependencies = [
  "dirs",
  "jiff",
  "rune",
+ "rune-update",
  "tokentrail-core",
 ]
 
