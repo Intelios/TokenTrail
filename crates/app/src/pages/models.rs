@@ -305,6 +305,17 @@ fn figure(shown: String, lead: bool) -> El {
     if lead { t.font(theme::MONO_LEAD).color(theme::bright()) } else { t.font(theme::MONO_SM).color(theme::dim()) }
 }
 
+/// Est. cost is the column people look for besides the sort measure, so it
+/// rests a step above the other non-leading figures rather than dimming with
+/// them.
+fn cost_figure(shown: String, lead: bool) -> El {
+    if lead {
+        figure(shown, true)
+    } else {
+        text(shown).align(Align::End).w_full().font(theme::MONO_CELL).color(theme::soft())
+    }
+}
+
 fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El {
     let m = s.models.measure;
     let query = s.models.search.text.trim().to_lowercase();
@@ -313,10 +324,11 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
 
     let heading = |label: &str, on: Option<Measure>, align: Align| {
         let active = on == Some(m);
+        let rest = if on == Some(Measure::Cost) { theme::soft() } else { theme::axis() };
         let mut t = cell().child(
             text(label.to_string())
                 .font(theme::LABEL)
-                .color(if active { theme::text() } else { theme::axis() })
+                .color(if active { theme::text() } else { rest })
                 .align(align)
                 .w_full(),
         );
@@ -411,7 +423,7 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
         .child(cell().pl(24.0).child(sparkline::view(&r.trend, color)))
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
-        .child(cell().child(figure(format::cost(r.cost_usd), m == Measure::Cost)))
+        .child(cell().child(cost_figure(format::cost(r.cost_usd), m == Measure::Cost)))
 }
 
 /// The void's search field: a soft capsule that brightens when focused, with
