@@ -58,8 +58,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let body = if !ready {
         match &ui.error {
-            Some(e) => col().px(GUTTER).pt(40.0).child(text(format!("couldn't read your history: {e}")).font(theme::BODY).color(theme::dim())),
-            None => waiting(s),
+            Some(e) => col()
+                .key(format!("settings/{}/error", ui.tab.label()))
+                .px(GUTTER)
+                .pt(40.0)
+                .child(text(format!("couldn't read your history: {e}")).font(theme::BODY).color(theme::dim())),
+            None => waiting(s).key(format!("settings/{}/waiting", ui.tab.label())),
         }
     } else {
         match ui.tab {
@@ -67,6 +71,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Tab::Projects => projects::view(s, frame),
             Tab::Sources => sources::view(s, frame),
         }
+        .key(format!("settings/{}", ui.tab.label()))
     };
     let mut page = col()
         .key("settings")
@@ -74,7 +79,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(rise(head(s), 0))
-        .child(rise(body.key(format!("settings/{}", ui.tab.label())).w_full().grow(1.0).min_h(0.0), 1));
+        .child(rise(body.w_full().grow(1.0).min_h(0.0), 1));
     if let Some(toast) = &ui.toast {
         page = page.child(message(&toast.text));
     }
@@ -352,18 +357,25 @@ impl List<'_> {
             })
         }));
         let mut side = col().w(frame.list).h_full().min_h(0.0);
-        let mut top = row().w_full().items_center().justify_between().gap(20.0).child(views);
+        let mut top = row().key(format!("{key}/top")).w_full().items_center().justify_between().gap(20.0).child(views.key(format!("{key}/views")));
         if add.is_none() {
             let (ground, input) = field(&self.ui.search, settings::FIND, self.hint, 30.0, false);
-            top = top.child(ground.w(frame.list * 0.46).shrink().min_w(60.0).child(input.on_edit(move |s: &mut State| &mut s.settings.list_mut().search)));
+            top = top.child(
+                ground
+                    .key(format!("{key}/search"))
+                    .w(frame.list * 0.46)
+                    .shrink()
+                    .min_w(60.0)
+                    .child(input.on_edit(move |s: &mut State| &mut s.settings.list_mut().search)),
+            );
         }
         side = side.child(top.h(34.0));
         if let Some(waiting) = self.waiting.as_deref().filter(|_| self.ui.show == Show::All) {
             side = side.child(offers_line(waiting, self.ui.pane == Pane::Offers && !self.ui.merging()));
         }
         let heads = match add {
-            Some(add) => add.mt(14.0).mb(10.0),
-            None => self.heads(frame.list),
+            Some(add) => add.key(format!("{key}/add")).mt(14.0).mb(10.0),
+            None => self.heads(frame.list).key(format!("{key}/heads")),
         };
         let mut rows = scroller(key).grow(1.0).pb(44.0);
         for item in &self.items {
@@ -372,7 +384,7 @@ impl List<'_> {
         if self.items.is_empty() {
             let typed = self.ui.search.text.trim();
             let none = if typed.is_empty() { "nothing here".to_string() } else { format!("nothing called “{typed}”") };
-            rows = rows.child(text(none).font(theme::CAPTION).color(theme::axis()).px(12.0).py(18.0));
+            rows = rows.child(text(none).key(format!("{key}/empty")).font(theme::CAPTION).color(theme::axis()).px(12.0).py(18.0));
         }
         side.child(heads).child(rows)
     }

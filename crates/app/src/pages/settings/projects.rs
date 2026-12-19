@@ -203,7 +203,15 @@ fn colours(p: &Project, color: Color) -> El {
     // A pin from TokenTrail 1 may be none of these.
     let other = pinned.is_some() && !theme::PIN_SWATCHES.iter().any(|(hex, _)| pinned.as_deref() == Some(format!("#{hex:06x}").as_str()));
     if other {
-        line = line.child(col().size(25.0, 25.0).radius(12.5).center().border(1.5, color).child(el().size(16.0, 16.0).radius(8.0).fill(color)));
+        line = line.child(
+            col()
+                .key("settings/colour/other")
+                .size(25.0, 25.0)
+                .radius(12.5)
+                .center()
+                .border(1.5, color)
+                .child(el().size(16.0, 16.0).radius(8.0).fill(color)),
+        );
     }
     let project = p.project.clone();
     line.child(
@@ -371,14 +379,16 @@ fn rule(s: &State, page: &FoldersPage, frame: Frame) -> El {
     let covered: Vec<&Folder> = page.ignored[i].iter().map(|&i| &page.folders[i]).collect();
     let rule = page.rules[i].clone();
     let tokens: i64 = covered.iter().map(|f| f.tokens).sum();
-    let mut pane = col().key("settings/rule-pane").child(title(&rule)).child(sub(format!("{} tokens, counted as unknown", format::tokens(tokens))).mt(6.0)).child(
+    let mut pane = col().key("settings/rule-pane").child(title(&rule).key("settings/rule-pane/title")).child(sub(format!("{} tokens, counted as unknown", format::tokens(tokens))).key("settings/rule-pane/sub").mt(6.0)).child(
         row()
+            .key("settings/rule-pane/acts")
             .mt(20.0)
             .child(button("settings/unignore", Some(Act::Show), "stop ignoring").on_press(move |s: &mut State| s.stop_ignoring(&rule))),
     );
     if !covered.is_empty() {
         pane = pane.child(
             row()
+                .key("settings/covered/head")
                 .gap(8.0)
                 .mt(30.0)
                 .mb(6.0)

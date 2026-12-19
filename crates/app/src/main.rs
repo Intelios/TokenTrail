@@ -2629,4 +2629,34 @@ mod tests {
         settled(&mut rt, &|s| s.settings.names.as_ref().is_some_and(|p| p.models.len() == 3));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn every_pages_query_wakes_the_window_when_it_lands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let store = Arc::new(tt_core::store::Store::open(std::path::Path::new(":memory:")).unwrap());
+        let shared = Arc::new(Shared::default());
+        let _ = shared.store.set(store);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut s = State::new(shared);
+        s.set_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        for page in [Page::Compare, Page::WackCode, Page::WackChatter] {
+            wakes.store(0, Ordering::SeqCst);
+            s.page = page;
+            let mut tx = rune::Tx::at(0.0);
+            state::poll(&mut s, 0.0, &mut tx);
+            let until = Instant::now() + Duration::from_secs(5);
+            while wakes.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < until, "{page:?} query finished without waking the window");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut tx = rune::Tx::at(0.1);
+            assert!(state::poll(&mut s, 0.1, &mut tx), "{page:?} snapshot did not land after wake");
+        }
+    }
 }

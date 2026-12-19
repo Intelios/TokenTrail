@@ -836,9 +836,9 @@ fn detail_panel(s: &State, page: &ComparePage, m: &Matchup, colors: [Color; 2], 
         .child(lenses);
     let body_h = (chart_h + 115.0).max(300.0);
     let body = match s.compare.lens {
-        CompareLens::Tape => tape(s, m, colors, texts, body_h),
-        CompareLens::Meet => meet(s, m, page, body_h),
-        CompareLens::Rhythm => rhythm(m, colors, texts, body_h),
+        CompareLens::Tape => tape(s, m, colors, texts, body_h).key("compare/details/tape"),
+        CompareLens::Meet => meet(s, m, page, body_h).key("compare/details/meet"),
+        CompareLens::Rhythm => rhythm(m, colors, texts, body_h).key("compare/details/rhythm"),
     };
     col()
         .key("compare/details")

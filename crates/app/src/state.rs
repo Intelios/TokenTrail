@@ -1007,6 +1007,11 @@ impl State {
         self.projects.card_query.set_waker(waker.clone());
         self.trends.query.set_waker(waker.clone());
         self.activity.query.set_waker(waker.clone());
+        self.compare.query.set_waker(waker.clone());
+        self.wackcode.query.set_waker(waker.clone());
+        self.wackchatter.library_query.set_waker(waker.clone());
+        self.wackchatter.range_query.set_waker(waker.clone());
+        self.wackchatter.portrait_query.set_waker(waker.clone());
         self.settings.names_query.set_waker(waker.clone());
         self.settings.folders_query.set_waker(waker.clone());
         self.settings.sources_query.set_waker(waker.clone());
@@ -1683,7 +1688,14 @@ fn poll_wackcode_calls(s: &mut State, store: &Arc<Store>, generation: u64) -> bo
         }
         let key = (session.clone(), generation);
         let store = Arc::clone(store);
-        let q = s.wackcode.timeline_queries.entry(session.clone()).or_default();
+        let waker = s.shared.waker();
+        let q = s.wackcode.timeline_queries.entry(session.clone()).or_insert_with(|| {
+            let q = Latest::default();
+            if let Some(w) = waker {
+                q.set_waker(w);
+            }
+            q
+        });
         q.request_if_changed(&key, move |(session, _)| {
             wackcode_calls(&store, &session).map_err(|e| e.to_string())
         });
@@ -1920,7 +1932,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             if land_wackchatter_range(s, range, stamp, result) {
                 changed = true;
                 settle_count(s, shown, first, answers, from);
-                if answers {
+                if answers || first {
                     tx.animated();
                 }
             }

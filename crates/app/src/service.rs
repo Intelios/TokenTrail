@@ -164,6 +164,10 @@ impl Shared {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
     }
 
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     /// Hand a change to the service; it is written within a moment (or on
     /// the first pass, while the database is still opening). Returns the
     /// command's number (see `applied`).

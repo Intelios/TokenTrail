@@ -276,10 +276,10 @@ fn head(s: &State, lib: &WackChatterLibrary) -> El {
         .justify_between()
         .gap(32.0)
         .flex_wrap()
-        .child(title_col);
+        .child(title_col.key("wackchatter/head/title"));
     if lib.state == WackLibraryState::Ready {
         row_out = row_out.child(
-            row().gap(18.0).children(WACKCHATTER_RANGES.map(|r| {
+            row().key("wackchatter/head/ranges").gap(18.0).children(WACKCHATTER_RANGES.map(|r| {
                 nav_word(
                     format!("wackchatter/range/{}", r.label()),
                     r.label(),

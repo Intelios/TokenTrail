@@ -18,7 +18,7 @@ pub fn summary(page: &SourcesPage) -> String {
 pub fn view(s: &State, frame: Frame) -> El {
     let Some(page) = s.settings.sources.as_deref() else { return el() };
     let narrow = frame.list + frame.gap + frame.pane < 1000.0;
-    col().child(stats(s, page, narrow)).child(harnesses(s, page, narrow))
+    col().child(stats(s, page, narrow).key("settings/sources/stats")).child(harnesses(s, page, narrow).key("settings/sources/harnesses"))
 }
 
 // ── TokenTrail's own files ──────────────────────────────────────────────
