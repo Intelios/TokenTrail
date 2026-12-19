@@ -13,6 +13,7 @@ mod migrate;
 pub mod models;
 pub mod names;
 pub mod pages;
+pub mod prices;
 pub mod pricing;
 pub mod project_id;
 mod schema;

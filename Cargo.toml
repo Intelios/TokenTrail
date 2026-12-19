@@ -9,6 +9,9 @@ license = "MIT"
 
 [workspace.dependencies]
 tokentrail-core = { path = "crates/core" }
+# List prices from models.dev, shared with the other Wack apps. Pinned like Rune: its built-in list
+# is what a new install starts from. After a bump, run the `price_audit` example on a copied database.
+wackcore-catalog = { git = "https://github.com/Intelios/WackCore", rev = "ac1ec28875c8433ac629c8e79ead9987d88045b9", default-features = false }
 # Rune is pre-release: pin one `dev` rev and bump it deliberately (see AGENTS.md).
 rune = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a" }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a", default-features = false }

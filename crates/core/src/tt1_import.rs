@@ -347,7 +347,7 @@ mod tests {
                 e.duration_ms,
                 e.ttft_ms,
                 e.is_subagent as i64,
-                crate::pricing::cost_usd(e.model.as_deref(), e),
+                crate::pricing::Pricing::bundled().cost_usd(e.model.as_deref(), e),
                 e.estimated as i64,
                 e.purpose,
                 e.outcome,

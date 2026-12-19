@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use crate::models::{
@@ -12,7 +12,8 @@ use crate::models::{
 use crate::migrate;
 use crate::names::{ModelNames, NameChange};
 use crate::pages::project_folders::{ignore_rule, FolderChange, Why};
-use crate::pricing;
+use crate::prices;
+use crate::pricing::{Prices, Pricing};
 use crate::project_id::{self, Repo};
 use crate::schema::{self, Dict, Interner};
 
@@ -70,6 +71,9 @@ pub struct Store {
     /// `aggregate::daily_standings`: every visible model's tokens per day, which
     /// the Big-6, leaderboard, podium, champion badges and family lists all read.
     pub standings: Memo,
+    /// What every name costs. Swapped whole when a newer price list comes in
+    /// (`take_prices`).
+    pricing: RwLock<Arc<Pricing>>,
 }
 
 /// One cached value, recomputed when its key changes. The key must name
@@ -146,6 +150,12 @@ CREATE TABLE IF NOT EXISTS model_alias (
     from_ts INTEGER NOT NULL DEFAULT 0,
     until_ts INTEGER NOT NULL DEFAULT 9223372036854775807,
     PRIMARY KEY(alias, from_ts)
+);
+-- models.dev's prices as last fetched ('list', with the prices they replaced, which
+-- nothing else remembers) and the version tag that came with them ('tag').
+CREATE TABLE IF NOT EXISTS price_list (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hidden_model (
     name TEXT PRIMARY KEY
@@ -356,31 +366,52 @@ fn rollup_triggers() -> String {
     )
 }
 
-/// Reprice every event in place. Runs inside the caller's transaction with
-/// the rollup triggers already dropped — `reprice_all` and the accounting
-/// migration share it, and neither may open a nested one.
-fn reprice_rows(conn: &Connection) -> rusqlite::Result<usize> {
-    // (id, model, ts, input, output, cache_read, cache_write, cache_write_1h)
-    type Row = (i64, Option<String>, i64, i64, i64, i64, i64, Option<i64>);
-    let rows: Vec<Row> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, model, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cache_write_1h_tokens FROM usage_event",
-        )?;
-        let q = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
-        })?;
-        q.collect::<Result<Vec<_>, _>>()?
-    };
-    let mut update =
-        conn.prepare_cached("UPDATE event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1")?;
-    let mut n = 0usize;
-    for (id, model, ts, input, output, cr, cw, cw_1h) in rows {
-        let name = priced_name(conn, model.as_deref(), ts)?;
-        let cost = pricing::cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
-        n += update.execute(params![id, cost])?;
+/// Every event whose stored cost is not what `pricing` makes it, with what it
+/// should be. A price change moves one model's calls, not the history, so this
+/// reads everything and leaves nearly all of it alone.
+fn misprice_rows(conn: &Connection, pricing: &Pricing) -> rusqlite::Result<Vec<(i64, Option<f64>)>> {
+    let models: std::collections::HashMap<i64, String> = conn
+        .prepare("SELECT id, text FROM dict_model WHERE text <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, model_ref, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                cache_write_1h_tokens, cost_usd, estimated FROM event",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut wrong = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (ts, stored): (i64, Option<f64>) = (r.get(2)?, r.get(8)?);
+        let cost = if r.get(9)? {
+            None
+        } else {
+            let name = priced_name(conn, pricing, models.get(&r.get(1)?).map(String::as_str), ts)?;
+            pricing.cost_for(name.as_deref(), ts, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)
+        };
+        if cost != stored {
+            wrong.push((r.get(0)?, cost));
+        }
     }
-    Ok(n)
+    Ok(wrong)
+}
+
+/// Correct the cost of every event that has the wrong one. Runs inside the
+/// caller's transaction; a big correction lays the rollup out again at the end
+/// instead of firing a trigger a row. Returns how many moved.
+fn reprice_rows(conn: &Connection, pricing: &Pricing) -> rusqlite::Result<usize> {
+    let wrong = misprice_rows(conn, pricing)?;
+    let bulk = wrong.len() > BULK_ROWS;
+    if bulk {
+        drop_rollup_triggers(conn)?;
+    }
+    let mut update = conn.prepare_cached("UPDATE event SET cost_usd = ?2 WHERE id = ?1")?;
+    for (id, cost) in &wrong {
+        update.execute(params![id, cost])?;
+    }
+    if bulk {
+        rebuild_rollup(conn)?;
+    }
+    Ok(wrong.len())
 }
 
 
@@ -401,7 +432,7 @@ pub(crate) const ACCOUNTING_VERSION: i64 = 1;
 /// No loose `.bak` copy (TT1 left a full-size one beside the database): the
 /// transaction is what protects the data, and a database imported from
 /// TokenTrail 1 still has TT1's own file, never modified, behind it.
-fn run_accounting_migration(conn: &Connection) -> rusqlite::Result<()> {
+fn run_accounting_migration(conn: &Connection, pricing: &Pricing) -> rusqlite::Result<()> {
     let version: i64 = conn
         .query_row(
             "SELECT watermark FROM ingest_state WHERE source='accounting_version' AND path=''",
@@ -445,7 +476,7 @@ fn run_accounting_migration(conn: &Connection) -> rusqlite::Result<()> {
         ),
         [],
     )?;
-    reprice_rows(&tx)?;
+    reprice_rows(&tx, pricing)?;
     rebuild_rollup(&tx)?;
     // Re-read what only the sources still know: Claude's 5m/1h write split
     // (never stored before) and Gemini's subagent files (never globbed before).
@@ -576,6 +607,7 @@ fn add_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
 fn upsert_rows(
     tx: &Connection,
     ids: &mut Interner,
+    pricing: &Pricing,
     events: &[UsageEvent],
     contexts: &[Option<WackContext>],
 ) -> rusqlite::Result<(usize, usize)> {
@@ -662,7 +694,7 @@ fn upsert_rows(
             let cost = if e.estimated {
                 None
             } else {
-                pricing::cost_usd(priced_name(tx, e.model.as_deref(), e.ts)?.as_deref(), e)
+                pricing.cost_usd(priced_name(tx, pricing, e.model.as_deref(), e.ts)?.as_deref(), e)
             };
             let mut id = |dict: Dict, text: Option<&str>| ids.id(tx, dict, text);
             let refs = [
@@ -747,6 +779,7 @@ pub struct Batch<'s> {
     store: &'s Store,
     conn: MutexGuard<'s, Connection>,
     ids: Interner,
+    pricing: Arc<Pricing>,
     pending: Vec<UsageEvent>,
     /// WackChatter's provenance for each pending event (None for every other source).
     contexts: Vec<Option<WackContext>>,
@@ -767,6 +800,7 @@ impl<'s> Batch<'s> {
             store,
             conn,
             ids: Interner::default(),
+            pricing: store.pricing(),
             pending: Vec::new(),
             contexts: Vec::new(),
             processed: 0,
@@ -815,7 +849,7 @@ impl<'s> Batch<'s> {
             drop_rollup_triggers(&self.conn)?;
         }
         let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
-        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &contexts)?;
+        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &self.pricing, &events, &contexts)?;
         self.processed += n;
         self.changed += n + side;
         if !self.bulk {
@@ -848,7 +882,7 @@ impl<'s> Batch<'s> {
     fn flush_final(&mut self) -> rusqlite::Result<()> {
         let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
         if !events.is_empty() {
-            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &events, &contexts)?;
+            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &self.pricing, &events, &contexts)?;
             self.processed += n;
             self.changed += n + side;
         }
@@ -1089,8 +1123,9 @@ impl Store {
             "UPDATE event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
             [],
         )?;
+        let pricing = Pricing::new(prices::current(read_price_list(&conn)));
         // The accounting migration rebuilds the rollup itself when it runs.
-        run_accounting_migration(&conn)?;
+        run_accounting_migration(&conn, &pricing)?;
         ensure_rollup(&conn)?;
         if path != Path::new(":memory:") {
             migrate::compact(&conn);
@@ -1101,6 +1136,7 @@ impl Store {
             readers: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             standings: Memo::default(),
+            pricing: RwLock::new(Arc::new(pricing)),
         })
     }
 
@@ -1272,7 +1308,7 @@ impl Store {
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
         let contexts: Vec<Option<WackContext>> = contexts.iter().cloned().map(Some).collect();
-        let (n, side) = upsert_rows(&tx, &mut Interner::default(), events, &contexts)?;
+        let (n, side) = upsert_rows(&tx, &mut Interner::default(), &self.pricing(), events, &contexts)?;
         tx.commit()?;
         if n + side > 0 {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1298,16 +1334,60 @@ impl Store {
         outcome.map(|()| processed)
     }
 
-    /// Recompute `cost_usd` for every stored event against the current bundled
-    /// pricing table. Called on startup when the embedded pricing fingerprint
-    /// changes so history reflects updated list prices.
+    /// What names cost, as of now.
+    pub fn pricing(&self) -> Arc<Pricing> {
+        Arc::clone(&self.pricing.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The version tag models.dev gave the list last fetched, to ask only for
+    /// a newer one.
+    pub fn price_list_tag(&self) -> Option<String> {
+        read_price_row(&self.writer(), "tag")
+    }
+
+    /// Take in a list just fetched from models.dev: what the last one knew is
+    /// carried into it, and the calls whose price moved are priced again.
+    /// A list with the same prices writes its tag and nothing else. Returns
+    /// how many calls moved.
+    pub fn take_prices(&self, mut fresh: Prices, tag: Option<&str>) -> rusqlite::Result<usize> {
+        let before = self.pricing();
+        fresh.carry(before.list());
+        let moved = fresh.names != before.list().names;
+        {
+            let conn = self.writer();
+            let tx = conn.unchecked_transaction()?;
+            if moved {
+                write_price_row(&tx, "list", Some(&fresh.to_json()))?;
+            }
+            write_price_row(&tx, "tag", tag)?;
+            tx.commit()?;
+        }
+        if !moved {
+            return Ok(0);
+        }
+        *self.pricing.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(Pricing::new(fresh));
+        self.reprice_if_changed()
+    }
+
+    /// Price history again if anything a price depends on has changed since it
+    /// last was: `pricing.json`, models.dev's list, or the rules.
+    pub fn reprice_if_changed(&self) -> rusqlite::Result<usize> {
+        let fingerprint = self.pricing().fingerprint() as i64;
+        if self.get_watermark("pricing_fingerprint") == fingerprint {
+            return Ok(0);
+        }
+        let n = self.reprice_all()?;
+        self.set_watermark("pricing_fingerprint", fingerprint);
+        Ok(n)
+    }
+
+    /// Give every stored event the cost it has at current prices. Returns how
+    /// many were wrong; the rest aren't written.
     pub fn reprice_all(&self) -> rusqlite::Result<usize> {
+        let pricing = self.pricing();
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
-        // Every row's cost moves, so one rebuild beats a trigger step per row.
-        drop_rollup_triggers(&tx)?;
-        let n = reprice_rows(&tx)?;
-        rebuild_rollup(&tx)?;
+        let n = reprice_rows(&tx, &pricing)?;
         tx.commit()?;
         if n > 0 {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -1410,7 +1490,7 @@ impl Store {
         let mut names = before.clone();
         names.apply(change)?;
         write_model_names(&tx, &before, &names)
-            .and_then(|()| price_unlisted(&tx))
+            .and_then(|()| price_unlisted(&tx, &self.pricing()))
             .and_then(|_| tx.commit())
             .map_err(|e| format!("write model names: {e}"))
     }
@@ -1421,7 +1501,7 @@ impl Store {
     pub fn price_unlisted(&self) -> rusqlite::Result<usize> {
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
-        let n = price_unlisted(&tx)?;
+        let n = price_unlisted(&tx, &self.pricing())?;
         tx.commit()?;
         Ok(n)
     }
@@ -1454,7 +1534,7 @@ impl Store {
                     }
                 }
             }
-            price_unlisted(&tx)?;
+            price_unlisted(&tx, &self.pricing())?;
             tx.commit()
         };
         put_back().map_err(|e| format!("undo: {e}"))
@@ -2774,21 +2854,21 @@ fn shown_as(conn: &Connection, raw: &str, ts: i64) -> rusqlite::Result<Option<St
 
 /// The name a call is priced by: its own, or, when no list price covers that
 /// (`beam:cloud`, a provider's private label), the model it is shown as.
-fn priced_name(conn: &Connection, raw: Option<&str>, ts: i64) -> rusqlite::Result<Option<String>> {
+fn priced_name(conn: &Connection, pricing: &Pricing, raw: Option<&str>, ts: i64) -> rusqlite::Result<Option<String>> {
     match raw {
-        Some(raw) if !pricing::is_priced(raw) => Ok(shown_as(conn, raw, ts)?.or(Some(raw.to_string()))),
+        Some(raw) if !pricing.is_priced(raw) => Ok(shown_as(conn, raw, ts)?.or(Some(raw.to_string()))),
         raw => Ok(raw.map(String::from)),
     }
 }
 
 /// See `Store::price_unlisted`.
-fn price_unlisted(conn: &Connection) -> rusqlite::Result<usize> {
+fn price_unlisted(conn: &Connection, pricing: &Pricing) -> rusqlite::Result<usize> {
     let raws: Vec<(i64, String)> = conn
         .prepare_cached(&format!("SELECT id, text FROM dict_model d WHERE text <> '' AND {USED_MODEL}"))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut n = 0;
-    for (id, raw) in raws.iter().filter(|(_, raw)| !pricing::is_priced(raw)) {
+    for (id, raw) in raws.iter().filter(|(_, raw)| !pricing.is_priced(raw)) {
         type Row = (i64, i64, i64, i64, i64, i64, Option<i64>, Option<f64>);
         let rows: Vec<Row> = conn
             .prepare_cached(
@@ -2801,7 +2881,7 @@ fn price_unlisted(conn: &Connection) -> rusqlite::Result<usize> {
             .collect::<Result<_, _>>()?;
         for (event, ts, input, output, cr, cw, cw_1h, stored) in rows {
             let name = shown_as(conn, raw, ts)?;
-            let cost = pricing::cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
+            let cost = pricing.cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
             if cost != stored {
                 n += conn
                     .prepare_cached("UPDATE event SET cost_usd = ?2 WHERE id = ?1")?
@@ -2810,6 +2890,27 @@ fn price_unlisted(conn: &Connection) -> rusqlite::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// The price list last fetched. A copy this build can't read counts as none.
+fn read_price_list(conn: &Connection) -> Option<Prices> {
+    Prices::parse(&read_price_row(conn, "list")?)
+}
+
+fn read_price_row(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM price_list WHERE key = ?1", [key], |r| r.get(0)).ok()
+}
+
+fn write_price_row(conn: &Connection, key: &str, value: Option<&str>) -> rusqlite::Result<()> {
+    match value {
+        Some(value) => conn.execute(
+            "INSERT INTO price_list(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value IS NOT excluded.value",
+            [key, value],
+        ),
+        None => conn.execute("DELETE FROM price_list WHERE key = ?1", [key]),
+    }
+    .map(|_| ())
 }
 
 /// Databases from before dated aliases keyed `model_alias` on `alias` alone.

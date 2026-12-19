@@ -19,7 +19,7 @@ use tt_core::models::IngestStats;
 use tt_core::names::NameChange;
 use tt_core::pages::project_folders::FolderChange;
 use tt_core::store::{Store, Undo};
-use tt_core::{collectors, pricing, tt1_import, wackchatter};
+use tt_core::{collectors, tt1_import, wackchatter};
 
 /// Full scan on launch, then an incremental pass every 30 seconds, as TT1.
 const SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -271,15 +271,10 @@ fn run(shared: &Arc<Shared>, options: &Options) {
     };
 
     // TT1 ran these before its first frame; here they never hold the UI up.
-    let fingerprint = pricing::pricing_fingerprint();
-    if store.get_watermark("pricing_fingerprint") != fingerprint as i64 {
-        match store.reprice_all() {
-            Ok(n) => {
-                store.set_watermark("pricing_fingerprint", fingerprint as i64);
-                eprintln!("tokentrail: repriced {n} events with updated pricing");
-            }
-            Err(e) => eprintln!("tokentrail: reprice failed: {e}"),
-        }
+    match store.reprice_if_changed() {
+        Ok(0) => {}
+        Ok(n) => eprintln!("tokentrail: repriced {n} events with updated pricing"),
+        Err(e) => eprintln!("tokentrail: reprice failed: {e}"),
     }
     // Names no list price covers cost what the model they are shown as does.
     if let Err(e) = store.price_unlisted() {

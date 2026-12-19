@@ -1596,6 +1596,7 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -1766,6 +1767,7 @@ dependencies = [
  "time",
  "ureq",
  "url",
+ "wackcore-catalog",
  "winapi-util",
 ]
 
@@ -1844,6 +1846,22 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wackcore-catalog"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=ac1ec28875c8433ac629c8e79ead9987d88045b9#ac1ec28875c8433ac629c8e79ead9987d88045b9"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+ "wackcore-identity",
+]
+
+[[package]]
+name = "wackcore-identity"
+version = "0.1.0"
+source = "git+https://github.com/Intelios/WackCore?rev=ac1ec28875c8433ac629c8e79ead9987d88045b9#ac1ec28875c8433ac629c8e79ead9987d88045b9"
 
 [[package]]
 name = "wasi"

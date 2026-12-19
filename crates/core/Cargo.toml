@@ -24,6 +24,7 @@ base64 = "0.22"
 # WackChatter handoff: one blocking loopback GET, no async runtime.
 ureq = { version = "3", default-features = false, features = ["json"] }
 url = "2"
+wackcore-catalog.workspace = true
 
 # A `.git` folder's identity, which follows a repository that moves.
 [target.'cfg(windows)'.dependencies]
