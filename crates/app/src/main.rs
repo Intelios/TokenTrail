@@ -1703,6 +1703,118 @@ mod tests {
         assert!(Arc::ptr_eq(&snap, rt.state.families.snap.as_ref().unwrap().card.as_ref().unwrap()));
     }
 
+    fn arriving_families_runtime(reduced_motion: bool) -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Overview;
+        s.families.page = Some(Arc::new(fixture::families(Range::All)));
+        let mut tx = rune::Tx::at(0.0);
+        s.go(Page::Families, &mut tx);
+        let env = Env { system_dark: true, scale: 1.0 };
+        let mut rt = Runtime::new(s, view, (1440.0, 900.0), env);
+        if reduced_motion {
+            rt.set_system_reduced_motion(true);
+        }
+        rt.frame(0.0);
+        rt
+    }
+
+    fn family_share_widths(rt: &Runtime<State>) -> (f32, usize) {
+        let mut sum = 0.0;
+        let mut n = 0;
+        for e in rt.elements() {
+            if e.key.as_deref().is_some_and(|k| k.starts_with("families/share/seg/")) {
+                sum += e.rect[2];
+                n += 1;
+            }
+        }
+        (sum, n)
+    }
+
+    fn poll_once(rt: &mut Runtime<State>, t: f64) {
+        state::poll(&mut rt.state, t, &mut rune::Tx::at(t));
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn the_family_share_bar_fills_with_its_count_and_morphs_between_measures() {
+        let mut rt = arriving_families_runtime(false);
+        let bar = rect_of(&rt, "families/share/bar");
+        let (start, segs) = family_share_widths(&rt);
+        assert!(segs >= 2, "the slices are on screen");
+        assert!(start < 0.01, "the bar arrives empty: {start}");
+
+        poll_once(&mut rt, 1.0);
+        assert_eq!(rt.state.arrival_progress(), 0.0);
+        poll_once(&mut rt, 1.0 + state::ARRIVE_SECS / 3.0);
+        let progress = rt.state.arrival_progress();
+        assert!(progress > 0.0 && progress < 1.0, "part way through the arrival: {progress}");
+        let (mid, _) = family_share_widths(&rt);
+        assert!(
+            (mid as f64 - bar[2] as f64 * progress).abs() < 1.0,
+            "the bar grows with the count: {mid} vs {} × {progress}",
+            bar[2]
+        );
+        poll_once(&mut rt, 1.0 + state::ARRIVE_SECS);
+        assert!(rt.state.counter.is_none(), "the arrival lands");
+        let (full, _) = family_share_widths(&rt);
+        assert!((full - bar[2]).abs() < 1.0, "the bar fills its width: {full} vs {}", bar[2]);
+        let claude_tokens = rect_of(&rt, "families/share/seg/Claude")[2];
+
+        click(&mut rt, "families/measure/cost");
+        assert_eq!(rt.state.families.measure, Measure::Cost);
+        assert_eq!(rt.state.arrival_progress(), 1.0, "a measure switch keeps the bar full");
+        let (at_click, _) = family_share_widths(&rt);
+        assert!((at_click - bar[2]).abs() < 1.0, "full width when the morph starts: {at_click}");
+        poll_once(&mut rt, 10.0);
+        poll_once(&mut rt, 10.0 + state::MEASURE_SECS / 2.0);
+        let (during, _) = family_share_widths(&rt);
+        assert!((during - bar[2]).abs() < 1.0, "the morph keeps the bar full: {during}");
+        poll_once(&mut rt, 10.0 + state::MEASURE_SECS);
+        assert!(rt.state.counter.is_none(), "the measure count lands");
+        let (done, _) = family_share_widths(&rt);
+        assert!((done - bar[2]).abs() < 1.0, "and still fills it: {done}");
+        let claude_cost = rect_of(&rt, "families/share/seg/Claude")[2];
+        assert!(claude_cost > claude_tokens + 1.0, "Claude's slice grows to its cost share: {claude_tokens} -> {claude_cost}");
+    }
+
+    #[test]
+    fn family_arrival_progress_follows_only_from_zero_counts_and_halts_under_reduce_motion() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.page = Page::Overview;
+        s.families.page = Some(Arc::new(fixture::families(Range::All)));
+        let mut tx = rune::Tx::at(0.0);
+        s.go(Page::Families, &mut tx);
+        assert_eq!(s.arrival_progress(), 0.0);
+        let at = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        assert!(at(&mut s, 1.0));
+        assert_eq!(s.arrival_progress(), 0.0);
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS / 2.0));
+        let mid = s.arrival_progress();
+        assert!(mid > 0.0 && mid < 1.0, "mid-arrival: {mid}");
+        assert!(at(&mut s, 1.0 + state::ARRIVE_SECS));
+        assert_eq!(s.arrival_progress(), 1.0, "once landed");
+
+        s.set_families_measure(Measure::Cost);
+        assert_eq!(s.arrival_progress(), 1.0, "a measure switch does not empty the bar");
+
+        s.go(Page::Overview, &mut tx);
+        s.reduce_motion.set(true);
+        s.go(Page::Families, &mut tx);
+        assert_eq!(s.arrival_progress(), 1.0, "Reduce Motion shows the bar whole");
+        assert_eq!(s.counted("families/share/Claude", 100.0), 100.0);
+    }
+
+    #[test]
+    fn reduce_motion_shows_the_family_share_bar_whole_at_once() {
+        let rt = arriving_families_runtime(true);
+        assert!(rt.state.reduce_motion.get());
+        assert_eq!(rt.state.arrival_progress(), 1.0);
+        let bar = rect_of(&rt, "families/share/bar");
+        let (sum, _) = family_share_widths(&rt);
+        assert!((sum - bar[2]).abs() < 1.0, "no growth under Reduce Motion: {sum} vs {}", bar[2]);
+    }
+
     #[test]
     fn the_family_chart_answers_the_pointer() {
         let mut rt = families_runtime(true);

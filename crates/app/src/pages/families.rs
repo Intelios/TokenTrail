@@ -1,7 +1,7 @@
 //! Families: the range's leaders, a joined share of the chosen measure, and
 //! one table whose rows open onto their models and family card.
 
-use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, el, row, text};
+use rune::{Align, Anim, Color, Cursor, Cx, El, GridTrack, Transition, col, el, row, text};
 use tt_core::pages::families::{FamiliesPage, FamilyRow};
 use tt_core::pages::family::Measure;
 use tt_core::pages::overview::Range;
@@ -336,6 +336,7 @@ struct Segment<'a> {
     name: String,
     rows: Vec<&'a FamilyRow>,
     value: f64,
+    more: bool,
 }
 
 fn segments<'a>(rows: &[&'a FamilyRow], m: Measure) -> Vec<Segment<'a>> {
@@ -347,6 +348,7 @@ fn segments<'a>(rows: &[&'a FamilyRow], m: Measure) -> Vec<Segment<'a>> {
             name: r.family.clone(),
             rows: vec![*r],
             value: value(r, m),
+            more: false,
         })
         .collect();
     if ordered.len() > 8 {
@@ -355,6 +357,7 @@ fn segments<'a>(rows: &[&'a FamilyRow], m: Measure) -> Vec<Segment<'a>> {
             name: format!("{} more", rest.len()),
             value: rest.iter().map(|r| value(r, m)).sum(),
             rows: rest.to_vec(),
+            more: true,
         });
     }
     out.retain(|s| s.value > 0.0);
@@ -368,6 +371,18 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
         Measure::Cost => "spend",
         Measure::Calls => "calls",
     };
+    let shown: Vec<f64> = segs
+        .iter()
+        .map(|seg| {
+            seg.rows
+                .iter()
+                .map(|r| s.counted(&format!("families/share/{}", r.family), value(r, m)))
+                .sum()
+        })
+        .collect();
+    let shown_total: f64 = shown.iter().sum();
+    let arrival = s.arrival_progress();
+    let displayed = |i: usize| if shown_total > 0.0 { shown[i] / shown_total * arrival } else { 0.0 };
     let hovered = s.families.share_hover.as_deref().and_then(|name| {
         segs.iter().find(|x| x.name == name).map(|seg| {
             let names = if seg.rows.len() == 1 {
@@ -421,6 +436,8 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
         .w_full()
         .h(46.0)
         .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(Color::WHITE.alpha(0.04))
         .mt(20.0)
         .children(segs.iter().enumerate().map(|(i, seg)| {
             let first = seg.rows[0];
@@ -440,11 +457,15 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
             } else {
                 String::new()
             };
-            fill.key(format!("families/share/seg/{i}"))
+            let key = if seg.more { "more".to_string() } else { seg.name.clone() };
+            fill.key(format!("families/share/seg/{key}"))
                 .h(46.0)
-                .w_frac((seg.value / total.max(1.0)) as f32)
+                .w_frac(displayed(i) as f32)
+                .min_w(0.0)
+                .clip_x()
                 .items_center()
-                .px(10.0)
+                .frame_motion(Anim::INSTANT)
+                .transition(Transition::none())
                 .opacity(if dim { 0.35 } else { 1.0 })
                 .cursor(Cursor::Pointer)
                 .on_hover_change({
@@ -461,7 +482,11 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                     text(label)
                         .font(theme::LABEL)
                         .color(theme::ink_on(color))
-                        .truncate(),
+                        .ml(10.0)
+                        .mr(10.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .frame_motion(Anim::INSTANT),
                 )
         }));
 
@@ -474,19 +499,17 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
         .children(segs.iter().enumerate().map(|(i, seg)| {
             let first = seg.rows[0];
             let c = theme::family_color(&first.family, first.color_rank);
-            let shown_value: f64 = seg
-                .rows
-                .iter()
-                .map(|r| s.counted(&format!("families/share/{}", r.family), value(r, m)))
-                .sum();
+            let shown_value = shown[i];
             let dim = s
                 .families
                 .share_hover
                 .as_ref()
                 .is_some_and(|h| h != &seg.name);
+            let key = if seg.more { "more".to_string() } else { seg.name.clone() };
             col()
-                .key(format!("families/share/label/{i}"))
+                .key(format!("families/share/label/{key}"))
                 .min_w(0.0)
+                .transition(Transition::none())
                 .opacity(if dim { 0.4 } else { 1.0 })
                 .cursor(Cursor::Pointer)
                 .on_hover_change({
@@ -500,7 +523,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                     }
                 })
                 .child(
-                    text(display_pct(shown_value, total))
+                    text(display_pct(displayed(i), 1.0))
                         .font(theme::RING_NUM)
                         .color(theme::bright())
                         .drop_shadow(0.0, 0.0, 22.0, c),

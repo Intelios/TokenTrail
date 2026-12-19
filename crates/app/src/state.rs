@@ -951,6 +951,16 @@ impl State {
         from + (to - from) * c.progress
     }
 
+    /// How far an arriving page has grown geometry that fills with its count:
+    /// the count's progress while a page counts up from zero, 1 otherwise (a
+    /// landed page, a measure/range/sync count, or Reduce Motion).
+    pub fn arrival_progress(&self) -> f64 {
+        match self.counter.as_ref().filter(|_| !self.reduce_motion.get()) {
+            Some(c) if c.from_zero => c.progress,
+            _ => 1.0,
+        }
+    }
+
     /// The figures on screen, by key, as they read right now.
     pub fn figures(&self) -> HashMap<String, f64> {
         self.raw_figures().into_iter().map(|(k, v)| (k.clone(), self.counted(&k, v))).collect()
