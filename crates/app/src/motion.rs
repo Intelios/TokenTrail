@@ -26,7 +26,7 @@ pub const GROW_SPREAD: f32 = 0.25;
 pub const GLIDE: Curve = Curve::tween(0.16, CUBIC_OUT);
 /// A tooltip fading in. What it says and where it sits change at once.
 pub const TIP_IN: Curve = Curve::tween(0.1, CUBIC_OUT);
-/// The nav's lit bar growing under a word.
+/// The nav's lit bar growing under a word or gliding to the next one.
 pub const NAV: Curve = Curve::tween(0.3, EASE_OUT);
 /// A nav word's colour (colours move on springs only).
 pub const NAV_COLOR: Spring = Spring::new(0.22, 0.0);

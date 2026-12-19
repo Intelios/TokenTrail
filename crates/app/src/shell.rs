@@ -101,7 +101,7 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
     // settings stays on screen.
     let narrow = cx.window_size().0 < 1160.0;
     let nav = row().gap(if narrow { 2.0 } else { 10.0 }).children(Page::ALL.map(|page| {
-        nav_word(
+        header_nav_word(
             format!("nav/{}", page.label()),
             page.label(),
             s.page == page,
@@ -110,7 +110,7 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
         )
     }));
 
-    row()
+    let mut header = row()
         .key("header")
         // The title bar: drags the window, and a double-click zooms it as
         // System Settings says. The nav words keep their own presses.
@@ -127,14 +127,52 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
                 .mr(-8.0)
                 .gap(if narrow { 4.0 } else { 14.0 })
                 .child(sync_indicator(s, narrow).pt(6.0).pb(16.0))
-                .child(nav_word(
+                .child(header_nav_word(
                     "nav/settings".into(),
                     Page::Settings.label(),
                     s.page == Page::Settings,
                     theme::NAV,
                     |s: &mut State, tx: &mut Tx| s.go(Page::Settings, tx),
                 )),
-        )
+        );
+    if let Some(bar) = header_nav_bar(s, cx) {
+        header = header.child(bar);
+    }
+    header
+}
+
+/// The one lit bar under the active header word. It is positioned over the
+/// active word's laid-out rect and animates its frame, so changing pages
+/// slides the bar from the old word to the new one.
+fn header_nav_bar(s: &State, cx: &Cx<State>) -> Option<El> {
+    const BAR_H: f32 = 2.0;
+    let header = cx.layout("header")?;
+    let word = cx.layout(&format!("nav/{}", s.page.label()))?;
+    let (pad, _) = nav_pad(theme::NAV);
+    let w = (word[2] - pad * 2.0).max(0.0);
+    let x = word[0] - header[0] + pad;
+    let y = word[1] - header[1] + word[3] - BAR_H;
+    Some(
+        el()
+            .key("nav/bar")
+            .absolute(x, y)
+            .w(w)
+            .h(BAR_H)
+            .radius(2.0)
+            .linear_gradient(
+                PI / 2.0,
+                [
+                    (0.0, Color::TRANSPARENT),
+                    (0.3, Color::WHITE),
+                    (0.7, Color::WHITE),
+                    (1.0, Color::TRANSPARENT),
+                ],
+            )
+            .drop_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.55))
+            .frame_motion(motion::NAV)
+            .transition(Transition::none())
+            .inert(),
+    )
 }
 
 fn sync_indicator(s: &State, narrow: bool) -> El {
@@ -175,6 +213,44 @@ pub fn nav_word(
     nav_word_with(key, label, None, on, font, pick)
 }
 
+/// The padding around a nav word, and whether it is one of the small ones.
+fn nav_pad(font: TextStyle) -> (f32, bool) {
+    let small = font.size < 14.0;
+    (if small { 4.0 } else { 8.0 }, small)
+}
+
+/// A nav word's text, lit when it is the active one.
+fn nav_text(label: &str, on: bool, font: TextStyle) -> El {
+    let word = text(label.to_string())
+        .font(font)
+        .color(if on { theme::bright() } else { theme::mute() });
+    if on { word.text_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.6)) } else { word }
+}
+
+/// A top-level header word. It reserves the same room for a bar as the other
+/// nav words, but the header draws one shared bar over the active word.
+fn header_nav_word(
+    key: String,
+    label: &str,
+    on: bool,
+    font: TextStyle,
+    pick: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let (pad, small) = nav_pad(font);
+    col()
+        .key(key)
+        .px(pad)
+        .pt(if small { 4.0 } else { 6.0 })
+        .pb(if small { 10.0 } else { 16.0 })
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .motion(motion::NAV_COLOR)
+        .role("tab")
+        .label(label.to_string())
+        .on_press(pick)
+        .child(nav_text(label, on, font))
+}
+
 /// A nav word with something small after it (a count), over the same bar.
 pub fn nav_word_with(
     key: String,
@@ -184,14 +260,10 @@ pub fn nav_word_with(
     font: TextStyle,
     pick: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let word = text(label.to_string())
-        .font(font)
-        .color(if on { theme::bright() } else { theme::mute() });
-    let word = if on { word.text_shadow(0.0, 0.0, 14.0, Color::WHITE.alpha(0.6)) } else { word };
-    let small = font.size < 14.0;
+    let word = nav_text(label, on, font);
+    let (pad, small) = nav_pad(font);
     // The bar overhangs the word a little; the padding that makes room for it
     // is there on every word, so lighting one up never moves its neighbours.
-    let pad = if small { 4.0 } else { 8.0 };
     let bar = el()
         .key(format!("{key}/bar"))
         .w_full()

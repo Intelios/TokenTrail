@@ -935,6 +935,54 @@ mod tests {
         }
     }
 
+    /// The header's lit bar is one piece: changing pages glides it from the
+    /// old nav word to the new one instead of fading two bars in place.
+    #[test]
+    fn the_nav_bar_glides_between_header_words() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        s.overview = Some(Arc::new(fixture::overview(Range::All)));
+        s.models.page = Some(Arc::new(fixture::models(Range::All)));
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        let bar = |rt: &Runtime<State>| rt.presented("nav/bar").expect("the bar is drawn").0;
+        let word = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("{key} is drawn")).0;
+        let under = |bar: [f32; 4], word: [f32; 4]| {
+            (bar[0] - (word[0] + 8.0)).abs() < 0.5
+                && (bar[0] + bar[2] - (word[0] + word[2] - 8.0)).abs() < 0.5
+                && (bar[1] + bar[3] - (word[1] + word[3])).abs() < 0.5
+        };
+
+        let overview = word(&rt, "nav/overview");
+        let start = bar(&rt);
+        assert!(under(start, overview), "the first frame has the bar under overview: {start:?} vs {overview:?}");
+
+        let (cx, cy) = rt.find("nav/models").expect("models is in the header");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let mid = bar(&rt);
+        let models = word(&rt, "nav/models");
+        let target = models[0] + 8.0;
+        assert!(
+            mid[0] > start[0] + 0.5 && mid[0] < target - 0.5,
+            "the bar is partway to models: start {start:?}, mid {mid:?}, target {target}"
+        );
+        settle(&mut rt);
+        let end = bar(&rt);
+        let models = word(&rt, "nav/models");
+        assert!(under(end, models), "the bar lands under models: {end:?} vs {models:?}");
+
+        // Settings sits at the other end of the header, over the same bar.
+        let (sx, sy) = rt.find("nav/settings").expect("settings is in the header");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        settle(&mut rt);
+        let end = bar(&rt);
+        let settings = word(&rt, "nav/settings");
+        assert!(under(end, settings), "the bar lands under settings: {end:?} vs {settings:?}");
+    }
+
     #[test]
     fn a_row_opens_its_card_and_back_finds_the_list_as_it_was() {
         let mut rt = models_runtime();
