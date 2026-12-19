@@ -28,7 +28,7 @@ use tt_core::store::Store;
 
 use crate::service::{Command, Export, Shared, Status};
 use crate::settings::{SettingsUi, Tab};
-use crate::view_prefs::{MeasurePref, RangePref, ViewPrefs};
+use crate::view_prefs::{MeasurePref, RangePref, ViewPrefs, WindowSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -879,6 +879,8 @@ pub struct State {
     /// The system's Reduce Motion, as the last view saw it: figures then
     /// show their values at once.
     pub reduce_motion: Cell<bool>,
+    /// The last normal content size the window reported, for the next launch.
+    window_size: Option<WindowSize>,
     remembered: ViewPrefs,
     overview_query: Latest<Result<OverviewPage, String>>,
 }
@@ -934,6 +936,7 @@ impl State {
             history: Vec::new(),
             counter: None,
             reduce_motion: Cell::new(false),
+            window_size: None,
             remembered,
             overview_query: Latest::default(),
         }
@@ -1223,8 +1226,27 @@ impl State {
         self.shared.set_waker(waker);
     }
 
-    /// Wait for queued view-choice saves before the app leaves.
+    /// Keep the latest normal size; zoomed, full-screen and minimised reports
+    /// leave the last normal one in place. Nothing on screen depends on this.
+    pub fn note_window_geometry(&mut self, geometry: rune::WindowGeometry) -> bool {
+        if let Some(size) = WindowSize::from_report(
+            geometry.physical_size,
+            geometry.scale_factor,
+            geometry.has_output,
+            geometry.maximized,
+            geometry.full_screen,
+        ) {
+            self.window_size = Some(size);
+        }
+        false
+    }
+
+    /// Wait for queued view-choice saves before the app leaves. The window's
+    /// last normal size goes in first, when the window ever reported one.
     pub fn flush_prefs(&mut self) {
+        if let Some(size) = self.window_size.take() {
+            self.remembered.set_window_size(size);
+        }
         self.remembered.flush();
     }
 
@@ -2444,6 +2466,30 @@ mod tests {
 
     fn state_at(path: &std::path::Path) -> State {
         State::with_prefs(Arc::new(Shared::default()), rune::prefs::Prefs::at(path))
+    }
+
+    #[test]
+    fn closing_saves_the_last_normal_window_size() {
+        use crate::view_prefs::{load_window_size, WindowSize};
+
+        let dir = scratch();
+        let path = dir.join("prefs.json");
+        {
+            let mut s = state_at(&path);
+            let normal = rune::WindowGeometry::from_parts((2600, 1400), 2.0, true, false, false);
+            assert!(!s.note_window_geometry(normal), "geometry does not redraw the page");
+            s.note_window_geometry(rune::WindowGeometry::from_parts((2880, 1800), 2.0, true, true, false));
+            s.note_window_geometry(rune::WindowGeometry::from_parts((2880, 1800), 2.0, true, false, true));
+            s.flush_prefs();
+        }
+        let saved = Some(WindowSize { width: 1300, height: 700 });
+        assert_eq!(load_window_size(&rune::prefs::Prefs::at(&path)), saved);
+
+        let mut s = state_at(&path);
+        s.flush_prefs();
+        drop(s);
+        assert_eq!(load_window_size(&rune::prefs::Prefs::at(&path)), saved, "no report leaves the saved size alone");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

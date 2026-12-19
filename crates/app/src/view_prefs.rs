@@ -14,6 +14,112 @@ use tt_core::pages::overview::Range;
 
 use crate::state::{Measure, MODEL_RANGES, TREND_RANGES, WACKCHATTER_RANGES, WACKCODE_RANGES};
 
+pub const DEFAULT_WINDOW_SIZE: WindowSize = WindowSize { width: 1240, height: 820 };
+pub const MIN_WINDOW_SIZE: WindowSize = WindowSize { width: 940, height: 640 };
+
+const WINDOW_SIZE_KEY: &str = "window.size";
+const MAX_WINDOW_SIZE: u32 = 16_384;
+
+/// The window's content area in whole logical points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowSize {
+    pub fn points(self) -> (f32, f32) {
+        (self.width as f32, self.height as f32)
+    }
+
+    pub fn at_least(self, min: WindowSize) -> WindowSize {
+        WindowSize { width: self.width.max(min.width), height: self.height.max(min.height) }
+    }
+
+    /// A normal window report as logical points; zoomed, full-screen, minimised
+    /// and output-less reports say nothing about the size to remember.
+    pub fn from_report(
+        physical: (u32, u32),
+        scale: f64,
+        has_output: bool,
+        maximized: bool,
+        full_screen: bool,
+    ) -> Option<WindowSize> {
+        if !has_output || maximized || full_screen {
+            return None;
+        }
+        let width = rounded_points(physical.0, scale)?;
+        let height = rounded_points(physical.1, scale)?;
+        Some(WindowSize { width: width.min(MAX_WINDOW_SIZE), height: height.min(MAX_WINDOW_SIZE) })
+    }
+
+    /// Keep the size when it fits the display's work area, else shrink it to fit;
+    /// the supported minimum wins over a display smaller than the app needs.
+    /// `chrome` is what the native frame adds around the content, in points.
+    pub fn fit_to_work_area(
+        self,
+        physical: (u32, u32),
+        scale: f64,
+        chrome: (f32, f32),
+        min: WindowSize,
+    ) -> Option<WindowSize> {
+        let available = WindowSize {
+            width: floored_points(physical.0, scale, chrome.0)?,
+            height: floored_points(physical.1, scale, chrome.1)?,
+        };
+        Some(WindowSize {
+            width: min.width.max(self.width.min(available.width)),
+            height: min.height.max(self.height.min(available.height)),
+        })
+    }
+}
+
+/// Read before the window exists, so the first frame opens at the saved size.
+/// Missing, malformed and out-of-range values are ignored.
+pub fn load_window_size(prefs: &Prefs) -> Option<WindowSize> {
+    prefs
+        .get::<String>(WINDOW_SIZE_KEY)
+        .and_then(|token| window_size_from_token(&token))
+        .map(|size| size.at_least(MIN_WINDOW_SIZE))
+}
+
+fn rounded_points(pixels: u32, scale: f64) -> Option<u32> {
+    if pixels == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let points = (f64::from(pixels) / scale).round();
+    if !points.is_finite() || points < 1.0 {
+        return None;
+    }
+    Some(points.min(f64::from(u32::MAX)) as u32)
+}
+
+fn floored_points(pixels: u32, scale: f64, chrome: f32) -> Option<u32> {
+    if pixels == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let chrome = if chrome.is_finite() { f64::from(chrome).max(0.0) } else { 0.0 };
+    let points = (f64::from(pixels) / scale - chrome).floor();
+    if !points.is_finite() {
+        return None;
+    }
+    Some(points.clamp(0.0, f64::from(u32::MAX)) as u32)
+}
+
+fn window_size_token(size: WindowSize) -> String {
+    format!("{}x{}", size.width, size.height)
+}
+
+fn window_size_from_token(token: &str) -> Option<WindowSize> {
+    let (width, height) = token.split_once('x')?;
+    let width: u32 = width.parse().ok()?;
+    let height: u32 = height.parse().ok()?;
+    if width == 0 || height == 0 || width > MAX_WINDOW_SIZE || height > MAX_WINDOW_SIZE {
+        return None;
+    }
+    Some(WindowSize { width, height })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangePref {
     Overview,
@@ -125,6 +231,7 @@ enum Update {
     Range(RangePref, Range),
     Measure(MeasurePref, Measure),
     HighlightPinned(bool),
+    WindowSize(WindowSize),
     Flush(Sender<()>),
 }
 
@@ -161,6 +268,9 @@ impl ViewPrefs {
                     Update::HighlightPinned(on) => {
                         let _ = prefs.set("view.projects.highlight-pinned", &on);
                     }
+                    Update::WindowSize(size) => {
+                        let _ = prefs.set(WINDOW_SIZE_KEY, &window_size_token(size));
+                    }
                     Update::Flush(done) => {
                         let _ = done.send(());
                     }
@@ -185,6 +295,10 @@ impl ViewPrefs {
 
     pub fn set_highlight_pinned(&mut self, on: bool) {
         self.send(Update::HighlightPinned(on));
+    }
+
+    pub fn set_window_size(&mut self, size: WindowSize) {
+        self.send(Update::WindowSize(size));
     }
 
     /// Wait until every earlier save has finished. Called on close and quit,
@@ -320,5 +434,68 @@ mod tests {
         let mut raw = Prefs::memory();
         raw.set("view.activity.peak-window", "7d").unwrap();
         assert_eq!(ViewPrefs::load(&raw).range(RangePref::PeakWindow), Range::All);
+    }
+
+    #[test]
+    fn a_window_size_round_trips_through_the_prefs_file() {
+        let path = scratch("window-size");
+        let mut prefs = ViewPrefs::start(Prefs::at(&path));
+        prefs.set_window_size(WindowSize { width: 1333, height: 777 });
+        prefs.flush();
+        assert_eq!(load_window_size(&Prefs::at(&path)), Some(WindowSize { width: 1333, height: 777 }));
+        drop(prefs);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_bad_and_undersized_window_sizes_are_handled() {
+        let mut raw = Prefs::memory();
+        assert_eq!(load_window_size(&raw), None);
+        for bad in ["", "junk", "0x700", "1200x0", "-10x700", "1200x700x1", "99999x700"] {
+            raw.set(WINDOW_SIZE_KEY, bad).unwrap();
+            assert_eq!(load_window_size(&raw), None, "{bad:?} is ignored");
+        }
+        raw.set(WINDOW_SIZE_KEY, "900x500").unwrap();
+        assert_eq!(load_window_size(&raw), Some(MIN_WINDOW_SIZE));
+    }
+
+    #[test]
+    fn a_window_report_counts_only_normal_logical_sizes() {
+        let size = WindowSize::from_report((2480, 1640), 2.0, true, false, false);
+        assert_eq!(size, Some(WindowSize { width: 1240, height: 820 }));
+        for report in [
+            ((2480, 1640), 2.0, false, false, false),
+            ((2480, 1640), 2.0, true, true, false),
+            ((2480, 1640), 2.0, true, false, true),
+            ((0, 0), 2.0, true, false, false),
+            ((2480, 1640), 0.0, true, false, false),
+            ((2480, 1640), f64::NAN, true, false, false),
+        ] {
+            assert_eq!(WindowSize::from_report(report.0, report.1, report.2, report.3, report.4), None);
+        }
+    }
+
+    #[test]
+    fn a_window_size_fits_the_work_area_without_going_below_the_minimum() {
+        let saved = WindowSize { width: 1600, height: 1000 };
+        assert_eq!(
+            saved.fit_to_work_area((2880, 1620), 2.0, (0.0, 0.0), MIN_WINDOW_SIZE),
+            Some(WindowSize { width: 1440, height: 810 })
+        );
+        assert_eq!(
+            saved.fit_to_work_area((2880, 1620), 2.0, (8.0, 40.0), MIN_WINDOW_SIZE),
+            Some(WindowSize { width: 1432, height: 770 }),
+            "the native frame has to fit too"
+        );
+        assert_eq!(
+            WindowSize { width: 1200, height: 700 }.fit_to_work_area((2880, 1620), 2.0, (0.0, 0.0), MIN_WINDOW_SIZE),
+            Some(WindowSize { width: 1200, height: 700 })
+        );
+        assert_eq!(
+            saved.fit_to_work_area((1200, 900), 2.0, (0.0, 0.0), MIN_WINDOW_SIZE),
+            Some(MIN_WINDOW_SIZE),
+            "the minimum wins on a display too small for it"
+        );
+        assert_eq!(saved.fit_to_work_area((0, 0), 2.0, (0.0, 0.0), MIN_WINDOW_SIZE), None);
     }
 }

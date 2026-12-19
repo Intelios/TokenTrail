@@ -25,6 +25,7 @@ use tt_core::pages::overview::Range;
 
 use crate::service::{Options, Shared};
 use crate::state::{Measure, Page, Place, State};
+use crate::view_prefs::{DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE};
 
 static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-ExtraLight.ttf"),
@@ -86,8 +87,9 @@ fn main() {
     }
 
     let prefs = if headless { rune::prefs::Prefs::memory() } else { rune::prefs::Prefs::open(APP_ID) };
-    let mut spec = AppSpec::without_init("TokenTrail", (1240.0, 820.0), view);
-    spec.min_size = Some((940.0, 640.0));
+    let start_size = view_prefs::load_window_size(&prefs).unwrap_or(DEFAULT_WINDOW_SIZE);
+    let mut spec = AppSpec::without_init("TokenTrail", start_size.points(), view);
+    spec.min_size = Some(MIN_WINDOW_SIZE.points());
     spec.fonts = FONTS;
     spec.families = ("Geist", "Geist Mono");
     spec.scenes = SCENES;
@@ -99,8 +101,27 @@ fn main() {
     spec.with_init(move || State::with_prefs(shared, prefs))
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
         .on_open_url(state::open_url)
+        .on_window_geometry(|s: &mut State, geometry, _| s.note_window_geometry(geometry))
         .on_close(|s: &mut State, _| s.flush_prefs())
         .on_quit(|s: &mut State, _| s.flush_prefs())
+        .on_window({
+            let mut fit_initial = Some(start_size);
+            move |handle: &rune::WindowHandle| {
+                let Some(size) = fit_initial.take() else { return };
+                let Some(display) = handle.display() else { return };
+                let (width, height) = size.points();
+                let chrome = handle.outer_size().map_or((0.0, 0.0), |(outer_w, outer_h)| {
+                    ((outer_w - width).max(0.0), (outer_h - height).max(0.0))
+                });
+                let (_, work_area) = display.work_area();
+                let Some(fitted) = size.fit_to_work_area(work_area, display.scale, chrome, MIN_WINDOW_SIZE) else {
+                    return;
+                };
+                if fitted != size {
+                    handle.resize_instant(fitted.points());
+                }
+            }
+        })
         .run();
 }
 
