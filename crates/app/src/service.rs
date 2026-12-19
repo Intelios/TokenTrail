@@ -609,6 +609,11 @@ mod tests {
     }
 
     #[test]
+    fn the_licence_shipped_is_the_one_the_prices_came_with() {
+        assert_eq!(include_str!("../assets/LICENSE.models.dev").replace("\r\n", "\n"), prices::LICENSE.replace("\r\n", "\n"));
+    }
+
+    #[test]
     fn what_models_dev_said_is_written_and_a_failure_changes_nothing() {
         let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
         let shared = Arc::new(Shared::default());

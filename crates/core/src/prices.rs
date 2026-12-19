@@ -19,6 +19,9 @@ const HOURLY: i64 = 3_600_000;
 /// The most of a feed that is read. It was 7.8 MB in December 2026, and grows.
 const MOST: u64 = 32 * 1024 * 1024;
 
+/// models.dev's licence, which goes where its prices do.
+pub use wackcore_catalog::DATA_LICENSE as LICENSE;
+
 /// The watermark that says when models.dev last answered, epoch ms.
 pub const CHECKED_AT: &str = "prices_checked_at";
 

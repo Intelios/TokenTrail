@@ -47,11 +47,12 @@ Many of these tools delete their own logs after a while. TokenTrail keeps its ow
 - **WackCode** and **WackChatter**: a page each for what only they record
 - **Settings**: merge or rename models, group projects, hide what you don't want to see, and export everything as CSV or JSON
 
-Costs are estimates at API list prices, not what a subscription charges you.
+Costs are estimates at API list prices, not what a subscription charges you. The prices come from [models.dev](https://models.dev), so a new model gets one without an update to TokenTrail.
 
 ## Private by design
 
-- Everything stays **on your machine**: no accounts, no telemetry, no cloud.
+- Your usage stays **on your machine**: no accounts, no telemetry, no cloud.
+- TokenTrail downloads one thing: the public price list from [models.dev](https://models.dev), once a day, or hourly on the first day you use a model it has no price for. The request says which version of TokenTrail is asking and which list it already has, and nothing about you. You can turn it off in **Settings › Sources**.
 - Your tools' files and databases are opened **read-only**. TokenTrail never writes to them.
 - Your history lives in TokenTrail's own local database, which you can export at any time.
 
@@ -88,4 +89,4 @@ Rust, with a native interface drawn on the GPU by [Rune](https://github.com/anom
 
 ## License
 
-[MIT](LICENSE): do whatever you want with it.
+[MIT](LICENSE): do whatever you want with it. The model prices are from [models.dev](https://models.dev), also [MIT](crates/app/assets/LICENSE.models.dev).
