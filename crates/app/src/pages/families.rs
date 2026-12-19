@@ -12,6 +12,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
 use crate::state::{MODEL_RANGES, Measure as UiMeasure, State};
 use crate::theme::{self, GUTTER};
+use crate::aurora::Palette;
 use crate::widgets::family_chart;
 use crate::widgets::marks;
 
@@ -99,16 +100,21 @@ pub fn figures(page: &FamiliesPage, ui_m: UiMeasure) -> Vec<(String, f64)> {
     f
 }
 
-pub fn wash(s: &State) -> Option<Color> {
-    if s.place() != crate::state::Place::Page(crate::state::Page::Families) {
+/// The colours behind a family page: the open card's, or the list's leaders.
+pub fn palette(s: &State) -> Option<Palette> {
+    if s.page != crate::state::Page::Families {
         return None;
+    }
+    if s.families.card.is_some() {
+        let card = s.families.card_page()?;
+        return Palette::families([(card.family.as_str(), card.color_rank)]);
     }
     let page = s.families.page.as_deref()?;
     let m = ui_measure(s.families.measure);
-    sorted(page, m)
-        .into_iter()
-        .find(|r| !r.is_other && value(r, m) > 0.0)
-        .map(|r| theme::family_color(&r.family, r.color_rank))
+    let rows = sorted(page, m);
+    Palette::families(
+        rows.iter().filter(|r| !r.is_other && value(r, m) > 0.0).map(|r| (r.family.as_str(), r.color_rank)),
+    )
 }
 
 pub fn view(s: &State, _cx: &mut Cx<State>) -> El {

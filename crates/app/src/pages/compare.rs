@@ -17,6 +17,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
 use crate::state::{CompareLens, CompareSide, MODEL_RANGES, Page, RaceMode, State};
 use crate::theme::{self, GUTTER, ProjectColors};
+use crate::aurora::Palette;
 use crate::widgets::{compare_chart, marks};
 
 fn tokens(v: f64) -> String {
@@ -59,15 +60,15 @@ pub fn figures(page: &ComparePage, flipped: bool) -> Vec<(String, f64)> {
     out
 }
 
-/// The two corner washes, one from each model's family colour.
-pub fn washes(s: &State) -> Option<(Color, Color)> {
+/// The two colours behind the page, each model's on its own side.
+pub fn palette(s: &State) -> Option<Palette> {
     if s.place() != crate::state::Place::Page(Page::Compare) {
         return None;
     }
     let page = s.compare.page.as_deref()?;
     let m = page.matchup.as_ref()?.oriented(s.compare.flipped());
     let tints = tinted(s, page);
-    Some((tints.color(&m.first.model), tints.color(&m.second.model)))
+    Some(Palette::sides(tints.color(&m.first.model), tints.color(&m.second.model)))
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {

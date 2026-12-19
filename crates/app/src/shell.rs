@@ -5,6 +5,7 @@ use std::f32::consts::PI;
 
 use rune::{Anim, Color, Cursor, Cx, El, TextStyle, Transition, Tx, col, el, row, text};
 
+use crate::aurora::Palette;
 use crate::format;
 use crate::motion;
 use crate::service::Status;
@@ -33,19 +34,10 @@ pub fn rise(el: El, k: usize) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
     let mut root = col().w_full().h_full().fill(theme::bg()).child(header(s, cx)).child(body);
-    // A model, project or trends page glows faintly from the top-left corner in its
-    // colour (the leader's, on a list), springing to a new one as it changes.
-    // It lies over everything, screened: black takes the tint, white stays
-    // white, and whatever scrolls or pins under it is tinted alike, so no
-    // band ever shows an edge against it.
-    if let Some(c) = crate::pages::models::wash(s)
-        .or_else(|| crate::pages::families::wash(s))
-        .or_else(|| crate::pages::projects::wash(s))
-        .or_else(|| crate::pages::trends::wash(s))
-        .or_else(|| crate::pages::activity::wash(s))
-        .or_else(|| crate::pages::wackcode::wash(s))
-        .or_else(|| crate::pages::settings::wash(s))
-    {
+    // The colours a page is led by move behind it, drawn by the window's last
+    // pass. Settings is for editing, so its corner only glows.
+    s.swirl.show(palette(s));
+    if let Some(c) = crate::pages::settings::wash(s) {
         root = root.child(
             el().key("wash")
                 .absolute(0.0, 0.0)
@@ -56,36 +48,23 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
                 .radial_gradient([0.08, 0.0], [900.0, 560.0], [(0.0, c.alpha(0.18)), (0.72, Color::TRANSPARENT)]),
         );
     }
-    if let Some((left, right)) = crate::pages::compare::washes(s) {
-        for (key, color, at) in [("wash/a", left, [0.04, 0.0]), ("wash/b", right, [0.96, 0.0])] {
-            root = root.child(
-                el().key(key)
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h(600.0)
-                    .inert()
-                    .blend_mode(rune::BlendMode::Screen)
-                    .radial_gradient(at, [760.0, 520.0], [(0.0, color.alpha(0.12)), (0.72, Color::TRANSPARENT)]),
-            );
-        }
-    }
-    if let Some((left, right)) = crate::pages::wackchatter::washes(s) {
-        for (key, color, at, size) in [
-            ("wc-wash/a", left, [0.10, 0.0], [900.0, 560.0]),
-            ("wc-wash/b", right, [0.85, 0.10], [640.0, 480.0]),
-        ] {
-            root = root.child(
-                el().key(key)
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h(640.0)
-                    .inert()
-                    .blend_mode(rune::BlendMode::Screen)
-                    .radial_gradient(at, size, [(0.0, color.alpha(0.10)), (0.72, Color::TRANSPARENT)]),
-            );
-        }
-    }
     root
+}
+
+/// The colours behind the page on screen.
+fn palette(s: &State) -> Option<Palette> {
+    use crate::pages::{activity, compare, families, models, projects, trends, wackchatter, wackcode};
+    match s.page {
+        Page::Overview | Page::Settings => None,
+        Page::Models => models::palette(s),
+        Page::Families => families::palette(s),
+        Page::Projects => projects::palette(s),
+        Page::Trends => trends::palette(s),
+        Page::Activity => activity::palette(s),
+        Page::Compare => compare::palette(s),
+        Page::WackCode => wackcode::palette(s),
+        Page::WackChatter => wackchatter::palette(s),
+    }
 }
 
 fn header(s: &State, cx: &mut Cx<State>) -> El {

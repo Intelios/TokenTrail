@@ -16,6 +16,7 @@ use crate::pages::projects::{color_dot, display_path, swatches};
 use crate::shell::{dot, figure, nav_word, rise};
 use crate::state::{MODEL_RANGES, Page, ProjectCardUi, SessionSort, State};
 use crate::theme::{self, GUTTER, ProjectColors};
+use crate::aurora::Palette;
 use crate::widgets::daily_bars::{self, Layers, Series};
 use crate::widgets::glyphs::{self, Fact};
 use crate::widgets::marks::{self, Tints};
@@ -44,10 +45,10 @@ fn colors(s: &State, card: &ProjectCard) -> (Color, bool) {
     (c, pin.is_some())
 }
 
-/// The colour the card washes its corner in.
-pub fn wash(s: &State) -> Option<Color> {
+/// The colour behind the card.
+pub fn palette(s: &State) -> Option<Palette> {
     let card = s.projects.card_page()?;
-    Some(colors(s, card).0)
+    Some(Palette::one(colors(s, card).0))
 }
 
 /// The figures that count when the card opens or its range moves, by key.

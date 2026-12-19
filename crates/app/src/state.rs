@@ -27,6 +27,7 @@ use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, Wack
 use tt_core::store::Store;
 use tt_core::weights::Weights;
 
+use crate::aurora::Swirl;
 use crate::service::{Command, Export, Shared, Status};
 use crate::settings::{SettingsUi, Tab};
 use crate::view_prefs::{MeasurePref, RangePref, ViewPrefs, WindowSize};
@@ -884,6 +885,8 @@ pub struct State {
     /// The system's Reduce Motion, as the last view saw it: figures then
     /// show their values at once.
     pub reduce_motion: Cell<bool>,
+    /// The moving colour behind the page, shared with the pass that draws it.
+    pub swirl: Rc<Swirl>,
     /// The last normal content size the window reported, for the next launch.
     window_size: Option<WindowSize>,
     pub(crate) remembered: ViewPrefs,
@@ -941,6 +944,7 @@ impl State {
             history: Vec::new(),
             counter: None,
             reduce_motion: Cell::new(false),
+            swirl: Rc::default(),
             window_size: None,
             remembered,
             overview_query: Latest::default(),
@@ -2319,6 +2323,8 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
 
     changed |= poll_settings(s, t, tx);
+
+    s.swirl.step(!s.reduce_motion.get(), t, tx);
 
     if s.shared.running.load(Ordering::SeqCst) {
         let synced = s.shared.synced_at.load(Ordering::SeqCst);

@@ -13,6 +13,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{nav_word, rise};
 use crate::state::{Page, State, TREND_RANGES};
 use crate::theme::{self, GUTTER};
+use crate::aurora::Palette;
 use crate::widgets::marks::Tints;
 use crate::widgets::{months, ridge, seats};
 
@@ -30,14 +31,14 @@ fn tints(page: &TrendsPage) -> Tints {
     Tints::new(page.model_order.iter().map(String::as_str))
 }
 
-/// The colour the page washes its corner in: the model holding #1.
-pub fn wash(s: &State) -> Option<Color> {
+/// The colours behind the page: the models holding the top seats.
+pub fn palette(s: &State) -> Option<Palette> {
     if s.page != Page::Trends {
         return None;
     }
     let page = s.trends.page.as_deref()?;
-    let holder = page.seats.first()?.runs.last()?;
-    Some(tints(page).color(&holder.model))
+    let tints = tints(page);
+    Palette::families(page.seats.iter().filter_map(|s| s.runs.last()).map(|r| tints.of(&r.model)))
 }
 
 fn range_label(r: Range) -> &'static str {

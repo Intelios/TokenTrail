@@ -13,6 +13,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
 use crate::state::{Page, State};
 use crate::theme::{self, GUTTER};
+use crate::aurora::Palette;
 use crate::widgets::columns;
 use crate::widgets::glyphs::{self, ActivityIcon};
 use crate::widgets::marks::{self, Tints};
@@ -66,14 +67,14 @@ fn tints(page: &ActivityPage) -> Tints {
     Tints::new(page.model_order.iter().map(String::as_str))
 }
 
-/// The colour the page washes its corner in: the selected window's #1 peak.
-pub fn wash(s: &State) -> Option<Color> {
+/// The colours behind the page: the selected window's top peaks.
+pub fn palette(s: &State) -> Option<Palette> {
     if s.page != Page::Activity {
         return None;
     }
     let page = s.activity.page.as_deref()?;
-    let top = page.peaks_for(s.activity.window).first()?;
-    Some(tints(page).color(&top.model))
+    let tints = tints(page);
+    Palette::families(page.peaks_for(s.activity.window).iter().map(|p| tints.of(&p.model)))
 }
 
 fn range_label(r: Range) -> &'static str {

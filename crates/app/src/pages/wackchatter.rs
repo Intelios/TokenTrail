@@ -18,6 +18,7 @@ use crate::service::Command;
 use crate::shell::{dot, figure, nav_word, rise};
 use crate::state::{Page, State, WACKCHATTER_RANGES};
 use crate::theme::{self, GUTTER};
+use crate::aurora::Palette;
 use crate::widgets::columns::{self, Geometry, Scale};
 use crate::widgets::marks;
 
@@ -174,10 +175,11 @@ pub fn figures(lib: &WackChatterLibrary, r: &WackChatterRange) -> Vec<(String, f
     out
 }
 
-/// The page's two corner washes: WackChatter lime and the range's top aura,
-/// or the linked character's aura.
-pub fn washes(s: &State) -> Option<(Color, Color)> {
-    (s.page == Page::WackChatter).then(|| {
+/// The colours behind the page: WackChatter lime and the range's top aura, or
+/// the linked character's aura.
+pub fn palette(s: &State) -> Option<Palette> {
+    (s.page == Page::WackChatter).then_some(())?;
+    Palette::ranked({
         let top = linked_character(s)
             .or_else(|| {
                 s.wackchatter
@@ -188,7 +190,7 @@ pub fn washes(s: &State) -> Option<(Color, Color)> {
             })
             .map(|id| character_color(s.wackchatter.library.as_deref(), id))
             .unwrap_or_else(lime);
-        (lime(), top)
+        [lime(), top]
     })
 }
 

@@ -13,6 +13,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
 use crate::state::{MODEL_RANGES, Page, ProjectsSort, ProjectsUi, State};
 use crate::theme::{self, GUTTER, ProjectColors};
+use crate::aurora::Palette;
 use crate::widgets::marks::{self, Tints};
 use crate::widgets::project_stack::{self, Look};
 use crate::widgets::glyphs;
@@ -101,19 +102,20 @@ pub fn figures(page: &ProjectsPage, ui: &ProjectsUi) -> Vec<(String, f64)> {
     ]
 }
 
-/// The colour the list washes its corner in: its top project's.
-pub fn wash(s: &State) -> Option<Color> {
+/// The colours behind a project page: the open card's, or the list's top
+/// projects'.
+pub fn palette(s: &State) -> Option<Palette> {
     if s.page != Page::Projects {
         return None;
     }
     if s.projects.card.is_some() {
-        return crate::pages::project_card::wash(s);
+        return crate::pages::project_card::palette(s);
     }
     let page = s.projects.page.as_deref()?;
     let shown = shown(page, &s.projects);
     let paints = Paints::new(page, &s.projects);
-    let top = (0..page.rows.len()).find(|&i| shown[i] && page.rows[i].project != "unknown")?;
-    Some(paints.color(page, top))
+    let top = (0..page.rows.len()).filter(|&i| shown[i] && page.rows[i].project != "unknown");
+    Palette::ranked(top.map(|i| paints.color(page, i)))
 }
 
 fn value(r: &ProjectRow, sort: ProjectsSort) -> f64 {

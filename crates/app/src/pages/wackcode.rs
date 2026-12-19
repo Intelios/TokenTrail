@@ -22,6 +22,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{dot, figure, nav_word, rise};
 use crate::state::{Page, State, WACKCODE_RANGES};
 use crate::theme::{self, GUTTER, ProjectColors};
+use crate::aurora::Palette;
 use crate::widgets::columns::{self, Geometry, Scale};
 use crate::widgets::marks::{self, Tints};
 
@@ -139,9 +140,9 @@ pub fn figures(page: &WackCodePage) -> Vec<(String, f64)> {
     out
 }
 
-/// The page's corner wash is WackCode's cyan.
-pub fn wash(s: &State) -> Option<Color> {
-    (s.page == Page::WackCode).then_some(cyan())
+/// Behind the page is WackCode's cyan.
+pub fn palette(s: &State) -> Option<Palette> {
+    (s.page == Page::WackCode).then(|| Palette::one(cyan()))
 }
 
 pub fn view(s: &State, _cx: &mut Cx<State>) -> El {

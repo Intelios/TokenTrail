@@ -4,6 +4,7 @@
 // A release build on Windows is a window, with no console behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod aurora;
 mod fixture;
 mod format;
 #[cfg(target_os = "macos")]
@@ -102,8 +103,10 @@ fn main() {
     // twice, AppKit's own and Rune's, and the window sprang straight back.
     spec.with_init(move || State::with_prefs(shared, prefs))
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
+        .compositor(aurora::Aurora::default())
         .on_open_url(state::open_url)
         .on_window_geometry(|s: &mut State, geometry, _| s.note_window_geometry(geometry))
+        .on_focus(|s: &mut State, on, tx| s.swirl.focus(on, tx))
         .on_close(|s: &mut State, _| s.flush_prefs())
         .on_quit(|s: &mut State, _| s.flush_prefs())
         .on_window({
@@ -2671,8 +2674,38 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert!(rt.find("wackchatter/stats").is_some(), "the matching library shows its stats");
-        let (_, aura) = crate::pages::wackchatter::washes(&rt.state).unwrap();
+        let [_, aura, _] = crate::pages::wackchatter::palette(&rt.state).unwrap().colors();
         assert_eq!(aura, rune::Color::srgb(0xe6c46e), "the linked character tints the page");
+    }
+
+    // ── the moving colour ───────────────────────────────────────────────
+
+    #[test]
+    fn the_colour_moves_without_building_the_page_again() {
+        let mut rt = models_runtime();
+        settle(&mut rt);
+        // Whatever the page itself had to say is said.
+        poll_once(&mut rt, 1.0);
+        let (from, commits) = (rt.state.swirl.at(), rt.stats.commits);
+        for i in 1..=60 {
+            let t = 1.0 + i as f64 / 60.0;
+            assert!(!state::poll(&mut rt.state, t, &mut rune::Tx::at(t)), "a step is no change to the page");
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.swirl.at() > from);
+        assert_eq!(rt.stats.commits, commits);
+    }
+
+    #[test]
+    fn overview_and_settings_have_no_moving_colour() {
+        for mut rt in [runtime(), settings_runtime(Tab::Models, (1240.0, 820.0))] {
+            settle(&mut rt);
+            let from = rt.state.swirl.at();
+            for i in 0..60 {
+                poll_once(&mut rt, i as f64 / 60.0);
+            }
+            assert_eq!(rt.state.swirl.at(), from, "{:?}", rt.state.page);
+        }
     }
 
     // ── settings ────────────────────────────────────────────────────────

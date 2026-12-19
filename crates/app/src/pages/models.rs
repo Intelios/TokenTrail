@@ -15,6 +15,7 @@ use crate::pages::overview::waiting;
 use crate::shell::{nav_word, rise};
 use crate::state::{MODEL_RANGES, Measure, State};
 use crate::theme::{self, GUTTER};
+use crate::aurora::Palette;
 use crate::widgets::marks::{self, Tints};
 use crate::widgets::share_bars::{self, Bar};
 use crate::widgets::{feed, glyphs, logos, sparkline};
@@ -93,17 +94,17 @@ pub fn sorted(page: &ModelsPage, m: Measure, show: Option<Weights>) -> Vec<&Mode
     rows
 }
 
-/// The colour a model page washes its corner in: the open card's model, or
-/// the list's leader under its measure.
-pub fn wash(s: &State) -> Option<Color> {
+/// The colours behind a model page: the open card's model, or the list's
+/// leaders under its measure.
+pub fn palette(s: &State) -> Option<Palette> {
     if s.page != crate::state::Page::Models {
         return None;
     }
     let page = s.models.page.as_deref();
     let tints = Tints::new(page.into_iter().flat_map(|p| p.rows.iter().map(|r| r.model.as_str())));
     match s.models.card.as_ref() {
-        Some(card) => Some(tints.color(&card.model)),
-        None => sorted(page?, s.models.measure, s.models.show).first().map(|r| tints.color(&r.model)),
+        Some(card) => Palette::families([tints.of(&card.model)]),
+        None => Palette::families(sorted(page?, s.models.measure, s.models.show).iter().map(|r| tints.of(&r.model))),
     }
 }
 
