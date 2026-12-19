@@ -45,13 +45,19 @@ pub fn view(bars: &[Bar], total: f64, tints: &Tints, hover: Option<&str>) -> El 
         let pct = if total > 0.0 { format!("{}%", (b.value / total * 100.0).round() as i64) } else { "—".into() };
         let model = b.model.to_string();
         let hovered = model.clone();
-        let mut track = el().grow(1.0).h(10.0).radius(5.0).fill(Color::WHITE.alpha(0.04)).child(fill);
-        // The hovered bar gives its figure in full, frosted, over the end of
-        // its fill.
+        let mut track = el()
+            .key(format!("share/{}/track", b.model))
+            .grow(1.0)
+            .h(10.0)
+            .radius(5.0)
+            .fill(Color::WHITE.alpha(0.04))
+            .child(fill);
+        // The hovered bar gives its figure in full, frosted, centred over the
+        // track like TT1's, wherever its fill ends.
         if hover == Some(b.model) {
             track = track.child(
                 el().key(format!("share/{}/tip", b.model))
-                    .absolute_frac(share.max(0.02), 0.0)
+                    .absolute_frac(0.5, 0.0)
                     .ml(-75.0)
                     .mt(-34.0)
                     .w(150.0)

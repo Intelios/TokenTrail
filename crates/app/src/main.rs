@@ -1233,16 +1233,27 @@ mod tests {
     #[test]
     fn a_share_bar_gives_its_exact_figure_on_hover() {
         let mut rt = models_runtime();
-        let model = fixture::models(Range::All).rows[0].model.clone();
-        let (x, y) = rt.find(&format!("share/{model}")).expect("the leader's bar");
-        rt.pointer_move(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.models.share_hover.as_deref(), Some(model.as_str()));
-        assert!(rt.find(&format!("share/{model}/tip")).is_some(), "the exact figure shows");
-        rt.pointer_move(600.0, 760.0);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.models.share_hover, None);
-        assert!(rt.find(&format!("share/{model}/tip")).is_none());
+        let page = fixture::models(Range::All);
+        let top = crate::pages::models::sorted(&page, Measure::Tokens);
+        for i in [0usize, 5] {
+            let model = top[i].model.clone();
+            let (x, y) = rt.find(&format!("share/{model}")).expect("a top-six bar");
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.models.share_hover.as_deref(), Some(model.as_str()));
+            assert!(rt.find(&format!("share/{model}/tip")).is_some(), "the exact figure shows");
+            let track = rect_of(&rt, &format!("share/{model}/track"));
+            let tip = rect_of(&rt, &format!("share/{model}/tip"));
+            let (track_mid, tip_mid) = (track[0] + track[2] / 2.0, tip[0] + tip[2] / 2.0);
+            assert!(
+                (track_mid - tip_mid).abs() < 0.5,
+                "the tooltip is centred over the track, wherever the fill ends: track {track:?}, tip {tip:?}"
+            );
+            rt.pointer_move(600.0, 760.0);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.models.share_hover, None);
+            assert!(rt.find(&format!("share/{model}/tip")).is_none());
+        }
     }
 
     /// A model idle for a fortnight shows one quiet column for it, not
