@@ -1117,16 +1117,26 @@ impl Store {
             }
             schema::Layout::V2 => {}
         }
-        // Repair estimates priced by an older reprice_all implementation. Idempotent,
-        // and independent of whether the bundled pricing fingerprint changed.
-        conn.execute(
-            "UPDATE event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
-            [],
-        )?;
         let pricing = Pricing::new(prices::current(read_price_list(&conn)));
         // The accounting migration rebuilds the rollup itself when it runs.
         run_accounting_migration(&conn, &pricing)?;
         ensure_rollup(&conn)?;
+        // Repair estimates priced by an older reprice_all implementation. Idempotent,
+        // and independent of whether the bundled pricing fingerprint changed.
+        // Check the hourly rollup first (sub-millisecond) instead of scanning the
+        // entire event table on every launch.
+        let has_priced_estimated: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage_rollup WHERE estimated=1 AND priced=1)
+                 OR EXISTS(SELECT 1 FROM event WHERE ts < 0 AND estimated=1 AND cost_usd IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_priced_estimated {
+            conn.execute(
+                "UPDATE event SET cost_usd=NULL WHERE estimated=1 AND cost_usd IS NOT NULL",
+                [],
+            )?;
+        }
         if path != Path::new(":memory:") {
             migrate::compact(&conn);
         }
@@ -1711,20 +1721,22 @@ impl Store {
     /// seen and repositories that moved stay whole.
     pub fn ensure_project_aliases(&self) -> rusqlite::Result<usize> {
         let conn = self.writer();
-        seed_project_ignores(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        seed_project_ignores(&tx)?;
         let projects: Vec<String> = {
-            let mut stmt = conn.prepare_cached(
-                USED_FOLDERS,
-            )?;
+            let mut stmt = tx.prepare_cached(USED_FOLDERS)?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        let ignore_rules = load_ignore_rules(&tx)?;
+        let home = project_id::home_dir();
         let mut n = 0;
         for p in &projects {
-            n += fold_project_alias(&conn, p)?;
+            n += fold_project_alias_with(&tx, p, &ignore_rules, &home)?;
         }
-        remap_project_colors(&conn)?;
-        remap_project_stacks(&conn)?;
+        remap_project_colors(&tx)?;
+        remap_project_stacks(&tx)?;
+        tx.commit()?;
         Ok(n)
     }
 
@@ -2196,12 +2208,9 @@ fn now_ms() -> i64 {
 
 /// The mapping recorded for `name`, if any.
 fn alias_lookup(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT canonical FROM project_alias WHERE alias = ?1",
-        params![name],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
+    conn.prepare_cached("SELECT canonical FROM project_alias WHERE alias = ?1")?
+        .query_row(params![name], |r| r.get::<_, String>(0))
+        .optional()
 }
 
 /// The project a recorded folder counts under: its mapped target if one exists,
@@ -2228,10 +2237,10 @@ fn write_alias(conn: &Connection, alias: &str, canonical: &str) -> rusqlite::Res
     if alias.is_empty() || canonical.is_empty() || alias == canonical {
         return Ok(0);
     }
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO project_alias(alias, canonical) VALUES(?1, ?2) ON CONFLICT(alias) DO NOTHING",
-        params![alias, canonical],
-    )
+    )?
+    .execute(params![alias, canonical])
 }
 
 /// Write `alias -> canonical` even if a different mapping exists — used by pins and
@@ -2240,12 +2249,12 @@ fn force_alias(conn: &Connection, alias: &str, canonical: &str) -> rusqlite::Res
     if alias.is_empty() || canonical.is_empty() {
         return Ok(0);
     }
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO project_alias(alias, canonical) VALUES(?1, ?2)
          ON CONFLICT(alias) DO UPDATE SET canonical = excluded.canonical
          WHERE project_alias.canonical <> excluded.canonical",
-        params![alias, canonical],
-    )
+    )?
+    .execute(params![alias, canonical])
 }
 
 /// Write the same mapping for every spelling of one folder.
@@ -2273,6 +2282,27 @@ fn force_keys(conn: &Connection, keys: &[String], canonical: &str) -> rusqlite::
 /// ignore rule, the nearest repository root, and finally the folder itself.
 /// Runs on the caller's connection so ingest can fold inside its own transaction.
 fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize> {
+    let ignore_rules = load_ignore_rules(conn)?;
+    fold_project_alias_with(conn, folder, &ignore_rules, &project_id::home_dir())
+}
+
+fn fold_project_alias_with(
+    conn: &Connection,
+    folder: &str,
+    ignore_rules: &[String],
+    home: &Path,
+) -> rusqlite::Result<usize> {
+    // Fast path for already-ignored folders: `record_identity` is a no-op for
+    // `"unknown"`, so avoid walking the filesystem for `.git` metadata.
+    let direct_recorded = alias_lookup(conn, folder)?;
+    if direct_recorded.as_deref() == Some("unknown") {
+        let alias_key = project_id::normalize_project_path(folder);
+        if !alias_key.is_empty() && alias_key != folder {
+            write_alias(conn, &alias_key, "unknown")?;
+        }
+        return Ok(0);
+    }
+
     let repo = project_id::inspect(folder);
     // Rows are keyed by what `usage_event.project` actually stores, so the join
     // matches; the normalised spelling is written alongside it when it differs.
@@ -2284,7 +2314,7 @@ fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize
     // 1. A decision once recorded (by hand or by an earlier pass) is never
     //    recomputed. Look it up by the exact string the harness wrote, then by the
     //    normalised key, self-healing rows written before normalisation.
-    let recorded = alias_lookup(conn, folder)?.or({
+    let recorded = direct_recorded.or({
         if repo.alias_key != folder {
             alias_lookup(conn, &repo.alias_key)?
         } else {
@@ -2328,7 +2358,7 @@ fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize
     //    is not a project. Matched against the resolved target, so a scratch
     //    repository inside a temp tree is caught by the temp tree's rule.
     let target = repo.root.as_deref().unwrap_or(&key);
-    if project_ignored(conn, target)? {
+    if project_id::ignore_matches(ignore_rules, target, home) {
         return force_keys(conn, &keys, "unknown");
     }
 
@@ -2356,14 +2386,9 @@ fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize
 
 /// Identity of `repo` from the `project_identity` table, strongest signal first.
 fn identity_match(conn: &Connection, repo: &Repo) -> rusqlite::Result<Option<(String, String)>> {
+    let mut stmt = conn.prepare_cached("SELECT canonical FROM project_identity WHERE kind=?1 AND value=?2")?;
     for (kind, value) in repo.identities() {
-        let found = conn
-            .query_row(
-                "SELECT canonical FROM project_identity WHERE kind=?1 AND value=?2",
-                params![kind, value],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
+        let found = stmt.query_row(params![kind, value], |r| r.get::<_, String>(0)).optional()?;
         if let Some(canonical) = found {
             let reason = if repo.worktree { "worktree" } else { kind };
             return Ok(Some((reason.to_string(), canonical)));
@@ -2380,35 +2405,35 @@ fn record_identity(conn: &Connection, repo: &Repo, canonical: &str) -> rusqlite:
     if identities.is_empty() || canonical.is_empty() || canonical == "unknown" {
         return Ok(());
     }
+    let now = now_ms();
+    let mut sel = conn.prepare_cached("SELECT canonical, seen_ts FROM project_identity WHERE kind=?1 AND value=?2")?;
     for (kind, value) in identities {
-        let existing = conn
-            .query_row(
-                "SELECT canonical FROM project_identity WHERE kind=?1 AND value=?2",
-                params![kind, value],
-                |r| r.get::<_, String>(0),
-            )
+        let existing = sel
+            .query_row(params![kind, value], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
             .optional()?;
         match existing {
             None => {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO project_identity(kind, value, canonical, seen_ts) VALUES(?1,?2,?3,?4)",
-                    params![kind, value, canonical, now_ms()],
-                )?;
+                )?
+                .execute(params![kind, value, canonical, now])?;
             }
-            Some(current) if current == canonical => {
+            Some((current, seen_ts)) if current == canonical => {
                 // Freshness, not a heartbeat: every ingest pass folds the same
                 // folders, and rewriting these rows each time buys nothing.
-                conn.execute(
-                    "UPDATE project_identity SET seen_ts=?1 WHERE kind=?2 AND value=?3 AND seen_ts < ?1 - 3600000",
-                    params![now_ms(), kind, value],
-                )?;
+                if seen_ts < now - 3_600_000 {
+                    conn.prepare_cached(
+                        "UPDATE project_identity SET seen_ts=?1 WHERE kind=?2 AND value=?3",
+                    )?
+                    .execute(params![now, kind, value])?;
+                }
             }
-            Some(current) => {
+            Some((current, _)) => {
                 if !Path::new(&current).is_dir() && Path::new(canonical).is_dir() {
-                    conn.execute(
+                    conn.prepare_cached(
                         "UPDATE project_identity SET canonical=?1, seen_ts=?2 WHERE kind=?3 AND value=?4",
-                        params![canonical, now_ms(), kind, value],
-                    )?;
+                    )?
+                    .execute(params![canonical, now, kind, value])?;
                 }
             }
         }
@@ -2654,13 +2679,10 @@ fn apply_ignore_rule(conn: &Connection, rule: &str) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
-fn project_ignored(conn: &Connection, path: &str) -> rusqlite::Result<bool> {
-    let rules: Vec<String> = {
-        let mut stmt = conn.prepare_cached("SELECT prefix FROM project_ignore")?;
-        let rules = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
-        rules
-    };
-    Ok(project_id::ignore_matches(&rules, path, &project_id::home_dir()))
+fn load_ignore_rules(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT prefix FROM project_ignore")?;
+    let rules = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rules)
 }
 
 /// Re-key pinned colors through the mapping table, so a color pinned on a folder
@@ -2883,25 +2905,66 @@ fn price_unlisted(conn: &Connection, pricing: &Pricing) -> rusqlite::Result<usiz
         .prepare_cached(&format!("SELECT id, text FROM dict_model d WHERE text <> '' AND {USED_MODEL}"))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let mut aliases: std::collections::HashMap<String, Vec<(i64, i64, String)>> = std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached("SELECT alias, from_ts, until_ts, canonical FROM model_alias ORDER BY alias, from_ts")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        })?;
+        for row in rows {
+            let (alias, from_ts, until_ts, canonical) = row?;
+            aliases.entry(alias).or_default().push((from_ts, until_ts, canonical));
+        }
+    }
     let mut n = 0;
+    let mut wrong: Vec<(i64, Option<f64>)> = Vec::new();
     for (id, raw) in raws.iter().filter(|(_, raw)| !pricing.is_priced(raw)) {
-        type Row = (i64, i64, i64, i64, i64, i64, Option<i64>, Option<f64>);
-        let rows: Vec<Row> = conn
-            .prepare_cached(
+        let segs = aliases.get(raw.as_str());
+        let any_priced_alias = segs.is_some_and(|s| s.iter().any(|(_, _, c)| pricing.is_priced(c)));
+        if !any_priced_alias {
+            // Neither the raw name nor any alias segment has a price, so every
+            // call should have `cost_usd IS NULL`. Check the rollup first so
+            // already-unpriced models skip scanning `event` entirely.
+            let any_stale: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM usage_rollup WHERE model_ref = ?1 AND estimated = 0 AND priced = 1)
+                         OR EXISTS(SELECT 1 FROM event WHERE model_ref = ?1 AND ts < 0 AND estimated = 0 AND cost_usd IS NOT NULL)",
+                )?
+                .query_row([id], |r| r.get(0))?;
+            if any_stale {
+                n += conn
+                    .prepare_cached(
+                        "UPDATE event SET cost_usd = NULL WHERE model_ref = ?1 AND estimated = 0 AND cost_usd IS NOT NULL",
+                    )?
+                    .execute([id])?;
+            }
+            continue;
+        }
+        let segs = segs.expect("checked above");
+        wrong.clear();
+        {
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                         cache_write_1h_tokens, cost_usd FROM event WHERE model_ref = ?1 AND estimated = 0",
-            )?
-            .query_map([id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
-            })?
-            .collect::<Result<_, _>>()?;
-        for (event, ts, input, output, cr, cw, cw_1h, stored) in rows {
-            let name = shown_as(conn, raw, ts)?;
-            let cost = pricing.cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
-            if cost != stored {
-                n += conn
-                    .prepare_cached("UPDATE event SET cost_usd = ?2 WHERE id = ?1")?
-                    .execute(params![event, cost])?;
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(r) = rows.next()? {
+                let ts: i64 = r.get(1)?;
+                let name = segs
+                    .iter()
+                    .find(|(from, until, _)| ts >= *from && ts < *until)
+                    .map(|(_, _, c)| c.as_str());
+                let stored: Option<f64> = r.get(7)?;
+                let cost = pricing.cost_for(name, ts, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
+                if cost != stored {
+                    wrong.push((r.get(0)?, cost));
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            let mut upd = conn.prepare_cached("UPDATE event SET cost_usd = ?2 WHERE id = ?1")?;
+            for &(event, cost) in &wrong {
+                n += upd.execute(params![event, cost])?;
             }
         }
     }

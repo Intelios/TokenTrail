@@ -276,12 +276,16 @@ fn run(shared: &Arc<Shared>, options: &Options) {
     let path = options.db.clone().unwrap_or_else(|| tt1_import::tt2_db_path(&dir, options.dev));
     let tt1 = tt1_import::find_tt1();
 
+    let mut imported_tt1 = false;
     if !path.exists()
         && let Some(tt1) = &tt1
     {
         shared.set_status(Status::Importing);
         match tt1_import::import_tt1(tt1, &path) {
-            Ok(r) => eprintln!("tokentrail: imported {} events from TokenTrail 1", r.events),
+            Ok(r) => {
+                imported_tt1 = true;
+                eprintln!("tokentrail: imported {} events from TokenTrail 1", r.events);
+            }
             // Start fresh; the merge below fills in TT1's history instead.
             Err(e) => eprintln!("tokentrail: import from TokenTrail 1 failed: {e}"),
         }
@@ -298,18 +302,35 @@ fn run(shared: &Arc<Shared>, options: &Options) {
         }
     };
 
+    // On an existing database, hand the store to the UI immediately after open so
+    // the first frame renders without waiting on startup repairs (which are
+    // usually no-ops and otherwise refresh the UI quietly once they finish).
+    if !imported_tt1 {
+        let _ = shared.store.set(Arc::clone(&store));
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+        shared.set_status(Status::Ready);
+    }
+
+    let mut repaired = false;
     // TT1 ran these before its first frame; here they never hold the UI up.
     match store.reprice_if_changed() {
         Ok(0) => {}
-        Ok(n) => eprintln!("tokentrail: repriced {n} events with updated pricing"),
+        Ok(n) => {
+            repaired = true;
+            eprintln!("tokentrail: repriced {n} events with updated pricing");
+        }
         Err(e) => eprintln!("tokentrail: reprice failed: {e}"),
     }
     // Names no list price covers cost what the model they are shown as does.
-    if let Err(e) = store.price_unlisted() {
-        eprintln!("tokentrail: pricing unlisted names failed: {e}");
+    match store.price_unlisted() {
+        Ok(0) => {}
+        Ok(_) => repaired = true,
+        Err(e) => eprintln!("tokentrail: pricing unlisted names failed: {e}"),
     }
-    if let Err(e) = store.ensure_project_aliases() {
-        eprintln!("tokentrail: folding project folders failed: {e}");
+    match store.ensure_project_aliases() {
+        Ok(0) => {}
+        Ok(_) => repaired = true,
+        Err(e) => eprintln!("tokentrail: folding project folders failed: {e}"),
     }
     // A merge when asked, or once if this database never took TT1's history
     // (a failed first import, or TT1 installed after TT2).
@@ -319,17 +340,27 @@ fn run(shared: &Arc<Shared>, options: &Options) {
         match tt1_import::merge_from_tt1(&store, tt1) {
             Ok(r) => {
                 store.set_watermark("tt1_imported_at", now_ms());
+                if r.events > 0 {
+                    repaired = true;
+                }
                 eprintln!("tokentrail: merged {} events from TokenTrail 1", r.events);
             }
             Err(e) => eprintln!("tokentrail: merge from TokenTrail 1 failed: {e}"),
         }
     }
 
-    let _ = shared.store.set(Arc::clone(&store));
-    shared.generation.fetch_add(1, Ordering::SeqCst);
     let home = home();
     shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
-    shared.set_status(Status::Ready);
+    if imported_tt1 {
+        let _ = shared.store.set(Arc::clone(&store));
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+        shared.set_status(Status::Ready);
+    } else if repaired {
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+        shared.wake();
+    } else {
+        shared.wake();
+    }
     let mut asked = 0;
     loop {
         // Before the first pass too: a one-time re-read (a collector's new
