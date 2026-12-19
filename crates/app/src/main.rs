@@ -6,6 +6,8 @@
 
 mod fixture;
 mod format;
+#[cfg(target_os = "macos")]
+mod instance;
 mod motion;
 mod pages;
 mod service;
@@ -65,6 +67,15 @@ fn main() {
     if !headless && !rune::single_instance(APP_ID) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    let _instance = if !headless {
+        match instance::claim() {
+            Some(guard) => Some(guard),
+            None => return,
+        }
+    } else {
+        None
+    };
     rune::prewarm_gpu();
     let shared = Arc::new(Shared::default());
     if !headless {
