@@ -24,8 +24,9 @@ use crate::theme;
 
 /// The width the charts' canvases draw in; layouts work in fractions of it.
 pub const VW: f32 = 1000.0;
-/// A folded run is a little wider than a day, so its label has room.
-const QUIET_W: f32 = 1.5;
+/// A folded run is wider than a day, as the mockups draw it, so its label
+/// has room.
+const QUIET_W: f32 = 2.4;
 /// TT1's columns: bars fill 72 % of their slot, never wider than 40 pt.
 const BAR_FILL: f32 = 0.72;
 const BAR_MAX: f32 = 40.0;
@@ -234,9 +235,10 @@ pub fn lit(key: &str, geo: &Geometry, h: f32, scale: &Scale, total: f64, k: usiz
 /// About how wide a plot is, in points, for deciding what fits in it.
 const PLOT_PT: f32 = 1060.0;
 
-/// Quiet runs: a faint band each, the run's length standing up in it. A
-/// band too narrow for its label, or too near the last one labelled, keeps
-/// it for its tooltip, so sparse months never stack labels on each other.
+/// Quiet runs: a visible band each, full height, the run's length standing
+/// up in it. A band too narrow for its label, or too near the last one
+/// labelled, keeps it for its tooltip, so sparse months never stack labels
+/// on each other.
 pub fn quiet(key: &str, geo: &Geometry, h: f32, dates: &[String]) -> Vec<El> {
     let mut last_label = f32::NEG_INFINITY;
     geo.cols
@@ -245,7 +247,7 @@ pub fn quiet(key: &str, geo: &Geometry, h: f32, dates: &[String]) -> Vec<El> {
         .filter_map(|(k, c)| {
             let Column::Quiet { first, days } = *c else { return None };
             let at = geo.center(k) / VW * PLOT_PT;
-            let labelled = geo.w[k] * PLOT_PT >= 11.0 && at - last_label >= 16.0;
+            let labelled = geo.w[k] * PLOT_PT >= 6.0 && at - last_label >= 16.0;
             if labelled {
                 last_label = at;
             }
@@ -255,8 +257,8 @@ pub fn quiet(key: &str, geo: &Geometry, h: f32, dates: &[String]) -> Vec<El> {
                 .w_frac(geo.w[k])
                 .h(h)
                 .center()
-                .radius(4.0)
-                .linear_gradient(PI, [(0.0, Color::WHITE.alpha(0.0)), (0.55, Color::WHITE.alpha(0.012)), (1.0, Color::WHITE.alpha(0.03))]);
+                .radius(6.0)
+                .linear_gradient(PI, [(0.0, Color::WHITE.alpha(0.02)), (0.5, Color::WHITE.alpha(0.05)), (1.0, Color::WHITE.alpha(0.095))]);
             Some(if labelled {
                 band.child(
                     text(format!("{days} quiet {}", if days == 1 { "day" } else { "days" }))
