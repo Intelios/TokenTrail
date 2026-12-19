@@ -721,13 +721,65 @@ mod tests {
     use crate::service::Command;
     use rune::{Env, Runtime};
 
-    fn runtime() -> Runtime<State> {
+    fn overview_runtime(size: (f32, f32)) -> Runtime<State> {
         let mut s = State::new(Arc::new(Shared::default()));
         s.overview = Some(Arc::new(fixture::overview(Range::All)));
         let env = Env { system_dark: true, scale: 1.0 };
-        let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
+        let mut rt = Runtime::new(s, view, size, env);
         rt.frame(0.0);
         rt
+    }
+
+    fn runtime() -> Runtime<State> {
+        overview_runtime((1240.0, 820.0))
+    }
+
+    fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is not on screen"))
+            .rect
+    }
+
+    #[test]
+    fn the_overview_chart_fills_the_window_like_tt1s() {
+        let rt = runtime();
+        let plot = rect_of(&rt, "chart/plot");
+        assert!(plot[3] >= 276.0, "the default window's chart is a useful size: {plot:?}");
+        let lower = rect_of(&rt, "overview/lower");
+        assert!(lower[1] + lower[3] <= 820.5, "the overview fits one window: {lower:?}");
+
+        // Extra window height goes to the daily columns, as TT1's flexed chart did.
+        let tall = overview_runtime((1240.0, 1100.0));
+        let tall_plot = rect_of(&tall, "chart/plot");
+        assert!(
+            (tall_plot[3] - plot[3] - 280.0).abs() <= 1.0,
+            "extra height goes to the chart: {plot:?} -> {tall_plot:?}"
+        );
+
+        // TT1's chart at this window is a little over 400 pt tall; TT2's must
+        // not dwarf it.
+        let big = overview_runtime((1568.0, 976.0));
+        let big_plot = rect_of(&big, "chart/plot");
+        assert!(big_plot[3] >= 400.0, "the chart matches TT1's scale: {big_plot:?}");
+    }
+
+    #[test]
+    fn the_harness_list_folds_within_the_rings_height() {
+        let mut s = State::new(Arc::new(Shared::default()));
+        let mut page = fixture::overview(Range::All);
+        for (i, source) in ["devin", "wackchatter", "opencode", "vibe"].into_iter().enumerate() {
+            let share = 0.002 * (i + 1) as f64;
+            page.sources.push(tt_core::pages::overview::SourceShare { source: source.into(), tokens: 1, share });
+        }
+        s.overview = Some(Arc::new(page));
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("share/others").is_some(), "nine harnesses fold the smallest into one row");
+        assert!(rt.find("share/vibe").is_none(), "the folded harness gets no row of its own");
+        let harnesses = rect_of(&rt, "section/harnesses");
+        assert!(harnesses[3] <= 200.0, "the section stays bounded by the ring: {harnesses:?}");
     }
 
     #[test]

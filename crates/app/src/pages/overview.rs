@@ -11,23 +11,32 @@ use crate::state::State;
 use crate::theme::{self, GUTTER};
 use crate::widgets::{bars, daily_stack, ring, work_grid};
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+/// Everything on the overview besides the chart's plot, in points: the header
+/// and hero above it, the margin and date axis around it, the legend under it
+/// and the three lower sections. An 820 pt window fits whole with the chart at
+/// its smallest height; extra window height grows the daily columns, as TT1's did.
+const OUTSIDE_CHART: f32 = 542.0;
+const MIN_CHART: f32 = 278.0;
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.overview.as_deref() else {
         return waiting(s);
     };
+    let (_, window_h) = cx.window_size();
+    let chart_h = (window_h - OUTSIDE_CHART).clamp(MIN_CHART, 900.0);
     col()
         .key("overview")
         .w_full()
         .child(rise(hero(s, page), 0))
-        .child(rise(daily_stack::view(page, s.hover), 1))
+        .child(rise(daily_stack::view(page, s.hover, chart_h), 1))
         .child(rise(legend(page), 2))
         .child(rise(
             row()
                 .key("overview/lower")
                 .w_full()
                 .px(GUTTER)
-                .pt(64.0)
-                .pb(72.0)
+                .pt(16.0)
+                .pb(16.0)
                 .gap(72.0)
                 .items_start()
                 .child(section("top models", bars::view(&page.top_models, s)))
@@ -41,7 +50,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                         })
                         .font(theme::CAPTION)
                         .color(theme::dim())
-                        .mt(20.0),
+                        .mt(12.0),
                     ),
                 )),
             3,
@@ -86,7 +95,7 @@ fn hero(s: &State, page: &OverviewPage) -> El {
         .key("hero")
         .w_full()
         .px(GUTTER)
-        .pt(60.0)
+        .pt(16.0)
         .pb(8.0)
         .items_end()
         .justify_between()
@@ -142,7 +151,7 @@ fn legend(page: &OverviewPage) -> El {
         .key("legend")
         .px(GUTTER)
         .ml(56.0)
-        .pt(16.0)
+        .pt(8.0)
         .gap(26.0)
         .flex_wrap()
         .children(page.sources.iter().map(|s| {
@@ -161,7 +170,7 @@ fn section(title: &str, body: El) -> El {
         .key(format!("section/{title}"))
         .grow(1.0)
         .min_w(0.0)
-        .child(text(title.to_string()).font(theme::CAPTION).color(theme::dim()).mb(22.0))
+        .child(text(title.to_string()).font(theme::CAPTION).color(theme::dim()).mb(10.0))
         .child(body)
 }
 

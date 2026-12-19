@@ -14,6 +14,11 @@ const R: f32 = 64.0;
 const STROKE: f32 = 7.0;
 /// Room between arcs, so round caps don't run into each other.
 const GAP: f32 = 0.16;
+/// The list beside the ring keeps within the ring's own height: eight rows fit;
+/// beyond that the last row folds the smaller harnesses into "N others" (their
+/// arcs stay on the ring and their names in the legend).
+const LIST_GAP: f32 = 4.0;
+const LIST_MAX: usize = 8;
 
 /// The shortest arc a sliver of a share still draws: a dash past its gaps.
 const MIN_SWEEP: f32 = GAP + 0.07;
@@ -61,14 +66,26 @@ pub fn view(sources: &[SourceShare], st: &crate::state::State) -> El {
             .child(text("active").font(theme::LABEL).color(theme::dim()).mt(6.0)),
     );
 
-    let list = col().gap(12.0).grow(1.0).children(shown.iter().map(|s| {
+    let share_row = |key: String, label: String, value: String| {
         row()
-            .key(format!("share/{}", s.source))
+            .key(key)
             .justify_between()
             .gap(12.0)
-            .child(text(theme::source_label(&s.source)).font(theme::CAPTION).color(theme::soft()).truncate())
-            .child(text(format::share(st.counted(&format!("source/{}", s.source), s.share))).font(theme::MONO).color(theme::text()))
+            .child(text(label).font(theme::CAPTION).color(theme::soft()).truncate())
+            .child(text(value).font(theme::MONO).color(theme::text()))
+    };
+    let (named, others) = if shown.len() <= LIST_MAX { (shown.len(), &[][..]) } else { (LIST_MAX - 1, &shown[LIST_MAX - 1..]) };
+    let mut list = col().gap(LIST_GAP).grow(1.0).children(shown[..named].iter().map(|s| {
+        share_row(
+            format!("share/{}", s.source),
+            theme::source_label(&s.source).to_string(),
+            format::share(st.counted(&format!("source/{}", s.source), s.share)),
+        )
     }));
+    if !others.is_empty() {
+        let share: f64 = others.iter().map(|s| s.share).sum();
+        list = list.child(share_row("share/others".into(), format!("{} others", others.len()), format::share(share)));
+    }
 
     row().items_center().gap(32.0).child(ring).child(list)
 }

@@ -11,7 +11,7 @@ use crate::theme;
 
 pub fn view(models: &[ModelShare], s: &crate::state::State) -> El {
     let max = models.iter().map(|m| m.tokens).max().unwrap_or(0).max(1) as f32;
-    col().gap(18.0).children(models.iter().enumerate().map(|(rank, m)| {
+    col().gap(10.0).children(models.iter().enumerate().map(|(rank, m)| {
         let mut stops: Vec<(f32, Color)> = Vec::new();
         let brand = theme::family_stops(m.family, rank);
         let k = brand.len().max(1);
@@ -39,7 +39,7 @@ pub fn view(models: &[ModelShare], s: &crate::state::State) -> El {
             )
             .child(theme::glow(
                 el().key(format!("model/{}/bar", m.model))
-                    .mt(9.0)
+                    .mt(6.0)
                     .h(3.0)
                     .radius(3.0)
                     .w_frac((m.tokens as f32 / max).clamp(0.02, 1.0))

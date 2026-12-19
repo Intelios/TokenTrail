@@ -14,22 +14,20 @@ use crate::state::State;
 use crate::theme;
 use crate::widgets::columns::{self, Geometry, Scale};
 
-const H: f32 = 260.0;
-
 fn set_hover(s: &mut State, k: Option<usize>) {
     if s.hover != k {
         s.hover = k;
     }
 }
 
-pub fn view(page: &OverviewPage, hover: Option<usize>) -> El {
+pub fn view(page: &OverviewPage, hover: Option<usize>, h: f32) -> El {
     let geo = Geometry::new(page.columns());
     if geo.cols.is_empty() {
         return col()
             .key("chart")
             .w_full()
-            .h(H)
-            .mt(28.0)
+            .h(h)
+            .mt(10.0)
             .center()
             .child(text("no usage in this range").font(theme::LABEL).color(theme::dim()));
     }
@@ -42,26 +40,26 @@ pub fn view(page: &OverviewPage, hover: Option<usize>) -> El {
         page.days[i].by_source.iter().zip(&colors).map(|(v, c)| (*v as f64, *c)).collect()
     };
 
-    let mut plot = el().key("chart/plot").w_full().h(H).child(columns::grid("chart", &scale, H));
+    let mut plot = el().key("chart/plot").w_full().h(h).child(columns::grid("chart", &scale, h));
     if let Some(k) = hover {
-        plot = plot.child(columns::band("chart", &geo, H, k));
+        plot = plot.child(columns::band("chart", &geo, h, k));
     }
     plot = plot
-        .children(columns::quiet("chart", &geo, H, &dates))
-        .child(columns::bars("chart", &geo, H, &scale, &dates, &stack));
+        .children(columns::quiet("chart", &geo, h, &dates))
+        .child(columns::bars("chart", &geo, h, &scale, &dates, &stack));
     if let Some(k) = hover {
         let total = if let Column::Day(i) = geo.cols[k] { page.days[i].total as f64 } else { 0.0 };
-        plot = plot.child(columns::lit("chart", &geo, H, &scale, total, k)).child(tooltip(page, &geo, k, &colors));
+        plot = plot.child(columns::lit("chart", &geo, h, &scale, total, k)).child(tooltip(page, &geo, k, &colors));
     }
-    plot = plot.child(columns::pointer("chart", &geo, H, set_hover));
+    plot = plot.child(columns::pointer("chart", &geo, h, set_hover));
 
     row()
         .key("chart")
         .w_full()
         .px(theme::GUTTER)
-        .mt(28.0)
+        .mt(10.0)
         .gap(12.0)
-        .child(columns::ticks("chart", &scale, H, theme::axis(), Align::End))
+        .child(columns::ticks("chart", &scale, h, theme::axis(), Align::End))
         .child(col().grow(1.0).child(plot).child(columns::x_axis("chart", &geo, &dates)))
 }
 

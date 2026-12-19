@@ -27,5 +27,5 @@ pub fn view(work: &[[i64; 24]; 7]) -> El {
         .pl(36.0)
         .mt(4.0)
         .children(["00", "06", "12", "18", "23"].map(|t| text(t).font(theme::MONO_XS).color(theme::axis())));
-    col().gap(7.0).children(rows).child(ticks)
+    col().gap(4.0).children(rows).child(ticks)
 }
