@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use rune::{Color, Cursor, El, GridTrack, Tx, col, el, row, text};
 use tt_core::pages::project_folders::{Folder, FoldersPage, Kind, Offer, Project, Why, ignore_rule};
 
-use tt_core::project_id::is_within;
+use tt_core::project_id::{self, is_within};
 
 use super::*;
 use crate::pages::projects::display_path;
@@ -131,7 +131,7 @@ struct Branch<'a> {
 }
 
 fn project(s: &State, page: &FoldersPage, p: &Project, color: Color, frame: Frame) -> El {
-    let on_disk = p.project.starts_with('/');
+    let on_disk = project_id::is_folder(&p.project);
     let mut about = if on_disk { display_path(&p.project) } else { "no folder of its own".into() };
     if !p.exists {
         about += " · this folder is gone";
@@ -233,7 +233,7 @@ fn group(p: &Project, kind: Kind, says: &str, here: &[&Folder], unfolded: bool) 
     }
     let now = jiff::Timestamp::now().as_millisecond();
     // By path, parts compared whole, so a folder comes right before its own.
-    let mut by_path: BTreeMap<Vec<&str>, &Folder> = here.iter().map(|f| (f.path.split('/').collect(), *f)).collect();
+    let mut by_path: BTreeMap<Vec<&str>, &Folder> = here.iter().map(|f| (project_id::parts(&f.path).collect(), *f)).collect();
     let mut branches: Vec<Branch> = Vec::new();
     let mut hidden = 0;
     if kind == Kind::Inside {
@@ -248,7 +248,7 @@ fn group(p: &Project, kind: Kind, says: &str, here: &[&Folder], unfolded: bool) 
     } else {
         // Elsewhere only the folders themselves matter, not what is in them.
         for f in by_path.values() {
-            match branches.last_mut().filter(|b| f.path.starts_with(&format!("{}/", b.folder.path))) {
+            match branches.last_mut().filter(|b| f.path != b.folder.path && is_within(&f.path, &b.folder.path)) {
                 Some(b) => {
                     b.tokens += f.tokens;
                     b.last = b.last.max(f.last);
@@ -291,9 +291,9 @@ fn folder_row(p: &Project, kind: Kind, b: &Branch, listed: &[&str], now: i64) ->
     let own = f.path == p.project;
     // Inside, a folder is named from the nearest one listed above it.
     let (name, depth) = if kind == Kind::Inside && !own {
-        let above = |path: &&&str| f.path.starts_with(&format!("{path}/"));
+        let above = |path: &&&str| f.path != **path && is_within(&f.path, path);
         let over = listed.iter().filter(above).max_by_key(|path| path.len()).copied().unwrap_or(&p.project);
-        (f.path[over.len()..].trim_start_matches('/').to_string(), listed.iter().filter(above).count().max(1))
+        (f.path[over.len()..].trim_start_matches(std::path::is_separator).to_string(), listed.iter().filter(above).count().max(1))
     } else {
         (display_path(&f.path), 0)
     };
@@ -317,7 +317,7 @@ fn folder_row(p: &Project, kind: Kind, b: &Branch, listed: &[&str], now: i64) ->
         .child(what)
         .child(mono(format::tokens(b.tokens), if f.exists { theme::text() } else { Color::srgb(0xa8a8a8) }))
         .child(mono(when(b.last, now), theme::axis()));
-    if !own && f.path.starts_with('/') {
+    if !own && project_id::is_folder(&f.path) {
         let folder = f.path.clone();
         line = line.child(row().justify_end().child(cross(format!("{key}/separate"), "make it its own project".into()).on_press(move |s: &mut State| s.separate_folder(&folder))));
     }

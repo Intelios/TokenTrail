@@ -1672,7 +1672,7 @@ impl Store {
             .query_map([], |r| {
                 let path: String = r.get(0)?;
                 // Synthetic names are not filesystem paths, so they are never missing.
-                let exists = !path.starts_with('/') || Path::new(&path).is_dir();
+                let exists = !project_id::is_folder(&path) || Path::new(&path).is_dir();
                 Ok(ProjectPathRow {
                     path,
                     canonical: r.get(1)?,
@@ -2250,7 +2250,11 @@ fn fold_project_alias(conn: &Connection, folder: &str) -> rusqlite::Result<usize
         return write_keys(conn, &keys, &canonical);
     }
 
-    // 5. Nothing above it: the folder is its own project.
+    // 5. Nothing above it: the folder is its own project. Harnesses on Windows
+    //    spell one folder several ways (`c:\x`, `C:/x`), so there it goes by one.
+    if cfg!(windows) {
+        return write_alias(conn, folder, &key);
+    }
     Ok(0)
 }
 
@@ -2455,6 +2459,9 @@ const PROJECT_IGNORE_ADDITIONS: &[(i64, &str)] = &[
     // macOS's per-user temp folders, where test runs and scripts land.
     (3, "/private/var/folders/"),
     (3, "/var/folders/"),
+    // Windows keeps both its temp folder and app data here.
+    #[cfg(windows)]
+    (4, "~/AppData/"),
 ];
 
 fn seed_project_ignores(conn: &Connection) -> rusqlite::Result<()> {
@@ -2896,6 +2903,7 @@ mod tests {
         store.ensure_project_aliases().unwrap();
         store.remove_project_ignore("/private/var/folders/").unwrap();
         store.remove_project_ignore("/var/folders/").unwrap();
+        store.remove_project_ignore("~/AppData/").unwrap();
         store
     }
 
@@ -3064,7 +3072,7 @@ mod tests {
         let dir = crate::collectors::test_root().join(format!("tt-repo-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::canonicalize(&dir).unwrap()
+        project_id::canonicalize(&dir).unwrap()
     }
 
     fn ev(id: &str, project: Option<&str>) -> UsageEvent {
@@ -3295,7 +3303,7 @@ mod tests {
         );
 
         // a nested repository stays its own project
-        let inner = repo.join("vendor/inner");
+        let inner = repo.join("vendor").join("inner");
         std::fs::create_dir_all(inner.join(".git")).unwrap();
         std::fs::create_dir_all(inner.join("src")).unwrap();
         assert_eq!(
@@ -3311,7 +3319,7 @@ mod tests {
 
         // outside any repository: unchanged
         let loose = tmp_dir("loose");
-        let scripts = loose.join("notes/scripts");
+        let scripts = loose.join("notes").join("scripts");
         std::fs::create_dir_all(&scripts).unwrap();
         assert_eq!(
             resolve_project_root(&scripts.to_string_lossy()),
@@ -3330,7 +3338,7 @@ mod tests {
         let store = test_store();
         let repo = tmp_dir("sticky");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let sub = repo.join("worker/src");
+        let sub = repo.join("worker").join("src");
         std::fs::create_dir_all(&sub).unwrap();
         let sub_s = sub.to_string_lossy().to_string();
         let repo_s = repo.to_string_lossy().to_string();
@@ -4201,7 +4209,7 @@ mod tests {
         // `mv` on one volume keeps the `.git` inode, which is the identity we kept.
         let new_dir = moved_path("repo");
         std::fs::rename(&repo, &new_dir).unwrap();
-        let new_dir = std::fs::canonicalize(&new_dir).unwrap();
+        let new_dir = project_id::canonicalize(&new_dir).unwrap();
         let new = new_dir.to_string_lossy().to_string();
         let new_sub = new_dir.join("src").to_string_lossy().to_string();
 
@@ -4297,7 +4305,7 @@ mod tests {
 
         let new_dir = moved_path("undo");
         std::fs::rename(&repo, &new_dir).unwrap();
-        let new_dir = std::fs::canonicalize(&new_dir).unwrap();
+        let new_dir = project_id::canonicalize(&new_dir).unwrap();
         let new = new_dir.to_string_lossy().to_string();
         store.insert_events(&[ev("2", Some(&new))]).unwrap();
         assert_eq!(store.project_canonical(&old), new);
@@ -4342,6 +4350,18 @@ mod tests {
         assert_eq!(store.project_canonical(&second_s), second_s);
     }
 
+    /// A folder outside any repository, spelled two ways, is one project.
+    #[cfg(windows)]
+    #[test]
+    fn two_spellings_of_a_windows_folder_are_one_project() {
+        let store = test_store();
+        let loose = tmp_dir("spelled").to_string_lossy().to_string();
+        let other = loose.to_lowercase().replace('\\', "/");
+        store.insert_events(&[ev("1", Some(&loose)), ev("2", Some(&other))]).unwrap();
+        assert_eq!(store.project_canonical(&loose), loose);
+        assert_eq!(store.project_canonical(&other), loose);
+    }
+
     #[test]
     fn ignore_rules_hide_folders_without_deleting_usage() {
         let store = test_store();
@@ -4372,7 +4392,7 @@ mod tests {
         store.ensure_project_aliases().unwrap();
         assert_eq!(store.project_canonical(&folder_s), "unknown");
         // A folder the user chose is still a project of its own.
-        let chosen = project_id::home_dir().join("code/notes");
+        let chosen = project_id::home_dir().join("code").join("notes");
         let chosen_s = chosen.to_string_lossy().to_string();
         store.insert_events(&[ev("2", Some(&chosen_s))]).unwrap();
         store.ensure_project_aliases().unwrap();

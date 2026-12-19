@@ -6,6 +6,7 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 
 use crate::families;
+use crate::project_id::{folder_name, folder_parent, is_folder, is_within};
 use crate::store::Store;
 use crate::wackcode::{PURPOSE_KEY as WC_KEY, WORK_PURPOSE as WC_WORK};
 
@@ -2918,23 +2919,6 @@ pub fn by_project(store: &Store, days: i64) -> DbResult<Vec<ProjectRow>> {
     Ok(rows)
 }
 
-/// The folder above `path`, if any.
-fn folder_parent(path: &str) -> Option<String> {
-    let trimmed = path.trim_end_matches('/');
-    let i = trimmed.rfind('/')?;
-    (i > 0).then(|| trimmed[..i].to_string())
-}
-
-/// The last path segment, without a trailing slash.
-fn folder_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim_end_matches('/');
-    let name = match trimmed.rfind('/') {
-        Some(i) => &trimmed[i + 1..],
-        None => trimmed,
-    };
-    (!name.is_empty()).then_some(name)
-}
-
 /// Projects whose folder no longer exists, paired with a live project that looks
 /// like its new home: the same folder name (a move), or a live ancestor (a working
 /// directory deep inside a project that was never a repository of its own).
@@ -2973,7 +2957,7 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
     let mut gone: Vec<(String, String, i64, Option<i64>)> = Vec::new();
     for (project, tokens, last) in &rows {
         // Synthetic names are not folders and cannot move.
-        if !project.starts_with('/') {
+        if !is_folder(project) {
             continue;
         }
         let Some(name) = folder_name(project).map(str::to_string) else {
@@ -2992,9 +2976,8 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
     let containers: std::collections::HashSet<String> = live
         .iter()
         .filter(|(path, _, _)| {
-            let prefix = format!("{path}/");
             live.iter()
-                .filter(|(other, _, _)| *other != *path && other.starts_with(&prefix))
+                .filter(|(other, _, _)| *other != *path && is_within(other, path))
                 .count()
                 >= 2
         })
@@ -3024,7 +3007,7 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
         let nested = live
             .iter()
             .filter(|(path, _, _)| {
-                !containers.contains(path) && from.starts_with(&format!("{path}/"))
+                !containers.contains(path) && from != *path && is_within(&from, path)
             })
             .max_by_key(|(path, _, _)| path.len())
             .map(|(path, _, last)| (path.clone(), *last, "inside"));
@@ -3053,7 +3036,7 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
         let Some(parent) = folder_parent(path) else {
             continue;
         };
-        if !live.iter().any(|(p, _, _)| *p == parent) {
+        if !live.iter().any(|(p, _, _)| p == parent) {
             continue;
         }
         if crate::project_id::inspect(path).root.is_some() {
@@ -3064,11 +3047,11 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
         };
         let parent_last = live
             .iter()
-            .find(|(p, _, _)| *p == parent)
+            .find(|(p, _, _)| p == parent)
             .and_then(|(_, _, l)| *l);
         out.push(ProjectSuggestion {
             from: path.clone(),
-            to: parent,
+            to: parent.to_string(),
             reason: "subfolder".to_string(),
             from_exists: true,
             from_last_ts: *last,
@@ -4971,7 +4954,7 @@ mod tests {
         let live = root.join("plain-project");
         std::fs::create_dir_all(&live).unwrap();
         let live_s = live.to_string_lossy().to_string();
-        let gone_s = live.join("notes/scripts").to_string_lossy().to_string();
+        let gone_s = live.join("notes").join("scripts").to_string_lossy().to_string();
 
         store
             .insert_events(&[
@@ -5022,10 +5005,10 @@ mod tests {
         let now = now_ms();
         let root = crate::collectors::test_root().join(format!("tt-sugg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let live = root.join("new/Probe");
+        let live = root.join("new").join("Probe");
         std::fs::create_dir_all(&live).unwrap();
         let live_s = live.to_string_lossy().to_string();
-        let gone_s = root.join("old/Probe").to_string_lossy().to_string();
+        let gone_s = root.join("old").join("Probe").to_string_lossy().to_string();
 
         store
             .insert_events(&[
@@ -5056,7 +5039,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join(".git")).unwrap();
             // Folders resolve to their real path, and temp_dir is a symlink on macOS.
-            std::fs::canonicalize(&dir).unwrap()
+            crate::project_id::canonicalize(&dir).unwrap()
         };
         let repo = mk_repo("agg-main");
         std::fs::create_dir_all(repo.join("sub/a")).unwrap();

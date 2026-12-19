@@ -8,6 +8,7 @@ use crate::aggregate::{self, DbResult};
 use crate::families;
 use crate::pages::overview::Range;
 use crate::pages::{CardDay, Column, ProjectPaint, card_columns, card_days, peak_day, project_names, project_palette};
+use crate::project_id::trim_end;
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +146,7 @@ pub fn project_card(store: &Store, project: &str, range: Range) -> DbResult<Opti
         store
             .get_project_aliases()?
             .into_iter()
-            .filter(|a| a.canonical == project && a.alias != project && a.alias.trim_end_matches('/') != project.trim_end_matches('/'))
+            .filter(|a| a.canonical == project && a.alias != project && trim_end(&a.alias) != trim_end(&project))
             .map(|a| a.alias)
             .collect()
     };

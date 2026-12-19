@@ -69,7 +69,7 @@ fn shown(page: &ProjectsPage, ui: &ProjectsUi) -> Vec<bool> {
 /// A path as people read it: the home folder as `~`.
 pub fn display_path(path: &str) -> String {
     static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| dirs::home_dir().and_then(|h| h.to_str().map(|s| s.trim_end_matches('/').to_string())));
+    let home = HOME.get_or_init(|| dirs::home_dir().and_then(|h| h.to_str().map(|s| tt_core::project_id::trim_end(s).to_string())));
     match home {
         Some(home) if !home.is_empty() && path.starts_with(home.as_str()) => format!("~{}", &path[home.len()..]),
         _ => path.to_string(),

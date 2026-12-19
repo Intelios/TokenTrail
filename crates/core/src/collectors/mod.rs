@@ -135,7 +135,9 @@ pub fn mtime_ns(path: &Path) -> i64 {
 /// below it are not folded into TokenTrail's own git root.
 #[cfg(test)]
 pub(crate) fn test_root() -> PathBuf {
-    std::env::temp_dir()
+    let dir = std::env::temp_dir();
+    // `RUNNER~1` on CI's Windows: spell it as projects are.
+    if cfg!(windows) { crate::project_id::canonicalize(&dir).unwrap() } else { dir }
 }
 
 #[cfg(test)]

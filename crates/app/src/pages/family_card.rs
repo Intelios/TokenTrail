@@ -744,11 +744,7 @@ fn project_order(s: &State) -> Vec<usize> {
 }
 
 fn project_name(path: &str) -> &str {
-    path.trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(path)
+    tt_core::project_id::folder_name(path).unwrap_or(path)
 }
 
 const PROJECT_WEIGHTS: [f32; 5] = [3.2, 1.8, 1.2, 1.3, 1.4];

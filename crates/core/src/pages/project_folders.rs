@@ -60,15 +60,18 @@ pub enum FolderChange {
 /// itself only ever means home (`~`), never everything in it.
 pub fn ignore_rule(typed: &str) -> Result<String, String> {
     let folder = typed.trim();
-    let bare = folder.trim_end_matches('/');
+    let bare = project_id::trim_end(folder);
     let home = project_id::home_dir().to_string_lossy().to_string();
     if bare == "~" || (!home.is_empty() && bare == home) {
         return Ok("~".into());
     }
-    if bare.is_empty() || !(bare.starts_with('/') || bare.starts_with("~/")) {
+    if bare.starts_with("~/") {
+        return Ok(format!("{bare}/"));
+    }
+    if !project_id::is_folder(bare) {
         return Err("enter a folder path, like ~/a/folder".into());
     }
-    Ok(format!("{bare}/"))
+    Ok(format!("{bare}{}", std::path::MAIN_SEPARATOR))
 }
 
 /// How a folder came to count under its project.
@@ -297,8 +300,8 @@ pub fn folders_page(store: &Store) -> DbResult<FoldersPage> {
         for (raw, project, tokens, calls, last) in rows {
             let path = project_id::normalize_project_path(&raw);
             let f = folders.entry((path.clone(), project.clone())).or_insert_with(|| {
-                let exists = !path.starts_with('/') || Path::new(&path).is_dir();
-                let parts = || path.split('/');
+                let exists = !project_id::is_folder(&path) || Path::new(&path).is_dir();
+                let parts = || project_id::parts(&path);
                 let worktree = !is_within(&path, &project)
                     && if exists {
                         project_id::inspect(&path).worktree
@@ -319,7 +322,7 @@ pub fn folders_page(store: &Store) -> DbResult<FoldersPage> {
         let canonicals: BTreeSet<&str> = page.folders.iter().map(|f| f.project.as_str()).collect();
         page.gone = canonicals
             .into_iter()
-            .filter(|p| p.starts_with('/') && !Path::new(p).is_dir())
+            .filter(|p| project_id::is_folder(p) && !Path::new(p).is_dir())
             .map(String::from)
             .collect();
         page.apart = conn

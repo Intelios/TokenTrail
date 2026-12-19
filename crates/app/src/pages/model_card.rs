@@ -405,7 +405,7 @@ fn project_order(s: &State) -> Vec<usize> {
 
 /// A folder's last part, as projects are named everywhere else.
 fn project_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path)
+    tt_core::project_id::folder_name(path).unwrap_or(path)
 }
 
 const PROJECT_COLS: [f32; 5] = [40.0, 16.0, 14.0, 14.0, 16.0];

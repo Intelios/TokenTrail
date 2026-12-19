@@ -42,9 +42,118 @@ impl Repo {
     }
 }
 
-/// `$HOME`, empty when unset. Only project ignore rules need it.
+/// Whether paths on this system are Windows ones. The rules that depend on it
+/// take it as an argument, so both sides are tested wherever the tests run.
+const WINDOWS: bool = cfg!(windows);
+
+/// The home folder, empty when unknown. Only project ignore rules need it.
+/// Windows doesn't set `HOME`, and Git Bash sets it to a path of its own kind.
 pub fn home_dir() -> PathBuf {
+    if WINDOWS {
+        return dirs::home_dir().unwrap_or_default();
+    }
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn is_sep(c: char, win: bool) -> bool {
+    c == '/' || (win && c == '\\')
+}
+
+/// `path` without the separators at its end.
+pub fn trim_end(path: &str) -> &str {
+    trim_end_as(path, WINDOWS)
+}
+
+fn trim_end_as(path: &str, win: bool) -> &str {
+    path.trim_end_matches(|c| is_sep(c, win))
+}
+
+/// `path` cut at its separators.
+pub fn parts(path: &str) -> impl Iterator<Item = &str> {
+    path.split(|c| is_sep(c, WINDOWS))
+}
+
+/// Whether a recorded project is a folder at all, rather than a synthetic name
+/// (`WackChatter · Lyra`).
+pub fn is_folder(path: &str) -> bool {
+    is_folder_as(path, WINDOWS)
+}
+
+fn is_folder_as(path: &str, win: bool) -> bool {
+    path.starts_with('/') || (win && windows_path(path).is_some())
+}
+
+/// The last part of `path`, if it has one.
+pub fn folder_name(path: &str) -> Option<&str> {
+    folder_name_as(path, WINDOWS)
+}
+
+fn folder_name_as(path: &str, win: bool) -> Option<&str> {
+    trim_end_as(path, win).rsplit(|c| is_sep(c, win)).next().filter(|name| !name.is_empty())
+}
+
+/// The folder above `path`, if any. The top of a drive or disk is not one.
+pub fn folder_parent(path: &str) -> Option<&str> {
+    folder_parent_as(path, WINDOWS)
+}
+
+fn folder_parent_as(path: &str, win: bool) -> Option<&str> {
+    let trimmed = trim_end_as(path, win);
+    let parent = &trimmed[..trimmed.rfind(|c| is_sep(c, win))?];
+    (!parent.is_empty() && !(win && parent.ends_with(':'))).then_some(parent)
+}
+
+/// The one spelling of a Windows folder: `C:\Users\x` or `\\server\share\x`,
+/// with a capital drive letter, no separator at the end and no `\\?\` in front
+/// (which `canonicalize` adds). Harnesses also write `c:\Users\x`,
+/// `C:/Users/x` and `file:///c%3A/Users/x`. `None` when `raw` is not one.
+fn windows_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if let Some(rest) = s.strip_prefix("file://") {
+        let (host, path) = rest.split_at(rest.find('/')?);
+        let path = percent_decode(path);
+        s = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            path.trim_start_matches('/').to_string()
+        } else {
+            format!("//{host}{path}")
+        };
+    }
+    let mut s = s.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    let joined = |rest: &str| rest.split('\\').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\\");
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        let rest = joined(rest);
+        // `\\.\` names a device, not a folder.
+        return (!rest.is_empty() && !rest.starts_with(['.', '?'])).then(|| format!(r"\\{rest}"));
+    }
+    let bytes = s.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    drive.then(|| format!("{}:\\{}", bytes[0].to_ascii_uppercase() as char, joined(&s[3..])))
+}
+
+/// `std::fs::canonicalize`, spelled as `normalize_project_path` spells folders.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    if WINDOWS {
+        if let Some(plain) = windows_path(&real.to_string_lossy()) {
+            return Ok(PathBuf::from(plain));
+        }
+    }
+    Ok(real)
+}
+
+/// A folder found on disk, in the spelling projects are stored under.
+fn spelled(dir: &Path) -> String {
+    let s = dir.to_string_lossy();
+    if WINDOWS {
+        // Git for Windows writes `C:/Users/x` into its own files.
+        return normalize_project_path(&s);
+    }
+    s.into_owned()
 }
 
 /// The key a recorded folder is stored under: `file://` URIs and percent escapes
@@ -54,6 +163,11 @@ pub fn home_dir() -> PathBuf {
 ///
 /// Synthetic names (`WackChatter · Lyra`) are not paths and pass through.
 pub fn normalize_project_path(raw: &str) -> String {
+    if WINDOWS {
+        if let Some(path) = windows_path(raw) {
+            return canonicalize(Path::new(&path)).map_or(path, |p| p.to_string_lossy().into_owned());
+        }
+    }
     let mut s = raw.trim();
     let mut uri = false;
     if let Some(rest) = s.strip_prefix("file://") {
@@ -77,7 +191,7 @@ pub fn normalize_project_path(raw: &str) -> String {
     }
     let trimmed = decoded.trim_end_matches('/');
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
-    match std::fs::canonicalize(trimmed) {
+    match canonicalize(Path::new(trimmed)) {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(_) => trimmed.to_string(),
     }
@@ -153,7 +267,7 @@ pub fn inspect(raw: &str) -> Repo {
         alias_key: alias_key.clone(),
         ..Default::default()
     };
-    if !alias_key.starts_with('/') {
+    if !is_folder(&alias_key) {
         return repo;
     }
     let mut dir = Path::new(&alias_key);
@@ -172,7 +286,7 @@ pub fn inspect(raw: &str) -> Repo {
                 // project of its own so vendored checkouts are not swallowed.
                 if let Some(main) = worktree_main(&gitdir) {
                     if let Some(main_root) = main.parent().filter(|r| r.is_dir()) {
-                        repo.root = Some(main_root.to_string_lossy().into_owned());
+                        repo.root = Some(spelled(main_root));
                         repo.remote = remote_of(&main);
                         repo.inode = inode_key(&main);
                         repo.worktree = true;
@@ -303,8 +417,8 @@ fn remote_url(config: &str) -> Option<String> {
     origin.or(first)
 }
 
-/// `dev:ino` of a directory. macOS/Linux only: elsewhere the identity is simply
-/// absent and projects fall back to the path and the remote.
+/// `dev:ino` of a directory; on Windows the volume's serial number and the file
+/// index, which survive a move on one volume the same way.
 fn inode_key(dir: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -312,23 +426,49 @@ fn inode_key(dir: &Path) -> Option<String> {
         let meta = std::fs::metadata(dir).ok()?;
         Some(format!("{}:{}", meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let handle = winapi_util::Handle::from_path_any(dir).ok()?;
+        let info = winapi_util::file::information(&handle).ok()?;
+        Some(format!("{}:{}", info.volume_serial_number(), info.file_index()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         None
     }
 }
 
+/// Whether two spellings name one folder. Windows takes either separator and
+/// either case.
+fn same_folder(a: &str, b: &str, win: bool) -> bool {
+    if !win {
+        return a == b;
+    }
+    let plain = |b: u8| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() };
+    a.len() == b.len() && a.bytes().map(plain).eq(b.bytes().map(plain))
+}
+
 /// Whether `path` is `folder` or lies beneath it.
 pub fn is_within(path: &str, folder: &str) -> bool {
-    path.strip_prefix(folder.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    is_within_as(path, folder, WINDOWS)
+}
+
+fn is_within_as(path: &str, folder: &str, win: bool) -> bool {
+    let folder = trim_end_as(folder, win);
+    let (Some(head), Some(rest)) = (path.get(..folder.len()), path.get(folder.len()..)) else { return false };
+    same_folder(head, folder, win) && (rest.is_empty() || rest.starts_with(|c| is_sep(c, win)))
 }
 
 /// Does `path` fall under any ignore rule? A rule ending in `/` covers that path
 /// and everything below it; a rule without one matches exactly, so `~/dev` cannot
 /// swallow every repository under it. `~` expands at match time.
 pub fn ignore_matches(rules: &[String], path: &str, home: &Path) -> bool {
-    let path = path.trim_end_matches('/');
+    ignore_matches_as(rules, path, home, WINDOWS)
+}
+
+fn ignore_matches_as(rules: &[String], path: &str, home: &Path, win: bool) -> bool {
+    let path = trim_end_as(path, win);
     if path.is_empty() {
         return false;
     }
@@ -337,27 +477,25 @@ pub fn ignore_matches(rules: &[String], path: &str, home: &Path) -> bool {
         if rule.is_empty() {
             return false;
         }
-        let expanded = expand_rule(rule, home);
-        let subtree = expanded.ends_with('/');
-        let base = expanded.trim_end_matches('/');
-        if base.is_empty() || base == "/" {
+        let expanded = expand_rule(rule, home, win);
+        let base = trim_end_as(&expanded, win);
+        // A whole disk or drive is never a rule.
+        if base.is_empty() || (win && base.len() == 2 && base.ends_with(':')) {
             return false;
         }
-        if subtree {
-            path == base || path.starts_with(&format!("{base}/"))
+        if base.len() < expanded.len() {
+            is_within_as(path, base, win)
         } else {
-            path == base
+            same_folder(path, base, win)
         }
     })
 }
 
-fn expand_rule(rule: &str, home: &Path) -> String {
-    if rule == "~" {
-        return home.display().to_string();
-    }
-    match rule.strip_prefix("~/") {
-        Some(rest) => home.join(rest).display().to_string(),
-        None => rule.to_string(),
+fn expand_rule(rule: &str, home: &Path, win: bool) -> String {
+    match rule.strip_prefix('~') {
+        Some("") => home.display().to_string(),
+        Some(rest) if rest.starts_with(|c| is_sep(c, win)) => home.join(&rest[1..]).display().to_string(),
+        _ => rule.to_string(),
     }
 }
 
@@ -369,7 +507,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tt-pid-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::canonicalize(&dir).unwrap()
+        canonicalize(&dir).unwrap()
     }
 
     fn fake_repo(root: &Path, remote: Option<&str>) {
@@ -396,6 +534,80 @@ mod tests {
         assert_eq!(normalize_project_path("WackChatter · 100% Lyra"), "WackChatter · 100% Lyra");
         // a stray escape that is not a path stays literal
         assert_eq!(normalize_project_path("100%20done"), "100%20done");
+    }
+
+    #[test]
+    fn every_spelling_of_a_windows_folder_is_one() {
+        for raw in [
+            r"C:\Users\x\My Repo",
+            r"c:\Users\x\My Repo\",
+            "C:/Users/x/My Repo",
+            r"C:\Users/x\\My Repo",
+            r"\\?\C:\Users\x\My Repo",
+            "file:///C:/Users/x/My%20Repo",
+            "file:///c%3A/Users/x/My%20Repo",
+            "file://localhost/c:/Users/x/My%20Repo/",
+        ] {
+            assert_eq!(windows_path(raw).as_deref(), Some(r"C:\Users\x\My Repo"), "{raw}");
+        }
+        for raw in [r"\\nas\code\app", r"\\?\UNC\nas\code\app\", "//nas/code/app", "file://nas/code/app"] {
+            assert_eq!(windows_path(raw).as_deref(), Some(r"\\nas\code\app"), "{raw}");
+        }
+        assert_eq!(windows_path(r"d:\").as_deref(), Some(r"D:\"));
+        // an escape only means anything in a URI
+        assert_eq!(windows_path(r"C:\100%20x").as_deref(), Some(r"C:\100%20x"));
+        for not_one in ["WackChatter · Lyra", "unknown", "/Users/x", "file:///Users/x", "C:", "C:notes", "a: b", r"\\.\pipe\x", ""] {
+            assert_eq!(windows_path(not_one), None, "{not_one}");
+        }
+    }
+
+    #[test]
+    fn windows_folders_are_cut_and_compared_as_windows_does() {
+        assert!(is_folder_as(r"C:\x", true) && is_folder_as("/x", true) && !is_folder_as("WackChatter · Lyra", true));
+        assert_eq!(folder_name_as(r"C:\dev\app\", true), Some("app"));
+        assert_eq!(folder_parent_as(r"C:\dev\app", true), Some(r"C:\dev"));
+        assert_eq!(folder_parent_as(r"C:\dev", true), None);
+
+        assert!(is_within_as(r"C:\dev\app\src", r"C:\dev\app", true));
+        assert!(is_within_as(r"c:\Dev\App", "C:/dev/app/", true));
+        assert!(is_within_as(r"C:\dev", r"C:\", true));
+        assert!(!is_within_as(r"C:\dev\app2", r"C:\dev\app", true));
+        // a cut inside a letter is not a match, nor a panic
+        assert!(!is_within_as(r"C:\é", r"C:\a", true));
+
+        // elsewhere a backslash is a letter like any other, and case counts
+        assert!(!is_folder_as(r"C:\x", false));
+        assert_eq!(folder_name_as(r"/a/b\c", false), Some(r"b\c"));
+        assert_eq!(folder_parent_as("/a/b", false), Some("/a"));
+        assert_eq!(folder_parent_as("/a", false), None);
+        assert!(!is_within_as("/Dev/app", "/dev", false) && is_within_as("/dev/app", "/dev", false));
+    }
+
+    #[test]
+    fn ignore_rules_match_windows_folders() {
+        let home = Path::new(r"C:\Users\me");
+        let covers = |rule: &str, path: &str| ignore_matches_as(&[rule.to_string()], path, home, true);
+        assert!(covers("~", r"C:\Users\me"));
+        assert!(!covers("~", r"C:\Users\me\dev"));
+        assert!(covers("~/AppData/", r"C:\Users\me\AppData\Local\Temp\run"));
+        assert!(covers(r"~\AppData\", r"C:\Users\me\AppData"));
+        assert!(covers(r"c:\scratch\", r"C:\Scratch\a"));
+        assert!(!covers(r"C:\scratch", r"C:\scratch\a"));
+        assert!(!covers(r"C:\", r"C:\dev"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_on_disk_is_spelled_as_it_is_there() {
+        let root = tmp("Spelling");
+        fake_repo(&root, None);
+        let plain = root.to_string_lossy().into_owned();
+        assert!(!plain.starts_with(r"\\?\"));
+        for raw in [plain.to_lowercase(), plain.replace('\\', "/"), format!("file:///{}", plain.replace('\\', "/"))] {
+            assert_eq!(normalize_project_path(&raw), plain, "{raw}");
+            assert_eq!(inspect(&raw).root.as_deref(), Some(plain.as_str()), "{raw}");
+        }
+        assert!(inspect(&plain).inode.is_some());
     }
 
     #[test]
@@ -437,7 +649,7 @@ mod tests {
 
         // outside any repository: the folder itself
         let loose = tmp("loose");
-        let scripts = loose.join("notes/scripts");
+        let scripts = loose.join("notes").join("scripts");
         std::fs::create_dir_all(&scripts).unwrap();
         assert_eq!(
             resolve_project_root(&scripts.to_string_lossy()),
@@ -474,7 +686,7 @@ mod tests {
     fn submodules_stay_their_own_project() {
         let root = tmp("sub-parent");
         fake_repo(&root, Some("https://github.com/Intelios/Parent.git"));
-        let sub = root.join("vendor/inner");
+        let sub = root.join("vendor").join("inner");
         std::fs::create_dir_all(&sub).unwrap();
         // What `git submodule add` writes: a `.git` file, no commondir.
         let gitdir = root.join(".git/modules/inner");
