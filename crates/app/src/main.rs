@@ -19,6 +19,7 @@ mod view_prefs;
 mod widgets;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune::{AppSpec, Cx, El, ScrollSpec, col};
 use tt_core::pages::overview::Range;
@@ -80,13 +81,14 @@ fn main() {
     };
     rune::prewarm_gpu();
     let shared = Arc::new(Shared::default());
+    let prefs = if headless { rune::prefs::Prefs::memory() } else { rune::prefs::Prefs::open(APP_ID) };
+    shared.keep_prices.store(view_prefs::load_keep_prices(&prefs), Ordering::SeqCst);
     if !headless {
         let merge_tt1 = args.iter().any(|a| a == "--merge-tt1") || std::env::var_os("TT_MERGE_TT1").is_some();
         let db = std::env::var_os("TOKENTRAIL_DB").map(std::path::PathBuf::from);
         service::start(Arc::clone(&shared), Options { dev: cfg!(debug_assertions), db, merge_tt1 });
     }
 
-    let prefs = if headless { rune::prefs::Prefs::memory() } else { rune::prefs::Prefs::open(APP_ID) };
     let start_size = view_prefs::load_window_size(&prefs).unwrap_or(DEFAULT_WINDOW_SIZE);
     let mut spec = AppSpec::without_init("TokenTrail", start_size.points(), view);
     spec.min_size = Some(MIN_WINDOW_SIZE.points());
@@ -489,6 +491,9 @@ const SCENES: &[Scene] = &[
         s.settings.synced = true;
         s.settings.pass.stats = vec![("claude_code".into(), Ok(14)), ("wackcode".into(), Ok(6)), ("codex".into(), Ok(0)), ("devin".into(), Err("read sessions.db: locked".into()))];
         s.settings.export = Some(service::Export::Done("/tmp/tokentrail-2026-12-19.csv".into()));
+        s.shared.prices.lock().unwrap().failed = Some("Couldn't reach models.dev.".into());
+        s.shared.keep_prices.store(false, Ordering::SeqCst);
+        s.settings.prices = s.shared.prices.lock().unwrap().clone();
     }),
     ("live-settings", |s| live_settings_scene(s)),
     ("live-settings-projects", |s| {
@@ -2854,6 +2859,8 @@ mod tests {
                 Tab::Projects => inside(&rt, "settings/colour/auto"),
                 Tab::Sources => {
                     inside(&rt, "settings/sync");
+                    inside(&rt, "settings/prices/keep");
+                    inside(&rt, "settings/prices/check");
                     inside(&rt, "settings/bring-over");
                 }
             }
@@ -2884,6 +2891,41 @@ mod tests {
         rt.update(|_, _| {});
         settle(&mut rt);
         assert!(rt.find("settings/show/export").is_some());
+    }
+
+    #[test]
+    fn prices_are_checked_when_asked_and_the_switch_stops_the_rest() {
+        let mut rt = settings_runtime(Tab::Sources, (1280.0, 820.0));
+        let shared = Arc::clone(&rt.state.shared);
+        let poll = |rt: &mut Runtime<State>, t: f64| {
+            let changed = state::poll(&mut rt.state, t, &mut rune::Tx::at(t));
+            rt.update(|_, _| {});
+            settle(rt);
+            changed
+        };
+        click(&mut rt, "settings/prices/check");
+        settle(&mut rt);
+        assert!(rt.find("settings/prices/check").is_none(), "it says it is checking in the click's frame");
+        rt.update(|s, _| s.check_prices());
+        assert_eq!(shared.queued(), [Command::CheckPrices]);
+        // Not while the service is busy, nor while models.dev is being asked.
+        assert!(!poll(&mut rt, 1.0));
+        shared.prices.lock().unwrap().asking = true;
+        shared.applied.store(1, Ordering::SeqCst);
+        poll(&mut rt, 2.0);
+        assert!(rt.find("settings/prices/check").is_none());
+        *shared.prices.lock().unwrap() = service::PriceCheck::default();
+        shared.prices.lock().unwrap().failed = Some("Couldn't reach models.dev.".into());
+        assert!(poll(&mut rt, 3.0));
+        assert!(rt.state.settings.checking.is_none() && rt.find("settings/prices/check").is_some(), "and it can be asked again");
+        assert!(!poll(&mut rt, 4.0), "then the window rests");
+
+        assert!(shared.keep_prices.load(Ordering::SeqCst));
+        click(&mut rt, "settings/prices/keep");
+        assert!(!shared.keep_prices.load(Ordering::SeqCst));
+        click(&mut rt, "settings/prices/keep");
+        assert!(shared.keep_prices.load(Ordering::SeqCst));
+        assert_eq!(shared.queued().len(), 1, "the switch writes nothing to the history");
     }
 
     /// The whole way round on a real store: the click, the write, the page

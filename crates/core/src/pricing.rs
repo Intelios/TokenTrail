@@ -195,6 +195,19 @@ pub struct Pricing {
     quotes: RwLock<HashMap<String, Option<Arc<Quote>>>>,
 }
 
+/// Two with the same list say the same of every name.
+impl PartialEq for Pricing {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.list == other.list
+    }
+}
+
+impl std::fmt::Debug for Pricing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pricing({} names)", self.list.names.len())
+    }
+}
+
 impl Pricing {
     pub fn new(list: Prices) -> Self {
         Pricing { list, quotes: RwLock::default() }

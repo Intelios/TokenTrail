@@ -881,7 +881,7 @@ pub struct State {
     pub reduce_motion: Cell<bool>,
     /// The last normal content size the window reported, for the next launch.
     window_size: Option<WindowSize>,
-    remembered: ViewPrefs,
+    pub(crate) remembered: ViewPrefs,
     overview_query: Latest<Result<OverviewPage, String>>,
 }
 
@@ -2005,6 +2005,16 @@ fn poll_settings(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             ui.brought = Some(result);
             changed = true;
         }
+    }
+    // Answered once it has been passed on and models.dev has spoken.
+    let taken = ui.checking.is_some_and(|asked| shared.applied.load(Ordering::SeqCst) >= asked);
+    let check = shared.prices.lock().unwrap_or_else(|p| p.into_inner());
+    if ui.prices != *check || (taken && !check.asking) {
+        ui.prices = check.clone();
+        if taken && !check.asking {
+            ui.checking = None;
+        }
+        changed |= ui.tab == Tab::Sources;
     }
     changed
 }

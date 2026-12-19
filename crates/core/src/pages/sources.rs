@@ -55,6 +55,8 @@ pub struct SourcesPage {
     pub bytes: u64,
     /// The weekly copy, and when it was written (epoch ms).
     pub copy: Option<(PathBuf, i64)>,
+    /// When models.dev last answered about prices (epoch ms, 0: never).
+    pub prices: i64,
     /// TokenTrail 1's history, if this machine has it: when it was last
     /// brought over (epoch ms, 0: never).
     pub tt1: Option<i64>,
@@ -86,6 +88,7 @@ pub fn sources_page(store: &Store, home: &Path, tt1: bool) -> DbResult<SourcesPa
         bytes: size(&database) + size(Path::new(&wal)),
         copy: store.snapshot_path().filter(|p| copied > 0 && p.exists()).map(|p| (p, copied * 1000)),
         database,
+        prices: store.get_watermark(crate::prices::CHECKED_AT),
         tt1: tt1.then(|| store.get_watermark("tt1_imported_at")),
     })
 }

@@ -19,6 +19,7 @@ use jiff::{Timestamp, ToSpan};
 
 use crate::aggregate::{self, DbResult, TOKENS};
 use crate::names::{self, ModelNames, NameChange, Suggestion};
+use crate::pricing::{By, Price, Pricing};
 use crate::store::{Store, ALIAS_OPEN_END};
 
 const EPOCH: Date = Date::constant(1970, 1, 1);
@@ -120,20 +121,40 @@ pub struct NamesPage {
     pub models: Vec<ShownModel>,
     /// Most recently used first.
     pub suggestions: Vec<Suggestion>,
+    pub pricing: Arc<Pricing>,
+}
+
+/// What a model's calls are priced at, and who says so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListPrice {
+    pub price: Price,
+    pub by: By,
+    /// Whether it is this model's own price, not the closest one known.
+    pub exact: bool,
 }
 
 impl NamesPage {
-    pub fn build(usage: Arc<NameUsage>, names: ModelNames) -> Self {
+    pub fn build(usage: Arc<NameUsage>, names: ModelNames, pricing: Arc<Pricing>) -> Self {
         let models = shown_models(&usage, &names);
         let suggestions = suggestions(&models, &names);
-        NamesPage { usage, names, models, suggestions }
+        NamesPage { usage, names, models, suggestions, pricing }
+    }
+
+    /// The price of the raw name that brought `model` most of its tokens, or
+    /// the model's own where that has none, as the store prices a call. A name
+    /// that has since moved on to another model gives its price back then.
+    pub fn price(&self, model: &ShownModel) -> Option<ListPrice> {
+        let raw = model.raws.first()?;
+        let quote = self.pricing.quote(&raw.raw).or_else(|| self.pricing.quote(&model.name))?;
+        let price = if raw.until.is_some() { quote.at(raw.last) } else { quote.now() };
+        Some(ListPrice { price: price.clone(), by: quote.by, exact: quote.exact })
     }
 
     /// The page after `change`, by the same rules the store writes it with.
     pub fn with(&self, change: &NameChange) -> Result<Self, String> {
         let mut names = self.names.clone();
         names.apply(change)?;
-        Ok(NamesPage::build(Arc::clone(&self.usage), names))
+        Ok(NamesPage::build(Arc::clone(&self.usage), names, Arc::clone(&self.pricing)))
     }
 
     pub fn model(&self, name: &str) -> Option<&ShownModel> {
@@ -239,7 +260,7 @@ fn suggestions(models: &[ShownModel], names: &ModelNames) -> Vec<Suggestion> {
 }
 
 pub fn names_page(store: &Store) -> DbResult<NamesPage> {
-    Ok(NamesPage::build(Arc::new(name_usage(store)?), store.model_names()?))
+    Ok(NamesPage::build(Arc::new(name_usage(store)?), store.model_names()?, store.pricing()))
 }
 
 fn name_usage(store: &Store) -> DbResult<NameUsage> {
@@ -317,6 +338,29 @@ mod tests {
             subagent_id: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn a_models_price_says_whose_it_is() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store
+            .insert_events(&[
+                event("1", Source::WackCode, "claude-opus-5-5-high", T0, 900),
+                event("2", Source::WackCode, "house-private", T0, 500),
+                event("3", Source::WackCode, "claude-fable-77", T0, 400),
+                event("4", Source::WackCode, "deepseek-v4.1-flash", T0, 300),
+                event("5", Source::WackCode, "house-model", T0, 200),
+            ])
+            .unwrap();
+        store.change_names(&NameChange::Merge { names: vec!["house-private".into()], into: "claude-sonnet-5-5".into() }).unwrap();
+        let page = names_page(&store).unwrap();
+        let price = |name: &str| page.price(page.model(name).unwrap()).map(|p| (p.by, p.exact));
+        assert_eq!(price("claude-opus-5-5-high"), Some((By::ModelsDev, true)));
+        assert_eq!(price("claude-sonnet-5-5"), Some((By::ModelsDev, true)), "priced as what it is shown as");
+        assert_eq!(price("claude-fable-77").map(|p| p.1), Some(false), "the closest one known");
+        assert_eq!(price("deepseek-v4.1-flash"), Some((By::File, true)), "TokenTrail's own");
+        assert_eq!(price("house-model"), None);
+        assert_eq!(page, names_page(&store).unwrap(), "nothing new to draw");
     }
 
     fn store() -> Store {

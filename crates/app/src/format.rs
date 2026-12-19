@@ -44,6 +44,16 @@ pub fn cost(c: Option<f64>) -> String {
     }
 }
 
+/// A price per million tokens, as a price list writes it ("$5", "$0.0028").
+pub fn rate(dollars: f64) -> String {
+    let full = format!("{dollars:.4}");
+    let (whole, part) = full.split_once('.').unwrap_or((&full, ""));
+    match part.trim_end_matches('0') {
+        "" => format!("${whole}"),
+        part => format!("${whole}.{part:0<2}"),
+    }
+}
+
 /// Dollars and cents in full, as a tooltip gives them ("$7,284.12").
 pub fn cost_exact(c: f64) -> String {
     if !c.is_finite() {
@@ -224,6 +234,7 @@ mod tests {
         assert_eq!(cost(Some(12.345)), "$12.35");
         assert_eq!(cost(None), "—");
         assert_eq!(grouped(254_388), "254,388");
+        assert_eq!([5.0, 12.5, 0.4, 0.435, 0.0028].map(rate), ["$5", "$12.50", "$0.40", "$0.435", "$0.0028"]);
         assert_eq!(day_label("2026-12-15"), "tue 15 dec");
         assert_eq!(busiest(false, 21, 3), "weekday evenings, 21:00–23:00");
         assert_eq!(short_date("2026-03-04"), "4 mar");

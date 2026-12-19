@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune::{Latest, TextEdit, Tx};
 use tt_core::export::Format;
@@ -185,6 +186,10 @@ pub struct SettingsUi {
     pub format: Option<Format>,
     pub bringing: Option<u64>,
     pub brought: Option<Result<usize, String>>,
+    /// The `CheckPrices` waiting for its answer, and how asking models.dev is
+    /// going, whoever asked.
+    pub checking: Option<u64>,
+    pub prices: crate::service::PriceCheck,
 
     pub(crate) names_query: Latest<(u64, Result<NamesPage, String>)>,
     pub(crate) folders_query: Latest<(u64, Result<FoldersPage, String>)>,
@@ -731,5 +736,17 @@ impl State {
             self.settings.bringing = Some(self.shared.send(Command::BringOverTt1));
             self.settings.brought = None;
         }
+    }
+
+    pub fn check_prices(&mut self) {
+        if self.settings.checking.is_none() && !self.settings.prices.asking {
+            self.settings.checking = Some(self.shared.send(Command::CheckPrices));
+        }
+    }
+
+    /// Keep prices up to date from models.dev, or ask it only when told to.
+    pub fn toggle_keep_prices(&mut self) {
+        let on = !self.shared.keep_prices.fetch_xor(true, Ordering::SeqCst);
+        self.remembered.set_keep_prices(on);
     }
 }

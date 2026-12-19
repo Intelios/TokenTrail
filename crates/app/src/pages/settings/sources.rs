@@ -6,6 +6,7 @@ use tt_core::export::Format;
 use tt_core::pages::sources::{Harness, Kept, Place, SourcesPage, TREND_DAYS};
 
 use super::*;
+use crate::motion;
 use crate::pages::projects::display_path;
 use crate::service::Export;
 use crate::settings::date;
@@ -17,8 +18,10 @@ pub fn summary(page: &SourcesPage) -> String {
 
 pub fn view(s: &State, frame: Frame) -> El {
     let Some(page) = s.settings.sources.as_deref() else { return el() };
-    let narrow = frame.list + frame.gap + frame.pane < 1000.0;
-    col().child(stats(s, page, narrow).key("settings/sources/stats")).child(harnesses(s, page, narrow).key("settings/sources/harnesses"))
+    let width = frame.list + frame.gap + frame.pane;
+    let narrow = width < 1000.0;
+    // Six figures in a row: their words get shorter before the table does.
+    col().child(stats(s, page, width < 1300.0).key("settings/sources/stats")).child(harnesses(s, page, narrow).key("settings/sources/harnesses"))
 }
 
 // ── TokenTrail's own files ──────────────────────────────────────────────
@@ -40,7 +43,46 @@ fn show(key: &str, path: &std::path::Path, narrow: bool) -> El {
     link(format!("settings/show/{key}"), if narrow { "show".into() } else { "show in finder".into() }).on_press(move |_: &mut State, tx: &mut Tx| super::reveal(&path, tx))
 }
 
-fn stats(s: &State, page: &SourcesPage, narrow: bool) -> El {
+/// models.dev, when its prices were last read, and the switch that keeps
+/// TokenTrail asking.
+fn prices(s: &State, page: &SourcesPage) -> El {
+    let ui = &s.settings;
+    let on = s.shared.keep_prices.load(std::sync::atomic::Ordering::SeqCst);
+    let asking = ui.checking.is_some() || ui.prices.asking;
+    let label = match &ui.prices.failed {
+        _ if asking => "checking prices…".to_string(),
+        Some(e) => {
+            let mut chars = e.trim_end_matches('.').chars();
+            chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
+        }
+        None if page.prices > 0 => format!("prices checked {}", when(page.prices, jiff::Timestamp::now().as_millisecond())),
+        None => "prices not checked yet".into(),
+    };
+    let act = (!asking).then(|| link("settings/prices/check".into(), "check now".into()).on_press(|s: &mut State| s.check_prices()));
+    let knob = el().key("settings/prices/knob").size(12.0, 12.0).radius(6.0).frame_motion(motion::GLIDE);
+    let mut track = el().size(30.0, 18.0).radius(9.0);
+    let knob = if on {
+        track = track.fill(Color::WHITE.alpha(0.2));
+        knob.fill(Color::WHITE).drop_shadow(0.0, 0.0, 9.0, Color::WHITE.alpha(0.7)).absolute(15.0, 3.0)
+    } else {
+        track = track.fill(Color::WHITE.alpha(0.08));
+        knob.fill(Color::srgb(0x6a6a6a)).absolute(3.0, 3.0)
+    };
+    let switch = col()
+        .key("settings/prices/keep")
+        .center()
+        .size(38.0, 28.0)
+        .role("switch")
+        .checked(on)
+        .label("keep prices up to date from models.dev")
+        .help(if on { "asks once a day, sooner for a new model" } else { "off: asks only when you do" })
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut State| s.toggle_keep_prices())
+        .child(track.child(knob));
+    stat("prices", row().items_center().gap(8.0).child(value("models.dev".into())).child(switch), label, act)
+}
+
+fn stats(s: &State, page: &SourcesPage, tight: bool) -> El {
     let ui = &s.settings;
     let export = |label: &'static str, format: Format| {
         value(label.into())
@@ -54,7 +96,7 @@ fn stats(s: &State, page: &SourcesPage, narrow: bool) -> El {
     let (label, done) = match &ui.export {
         None => ("export every call".to_string(), None),
         Some(Export::Writing(n)) => (format!("{} of {}", format::grouped(*n as i64), format::grouped(page.calls)), None),
-        Some(Export::Done(path)) => (path.file_name().unwrap_or_default().to_string_lossy().to_string(), Some(show("export", path, narrow))),
+        Some(Export::Done(path)) => (path.file_name().unwrap_or_default().to_string_lossy().to_string(), Some(show("export", path, tight))),
         Some(Export::Failed(e)) => (format!("couldn't write it: {e}"), None),
     };
     let since = page.since.map(|t| format!("calls kept since {}", format::long_date(&day(t)))).unwrap_or_else(|| "calls kept".into());
@@ -65,14 +107,15 @@ fn stats(s: &State, page: &SourcesPage, narrow: bool) -> El {
         .items_start()
         .justify_between()
         .flex_wrap()
-        .gaps(if narrow { 16.0 } else { 40.0 }, 20.0)
+        .gaps(if tight { 24.0 } else { 40.0 }, 20.0)
         .child(stat("calls", value(format::grouped(page.calls)), since, None))
-        .child(stat("database", value(bytes(page.bytes)), "database".into(), Some(show("database", &page.database, narrow))))
+        .child(stat("database", value(bytes(page.bytes)), "database".into(), Some(show("database", &page.database, tight))))
         .child(match &page.copy {
-            Some((path, at)) => stat("copy", value(date(*at)), "weekly copy".into(), Some(show("copy", path, narrow))),
+            Some((path, at)) => stat("copy", value(date(*at)), "weekly copy".into(), Some(show("copy", path, tight))),
             None => stat("copy", value("–".into()), "weekly copy".into(), None),
         })
         .child(stat("export", row().gap(18.0).child(export("csv", Format::Csv)).child(export("json", Format::Json)), label, done));
+    line = line.child(prices(s, page));
     if let Some(at) = page.tt1 {
         let (label, again) = match (&ui.bringing, &ui.brought) {
             (Some(_), _) => ("bringing over…".to_string(), false),

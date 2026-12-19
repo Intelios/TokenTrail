@@ -1907,7 +1907,7 @@ fn settings_names(now: i64) -> NamesPage {
     add("codex-auto-title", "cx", 2e5, 2, 2, 9);
     let mut names = ModelNames::new(rows);
     names.hidden = hidden.into_iter().collect();
-    NamesPage::build(Arc::new(usage), names)
+    NamesPage::build(Arc::new(usage), names, Arc::new(tt_core::pricing::Pricing::bundled()))
 }
 
 fn settings_folders(now: i64) -> FoldersPage {
@@ -2018,6 +2018,7 @@ fn settings_sources(now: i64) -> SourcesPage {
         database: format!("{home}/Library/Application Support/TokenTrail/tokentrail2.db").into(),
         bytes: 76_600_000,
         copy: Some((format!("{home}/Library/Application Support/TokenTrail/tokentrail2-backup.db").into(), ago(1))),
+        prices: ago(0),
         tt1: Some(ago(2)),
     }
 }

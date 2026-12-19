@@ -6,6 +6,7 @@ use rune::{Align, Anim, Color, Cursor, Drag, El, GridTrack, Phase, PointerEvent,
 use tt_core::families;
 use tt_core::names::Stretch;
 use tt_core::pages::model_names::{NamesPage, RawName, ShownModel, day_start, local_day};
+use tt_core::pricing::{By, Rates};
 
 use super::*;
 use crate::motion;
@@ -41,7 +42,7 @@ pub fn view(s: &State, frame: Frame) -> El {
     } else {
         match (ui.open_model(), &ui.split) {
             (Some(m), Some(split)) => split_pane(page, m, split, tints.color(&m.name), frame),
-            (Some(m), None) => model(s, m, tints.color(&m.name), frame),
+            (Some(m), None) => model(s, page, m, tints.color(&m.name), frame),
             (None, _) => col().child(text("no calls yet").font(theme::BODY).color(theme::dim())),
         }
     };
@@ -93,7 +94,33 @@ fn list<'a>(s: &'a State, page: &NamesPage, tints: &Tints) -> List<'a> {
 
 // ── one model ───────────────────────────────────────────────────────────
 
-fn model(s: &State, m: &ShownModel, color: Color, frame: Frame) -> El {
+/// What a model's calls are priced at and whose price that is. A longer
+/// prompt's price, where it has one, is a hover away.
+fn price(page: &NamesPage, m: &ShownModel) -> El {
+    let rates = |r: &Rates| {
+        let cached = r.cache_read.map(|read| format!(" · {} cached", format::rate(read))).unwrap_or_default();
+        format!("{} in{cached} · {} out", format::rate(r.input), format::rate(r.output))
+    };
+    let Some(p) = page.price(m) else { return sub("no list price known".into()).key("settings/price").mt(4.0) };
+    let whose = match (p.exact, p.by) {
+        (true, By::ModelsDev) => "from models.dev",
+        (true, By::File) => "from tokentrail",
+        (false, _) => "closest known price",
+    };
+    let mut line = row()
+        .key("settings/price")
+        .w_full()
+        .mt(4.0)
+        .child(text(rates(&p.price.rates)).font(theme::CAPTION).color(theme::soft()).nowrap())
+        .child(sub(format!(" per 1M tokens · {whose}")));
+    if !p.price.long.is_empty() {
+        let long = p.price.long.iter().map(|l| format!("over {} of prompt: {}", format::tokens(l.over as i64), rates(&l.rates)));
+        line = line.help(long.collect::<Vec<_>>().join("\n"));
+    }
+    line
+}
+
+fn model(s: &State, page: &NamesPage, m: &ShownModel, color: Color, frame: Frame) -> El {
     let ui = &s.settings;
     let now = jiff::Timestamp::now().as_millisecond();
     let name = m.name.clone();
@@ -109,6 +136,7 @@ fn model(s: &State, m: &ShownModel, color: Color, frame: Frame) -> El {
             when(m.first, now),
             when(m.last, now),
         )));
+    let about = col().w_full().child(about).child(price(page, m));
     let mut pane = col().key("settings/model");
     if let Some(edit) = &ui.rename {
         pane = pane

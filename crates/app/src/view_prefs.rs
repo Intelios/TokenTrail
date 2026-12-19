@@ -18,6 +18,7 @@ pub const DEFAULT_WINDOW_SIZE: WindowSize = WindowSize { width: 1240, height: 82
 pub const MIN_WINDOW_SIZE: WindowSize = WindowSize { width: 940, height: 640 };
 
 const WINDOW_SIZE_KEY: &str = "window.size";
+const KEEP_PRICES_KEY: &str = "prices.keep-up-to-date";
 const MAX_WINDOW_SIZE: u32 = 16_384;
 
 /// The window's content area in whole logical points.
@@ -81,6 +82,12 @@ pub fn load_window_size(prefs: &Prefs) -> Option<WindowSize> {
         .get::<String>(WINDOW_SIZE_KEY)
         .and_then(|token| window_size_from_token(&token))
         .map(|size| size.at_least(MIN_WINDOW_SIZE))
+}
+
+/// Whether to keep prices up to date from models.dev: yes, unless turned off.
+/// Read before the sync thread starts, so it never asks against a "no".
+pub fn load_keep_prices(prefs: &Prefs) -> bool {
+    prefs.get::<bool>(KEEP_PRICES_KEY).unwrap_or(true)
 }
 
 fn rounded_points(pixels: u32, scale: f64) -> Option<u32> {
@@ -231,6 +238,7 @@ enum Update {
     Range(RangePref, Range),
     Measure(MeasurePref, Measure),
     HighlightPinned(bool),
+    KeepPrices(bool),
     WindowSize(WindowSize),
     Flush(Sender<()>),
 }
@@ -268,6 +276,9 @@ impl ViewPrefs {
                     Update::HighlightPinned(on) => {
                         let _ = prefs.set("view.projects.highlight-pinned", &on);
                     }
+                    Update::KeepPrices(on) => {
+                        let _ = prefs.set(KEEP_PRICES_KEY, &on);
+                    }
                     Update::WindowSize(size) => {
                         let _ = prefs.set(WINDOW_SIZE_KEY, &window_size_token(size));
                     }
@@ -295,6 +306,10 @@ impl ViewPrefs {
 
     pub fn set_highlight_pinned(&mut self, on: bool) {
         self.send(Update::HighlightPinned(on));
+    }
+
+    pub fn set_keep_prices(&mut self, on: bool) {
+        self.send(Update::KeepPrices(on));
     }
 
     pub fn set_window_size(&mut self, size: WindowSize) {
@@ -411,6 +426,18 @@ mod tests {
         assert_eq!(saved.range(RangePref::Families), Range::D90);
         assert_eq!(saved.measure(MeasurePref::Families), Measure::Tokens);
         assert!(!saved.highlight_pinned());
+    }
+
+    #[test]
+    fn prices_are_kept_up_to_date_until_turned_off() {
+        let path = scratch("keep-prices");
+        assert!(load_keep_prices(&Prefs::at(&path)));
+        let mut prefs = ViewPrefs::start(Prefs::at(&path));
+        prefs.set_keep_prices(false);
+        prefs.flush();
+        assert!(!load_keep_prices(&Prefs::at(&path)));
+        drop(prefs);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
