@@ -170,6 +170,11 @@ pub fn cost_for(
     )
 }
 
+/// Whether the bundled list prices cover `model`, at any time.
+pub fn is_priced(model: &str) -> bool {
+    rates_at(model, i64::MAX).is_some()
+}
+
 pub fn cost_usd(model: Option<&str>, e: &UsageEvent) -> Option<f64> {
     cost_for(
         model,

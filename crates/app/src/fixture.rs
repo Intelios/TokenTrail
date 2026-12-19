@@ -1,6 +1,8 @@
 //! A deterministic overview for headless snapshots (`--scene`), so visual
 //! checks never depend on the machine's real history.
 
+use std::sync::Arc;
+
 use tt_core::aggregate::Achievement;
 use tt_core::families::family_for;
 use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
@@ -12,6 +14,10 @@ use tt_core::pages::families::{families_page, FamiliesPage, FamilyRow};
 use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, Handover};
 use tt_core::pages::family_card::{family_card, FamilyCard, FamilyProject};
 use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
+use tt_core::names::ModelNames;
+use tt_core::pages::model_names::{day_start, local_day, names_page, NameUsage, NamesPage, Use};
+use tt_core::pages::project_folders::{folders_page, Folder, FoldersPage, Offer, Why};
+use tt_core::pages::sources::{sources_page, Harness, Kept, Place, SourcesPage, TREND_DAYS as SOURCE_DAYS};
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
 use tt_core::pages::trends::{trends_page, History, TrendsPage};
@@ -1719,4 +1725,307 @@ pub fn wackchatter() -> (WackChatterLibrary, WackChatterRange) {
         when,
     };
     (lib, page)
+}
+
+// ── settings ────────────────────────────────────────────────────────────
+
+/// The Settings mockup's data: shown as | million tokens | first and last
+/// used, days ago | raw name, harnesses, share of tokens ; …
+const SETTINGS_MODELS: &str = "\
+claude-opus-5-5|12400|25|0|claude-opus-5-5 cc,wc 92;claude-opus-5.5 wc 4;devin/claude-opus-5-5 dv 2;claude-opus-5-5-high dv 1.4;claude-opus-5-5-medium dv .6\n\
+claude-opus-5|9100|148|22|claude-opus-5 cc,wc 95;claude-opus-5-high dv 3;claude-opus-5-medium dv 2\n\
+deepseek-v4.1-flash-1017|3600|64|2|deepseek-v4.1-flash:1017 wc 48;deepseek-v4.1-flash:1017-cloud wc 30;DeepSeek-V4.1-Flash-1017 wk 12;deepseek-v4-1-flash-1017 dv 6;deepseek-ai/DeepSeek-V4.1-Flash-1017 wc 4\n\
+GLM-5.3|5200|110|1|glm-5.3 zc,cc 71;glm-5.3:cloud wc,oc 26;zai-glm-5-3 dv 3\n\
+gpt-5.6-sol|4800|120|31|gpt-5.6-sol cx,wc 100\n\
+gpt-6.1-sol|3900|58|8|gpt-6.1-sol cx,wc 100\n\
+swe-2|3100|90|14|swe-2 dv 40;swe-2-max dv 34;swe-2-high dv 20;devin/swe-2 wc 6\n\
+gemini-4-neon|2700|12|0|gemini-4-neon-xhigh ag 62;gemini-4-neon wc 34;devin/gemini-4-neon dv 4\n\
+deepseek-v4.1-flash-1214|700|5|0|deepseek-v4.1-flash:1214 wc 100\n\
+gemini-4-hydrogen|2100|34|1|gemini-4-hydrogen-xhigh ag 55;gemini-4-hydrogen wc 30;gemini-4-hydrogen-tiered-high ag 15\n\
+deepseek-v4.1-flash|1200|101|40|deepseek-v4.1-flash:cloud wc,oc 52;deepseek-v4.1-flash dh,wc 33;deepseek/deepseek-v4.1-flash wk 7;deepseek-v4-1-flash-max dv 5;deepseek-ai/DeepSeek-V4.1-Flash wc 3\n\
+gemini-3.8-flash|1700|70|21|gemini-3.8-flash-tiered ag 70;gemini-3.8-flash wc 18;gemini-3.8-flash-high ag 12\n\
+gpt-6.3-astra|1500|16|0|gpt-6.3-astra cx,wc 100\n\
+claude-sonnet-5-5|1300|40|3|claude-sonnet-5-5 cc,wc 94;claude-sonnet-5-5-high dv 6\n\
+swe-2-1|1200|24|5|swe-2-1-max dv 58;swe-2-1 dv 22;devin/swe-2-1 wc 12;swe-2-1-medium dv 8\n\
+deepseek-v4-flash:0731|1100|136|60|deepseek-v4-flash:0731-cloud wc,zc 44;deepseek-v4-flash:0731 wc 26;deepseek-v4-flash dh 15;deepseek-v4-flash-free oc 9;deepseek-ai/DeepSeek-V4-Flash wk 6\n\
+gemini-4-argon|1000|48|9|gemini-4-argon-high ag 64;gemini-4-argon wc 30;devin/gemini-4-argon dv 6\n\
+gemini-3.7-flash|900|118|52|gemini-3.7-flash-tiered ag 81;gemini-3.7-flash wc 19\n\
+gpt-6-astra|800|74|26|gpt-6-astra cx,wc 100\n\
+claude-fable-5-2|760|20|0|claude-fable-5-2 cc,wc 100\n\
+kimi-k3|700|96|18|kimi-k3:cloud wc 77;kimi-k3 wc,oc 23\n\
+GLM-5.3-Flash|640|88|7|glm-5.3-flash:cloud wc 60;glm-5.3-flash zc 32;zai-org/GLM-5.3-Flash wk 8\n\
+gpt-6-sol|600|80|44|gpt-6-sol cx 100\n\
+gpt-5.6-luna|520|119|35|gpt-5.6-luna cx,wc 100\n\
+kimi-k3.1-pro|480|38|4|kimi-k3.1-pro:cloud wc 88;kimi-k3.1-pro wk 12\n\
+mimo-v2.6-pro|420|72|12|mimo-v2.6-pro:cloud wc 70;xiaomi/mimo-v2.6-pro wk 18;mimo-v2.6-pro wc 12\n\
+GLM-5.4|390|9|0|glm-5.4:cloud wc 83;glm-5.4 wc 17\n\
+gemini-4-carbon|350|30|11|gemini-4-carbon-high ag 80;devin/gemini-4-carbon dv 12;gemini-4-carbon wc 8\n\
+step-5|300|50|19|step-5-preview-free oc 64;step-5 wc 36\n\
+minimax-m3.1-flash|260|46|15|minimax-m3.1-flash:cloud wc 91;minimax-m3.1-flash wc 9\n\
+claude-opus-4-8|240|150|88|claude-opus-4-8 cc 100\n\
+claude-haiku-5-5|220|33|1|claude-haiku-5-5 cc,wc 100\n\
+gpt-5.5|200|239|130|gpt-5.5 cx 100\n\
+hy4|170|14|3|hy4:cloud wc 90;hy4 wc 10\n\
+mistral-large-4|150|45|20|mistral-large-4-0 vb 74;mistral-large-4 wc 26\n\
+mistral-5-flash|120|8|2|mistralai/mistral-5-flash wk 60;mistral-5-flash wc 40\n\
+ergo-1.0|100|7|2|ergo:cloud wc 96;ergo-1.0 wc 4\n\
+qwen3.8-max|90|66|41|qwen3.8-max wc 100\n\
+gpt-6.1-terra|80|57|30|gpt-6.1-terra cx 100\n\
+kimi-k2.7-code|72|132|97|kimi-k2.7-code:cloud wc 81;kimi-k2.7-code oc 19\n\
+claude-fable-5-1|64|71|27|claude-fable-5-1-high dv 41;claude-fable-5-1-medium dv 24;devin/claude-fable-5-1 wc 18;claude-fable-5-1-low dv 10;claude-fable-5-1 cc 7\n\
+GLM-5.2|58|140|101|glm-5.2:cloud wc 66;glm-5.2 zc 34\n\
+claude-fable-5|52|124|80|claude-fable-5 cc 100\n\
+gpt-6-luna|47|79|48|gpt-6-luna cx 100\n\
+muse-spark-1.3|41|54|36|muse-spark-1.3 wc 100\n\
+claude-opus-4-6|36|147|120|claude-opus-4-6-thinking ag 72;claude-opus-4.6 wk 18;claude-opus-4-6 cc 10\n\
+deepseek-v4-pro:0813|31|127|90|deepseek-v4-pro:0813-cloud wc 50;deepseek-v4-pro:cloud wc 28;deepseek-v4-pro-0813 dv 13;deepseek-v4-pro:0813 wc 9\n\
+longcat-2.5-preview|27|62|55|longcat-2.5-preview-free oc 70;longcat-2.5-preview wc 30\n\
+gpt-6.2-sol|24|22|17|gpt-6.2-sol cx 100\n\
+claude-sonnet-5|21|131|99|claude-sonnet-5 cc 100\n\
+swe-2-flash|19|42|38|swe-2-flash-max dv 88;devin/swe-2-flash wc 12\n\
+hy4-preview|17|29|16|hy4-preview wc 100\n\
+gemini-3.1-pro|12|128|113|gemini-3.1-pro-preview wk 55;gemini-3.1-pro wc 45\n\
+mimo-v2.6-flash|9|60|49|mimo-v2.6-flash-free oc 100\n\
+grok-4.7|7|26|24|grok-4.7 wc 100\n\
+kimi-k2.6|5|144|139|kimi-k2.6 wc 100\n\
+gpt-5.6-terra|3|117|112|gpt-5.6-terra cx 100";
+const SETTINGS_HIDDEN: &str = "\
+codex-auto-review|310|118|0|codex-auto-review cx 100\n\
+gpt-oss:120b|44|139|96|gpt-oss:120b oc 100\n\
+compactor|3|70|6|compactor wc 100\n\
+gpt-4o|2|121|77|gpt-4o wk 100\n\
+gemma4:31b|1.4|84|61|gemma4:31b wk 100\n\
+wackcode-fixture-model|.1|82|1|wackcode-fixture-model wc 100\n\
+design-model|.3|51|33|design-model wc 100\n\
+mock-model|.1|81|10|mock-model wc 100\n\
+qa-chat|.1|77|76|qa-chat wc 100";
+/// name | path | million tokens | last used, days ago | gone? | remote
+const SETTINGS_PROJECTS: &str = "\
+wackcode|~/Documents/Projects/WackCode|9800|0||github.com/you/wackcode\n\
+tokentrail|~/Documents/GitHub/TokenTrail|7400|0||github.com/you/tokentrail\n\
+wackchatter|~/Documents/GitHub/WackChatter|6900|1||github.com/you/wackchatter\n\
+tech-demo|~/Documents/Projects/tech-demo|3100|1||\n\
+city-builder|~/Documents/Projects/city-builder|2200|3||github.com/you/city-builder\n\
+rune-playground|~/dev/rune-playground|1500|9||\n\
+media-logger|~/Documents/GitHub/media-logger|1300|5||github.com/you/media-logger\n\
+zed-extensions|~/dev/zed-extensions|980|10||\n\
+homelab|~/dev/homelab|760|15||github.com/you/homelab\n\
+api-gateway|~/work/api-gateway|690|39|1|\n\
+site|~/Documents/GitHub/site|610|7||github.com/you/site\n\
+raytracer|~/dev/raytracer|440|24|1|\n\
+ml-notebooks|~/dev/ml-notebooks|390|19||\n\
+wasm-game|~/dev/wasm-game|330|9||\n\
+notes|~/notes|310|0||\n\
+budget-app|~/dev/budget-app|260|49|1|\n\
+dotfiles|~/.dotfiles|240|2||github.com/you/dotfiles\n\
+chess-engine|~/dev/chess-engine|180|29|1|\n\
+cargo-cleaner|~/Documents/GitHub/cargo-cleaner|150|33||github.com/you/cargo-cleaner\n\
+sqlite-viz|~/dev/sqlite-viz|140|4||\n\
+discord-bot|~/dev/discord-bot|120|59|1|\n\
+portfolio|~/Documents/GitHub/portfolio|96|55||github.com/you/portfolio\n\
+markdown-parser|~/dev/markdown-parser|80|44|1|\n\
+shader-toy|~/dev/shader-toy|74|7||\n\
+rss-reader|~/dev/rss-reader|51|61|1|\n\
+typing-game|~/dev/typing-game|44|34||\n\
+k8s-lab|~/work/k8s-lab|37|74|1|\n\
+invoice-tool|~/work/invoice-tool|22|56|1|\n\
+emoji-picker|~/dev/emoji-picker|9|14||";
+/// project | how, folder (gone ones end in ~), share, last used ; …
+const SETTINGS_FOLDERS: &str = "\
+wackcode|in src 22 0;in src/components 9 0;in src-tauri 12 2;in src-tauri/src 8 2;in native/crates/app 11 0;in native/crates/core 6 1;in docs 1 12;in src/routes~ 3 41;in src/lib~ 4 38;in e2e~ 1 30;in src-tauri/tests~ 1 45;in scripts~ .4 52;in packages/ui~ 2 60;in packages/agent~ 2 58;wt ~/.wackcode/worktrees/wackcode/agent-panel~ 3 8;wt ~/.wackcode/worktrees/wackcode/usage-ledger~ 2 20;wt ~/.claude/worktrees/wackcode-native 4 1;old ~/Documents/GitHub/wackcode~ 34 1\n\
+tokentrail|in crates/app 14 0;in crates/app/src 6 0;in crates/core 9 0;in crates/core/src 5 1;in design/void 3 0;in src-tauri~ 11 4;in src-tauri/src~ 7 4;in src/routes~ 2 16;in src/lib~ 2 16;wt ~/.claude/worktrees/tokentrail-ledger~ 2 33\n\
+tech-demo|in demos 8 1;in demos/ground-zero 14 1;in demos/ground-zero/assets 5 1;in demos/ground-zero/materials 3 1;in demos/ground-zero/scripts 6 2;in demos/lighting 7 6;in demos/water 4 9;in tools 1 14;in demos/crowd~ 2 25\n\
+wackchatter|in frontend 16 1;in backend 9 1;in backend/routers~ 3 22;in frontend/src~ 4 19;in tools~ 1 40;wt ~/.claude/worktrees/wackchatter-stats~ 2 27\n\
+city-builder|in game 19 3;in game/scripts 8 3;in art 4 11;old ~/Documents/GitHub/city-builder~ 21 25\n\
+media-logger|in src 12 5;in src-tauri 8 5;by ~/Desktop/log-prototype~ 6 70";
+
+/// Settings' three pages as its mockup has them, dated back from now.
+pub fn settings() -> (NamesPage, FoldersPage, SourcesPage) {
+    let now = jiff::Timestamp::now().as_millisecond();
+    (settings_names(now), settings_folders(now), settings_sources(now))
+}
+
+fn harness(short: &str) -> &'static str {
+    match short {
+        "cc" => "claude_code",
+        "cx" => "codex",
+        "wc" => "wackcode",
+        "ag" => "antigravity",
+        "dv" => "devin",
+        "dh" => "deepseek_harness",
+        "oc" => "opencode",
+        "zc" => "zcode",
+        "vb" => "vibe",
+        _ => "wackchatter",
+    }
+}
+
+fn settings_names(now: i64) -> NamesPage {
+    let today = local_day(now);
+    let (mut usage, mut rows, mut hidden) = (NameUsage::default(), Vec::new(), Vec::new());
+    let mut add = |raw: &str, sources: &str, tokens: f64, first: i32, last: i32, seed: u64| {
+        usage.raws.push(raw.to_string());
+        let mut r = Lcg(seed);
+        let span = (first - last + 1).max(1);
+        let used: Vec<(i32, f64)> = (0..span).map(|i| (today - first + i, r.next())).filter(|(d, v)| *v > 0.14 || *d == today - last).collect();
+        let weight: f64 = used.iter().map(|u| u.1).sum();
+        let mut names = sources.split(',').map(harness).cycle();
+        for (day, v) in used {
+            let source = names.next().unwrap_or("wackcode");
+            let source = usage.sources.iter().position(|s| s == source).unwrap_or_else(|| {
+                usage.sources.push(source.to_string());
+                usage.sources.len() - 1
+            });
+            let share = (tokens * v / weight) as i64;
+            let at = day_start(day) + 9 * 3_600_000;
+            usage.uses.push(Use { raw: usage.raws.len() as u32 - 1, source: source as u32, day, tokens: share, calls: (share / 90_000).max(1), first: at, last: at.min(now) });
+        }
+    };
+    for (i, (line, hide)) in SETTINGS_MODELS.lines().map(|l| (l, false)).chain(SETTINGS_HIDDEN.lines().map(|l| (l, true))).enumerate() {
+        let f: Vec<&str> = line.split('|').collect();
+        let (tokens, first, last) = (f[1].parse::<f64>().unwrap() * 1e6, f[2].parse().unwrap(), f[3].parse().unwrap());
+        if hide {
+            hidden.push(f[0].to_string());
+        }
+        for (k, raw) in f[4].split(';').enumerate() {
+            let p: Vec<&str> = raw.split(' ').collect();
+            add(p[0], p[1], tokens * p[2].parse::<f64>().unwrap() / 100.0, first, last, (i * 31 + k) as u64 + 7);
+            if p[0] != f[0] {
+                rows.push((p[0].to_string(), f[0].to_string(), 0, i64::MAX));
+            }
+        }
+    }
+    // One floating name that meant three models, and four nobody has placed.
+    add("deepseek-flash", "wc", 5.2e9, 100, 0, 99);
+    let cut = |back: i32| day_start(today - back);
+    rows.push(("deepseek-flash".into(), "deepseek-v4.1-flash".into(), 0, cut(64)));
+    rows.push(("deepseek-flash".into(), "deepseek-v4.1-flash-1017".into(), cut(64), cut(5)));
+    rows.push(("deepseek-flash".into(), "deepseek-v4.1-flash-1214".into(), cut(5), i64::MAX));
+    add("devin/claude-fable-5-2", "dv", 42e6, 0, 0, 5);
+    add("gemini-4-neon-high", "ag", 18e6, 1, 1, 6);
+    add("zai-org/GLM-5.4", "wk", 3.1e6, 1, 1, 8);
+    add("codex-auto-title", "cx", 2e5, 2, 2, 9);
+    let mut names = ModelNames::new(rows);
+    names.hidden = hidden.into_iter().collect();
+    NamesPage::build(Arc::new(usage), names)
+}
+
+fn settings_folders(now: i64) -> FoldersPage {
+    let ago = |days: i64| now - days * 86_400_000;
+    let home = tt_core::project_id::home_dir().to_string_lossy().to_string();
+    let full = |p: &str| p.replacen('~', &home, 1);
+    let mut page = FoldersPage::default();
+    for line in SETTINGS_PROJECTS.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        let (path, tokens) = (full(f[1]), f[2].parse::<f64>().unwrap() * 1e6);
+        let folder = |path: String, share: f64, last: i64, exists: bool| Folder {
+            project: full(f[1]),
+            worktree: path.contains("/worktrees/"),
+            moved: None,
+            exists,
+            tokens: (tokens * share) as i64,
+            calls: 10,
+            last: ago(last),
+            path,
+        };
+        let within = SETTINGS_FOLDERS.lines().find_map(|l| l.strip_prefix(&format!("{}|", f[0])));
+        page.folders.push(folder(path.clone(), if within.is_some() { 0.4 } else { 1.0 }, f[3].parse().unwrap(), f[4].is_empty()));
+        for item in within.into_iter().flat_map(|w| w.split(';')) {
+            let p: Vec<&str> = item.split(' ').collect();
+            let bare = p[1].trim_end_matches('~');
+            let at = if p[0] == "in" { format!("{path}/{bare}") } else { full(bare) };
+            let mut sub = folder(at, p[2].parse::<f64>().unwrap() / 100.0, p[3].parse().unwrap(), !p[1].ends_with('~'));
+            if p[0] == "old" {
+                sub.moved = Some((path.clone(), ago(1)));
+            }
+            page.folders.push(sub);
+        }
+        if !f[4].is_empty() {
+            page.gone.insert(path.clone());
+        }
+        if !f[5].is_empty() {
+            page.remotes.insert(path.clone(), f[5].to_string());
+        }
+        let pin = [("wackcode", "#00c2c2"), ("tokentrail", "#ff4d00"), ("wackchatter", "#c8e600"), ("tech-demo", "#ff1f6f"), ("city-builder", "#7c5cff")];
+        if let Some((_, color)) = pin.iter().find(|(name, _)| *name == f[0]) {
+            page.pins.insert(path.clone(), color.to_string());
+        }
+        if f[0] == "cargo-cleaner" {
+            page.apart.insert(path);
+        }
+    }
+    let old = full("~/Desktop/Coding/media-logger");
+    page.gone.insert(old.clone());
+    page.folders.push(Folder { path: old.clone(), project: old.clone(), worktree: false, moved: None, exists: false, tokens: 12_000_000, calls: 4, last: ago(47) });
+    page.offers = vec![
+        Offer { from: old, to: full("~/Documents/GitHub/media-logger"), why: Why::SameName, at: ago(47) },
+        Offer { from: full("~/Documents/GitHub/wackcode"), to: full("~/Documents/Projects/WackCode"), why: Why::Moved, at: ago(1) },
+    ];
+    page.rules = ["/private/tmp/", "/private/var/folders/", "~", "~/Library/Application Support/", "~/Documents/Codex/"].map(String::from).to_vec();
+    for (path, tokens, last) in [("/private/tmp/claude-501", 44, 0), ("/private/tmp/wc-e2e", 12, 6), ("/private/tmp/probe", 3, 20), ("~", 61, 3), ("~/Documents/Codex/2026-12-07/new-chat", 22, 12)] {
+        page.folders.push(Folder { path: full(path), project: "unknown".into(), worktree: false, moved: None, exists: true, tokens: tokens * 1_000_000, calls: 3, last: ago(last) });
+    }
+    page.arrange()
+}
+
+fn settings_sources(now: i64) -> SourcesPage {
+    let ago = |days: i64| now - days * 86_400_000;
+    let home = tt_core::project_id::home_dir().to_string_lossy().to_string();
+    let kept = |calls: i64, first: i64, last: i64, estimated: f64| {
+        let mut r = Lcg(calls as u64);
+        let mut trend = [0; SOURCE_DAYS];
+        for (d, v) in trend.iter_mut().enumerate() {
+            let back = (SOURCE_DAYS - 1 - d) as i64;
+            if back <= first && back >= last && r.next() > 0.22 {
+                *v = (r.next() * 1e6) as i64 + 1;
+            }
+        }
+        Some(Kept { calls, first: ago(first), last: ago(last), trend, estimated })
+    };
+    let row = |source: &str, places: &[(&str, &str, bool)], kept: Option<Kept>| Harness {
+        source: source.into(),
+        places: places.iter().map(|(name, path, found)| Place { source: source.into(), name: name.to_string(), path: path.replacen('~', &home, 1), found: *found }).collect(),
+        kept,
+    };
+    let harnesses = vec![
+        row("claude_code", &[("claude code", "~/.claude/projects", true)], kept(91_620, 150, 0, 0.0)),
+        row(
+            "wackcode",
+            &[
+                ("wackcode", "~/Library/Application Support/com.wackcode.desktop/usage/v1", true),
+                ("wackcode 3.0", "~/Library/Application Support/com.wackcode.desktop.dev/usage/v1", true),
+            ],
+            kept(67_433, 82, 0, 0.0),
+        ),
+        row("codex", &[("codex", "~/.codex/sessions", true)], kept(42_116, 240, 1, 0.0)),
+        row("zcode", &[("zcode", "~/.zcode/cli/db/db.sqlite", false)], kept(27_732, 126, 57, 0.0)),
+        row(
+            "antigravity",
+            &[("antigravity", "~/.gemini/antigravity/conversations", true), ("antigravity cli", "~/.gemini/antigravity-cli/conversations", true)],
+            kept(16_035, 127, 1, 0.0),
+        ),
+        row("devin", &[("devin cli", "~/.local/share/devin/cli/sessions.db", true)], kept(5_878, 94, 12, 0.0)),
+        row("wackchatter", &[("wackchatter", "~/.wackchatter", true)], kept(5_238, 140, 1, 0.43)),
+        row("deepseek_harness", &[("deepseek harness", "~/.dsh/sessions", true)], kept(2_442, 47, 12, 0.0)),
+        row("opencode", &[("opencode", "~/.local/share/opencode", true)], kept(239, 118, 85, 0.0)),
+        row("vibe", &[("vibe", "~/.vibe/logs/session", true)], kept(86, 46, 45, 0.0)),
+        row("gemini", &[("gemini cli", "~/.gemini/tmp", false)], None),
+    ];
+    SourcesPage {
+        calls: harnesses.iter().filter_map(|h| h.kept.as_ref()).map(|k| k.calls).sum(),
+        since: Some(ago(240)),
+        harnesses,
+        database: format!("{home}/Library/Application Support/TokenTrail/tokentrail2.db").into(),
+        bytes: 76_600_000,
+        copy: Some((format!("{home}/Library/Application Support/TokenTrail/tokentrail2-backup.db").into(), ago(1))),
+        tt1: Some(ago(2)),
+    }
+}
+
+/// The dev database's Settings.
+pub fn live_settings() -> Option<(NamesPage, FoldersPage, SourcesPage)> {
+    let store = live_store()?;
+    let home = tt_core::project_id::home_dir();
+    let tt1 = tt1_import::find_tt1().is_some();
+    Some((names_page(&store).ok()?, folders_page(&store).ok()?, sources_page(&store, &home, tt1).ok()?))
 }

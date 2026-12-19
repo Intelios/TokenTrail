@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void · settings</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;white-space:nowrap;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+.vn .ct{margin-left:6px;font:400 11px/1 'Geist Mono',monospace;color:#808080;text-shadow:none}
+.vn[data-on="1"] .ct{color:#c4c4c4}
+.vn .wait{margin-left:6px;font:500 11px/1 'Geist Mono',monospace;color:#7cf0b4;text-shadow:0 0 8px rgba(124,240,180,.7)}
+h2{margin:0;font-size:13px;font-weight:400;color:#8a8a8a}
+h2 b{margin-left:8px;font:400 13px/1 'Geist Mono',monospace;color:#808080}
+button:focus-visible,.li:focus-visible{outline:1px solid rgba(255,255,255,.5);outline-offset:3px}
+::selection{background:rgba(255,255,255,.22)}
+.q{box-sizing:border-box;height:30px;padding:0 12px;border:0;border-radius:15px;background:rgba(255,255,255,.05);color:#ececec;font:400 13px/1 Geist,sans-serif;outline:none}
+.q:focus{background:rgba(255,255,255,.08);box-shadow:0 0 0 1px rgba(255,255,255,.12),0 0 16px rgba(255,255,255,.08)}
+.q::placeholder{color:#808080}
+.scroll{overflow-y:auto;scrollbar-width:none;-webkit-mask-image:linear-gradient(180deg,#000 calc(100% - 56px),transparent);mask-image:linear-gradient(180deg,#000 calc(100% - 56px),transparent)}
+.scroll::-webkit-scrollbar{display:none}
+.gl{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:none;color:#8a8a8a;cursor:pointer;transition:color .15s,background-color .15s}
+.gl:hover{color:#fff;background:rgba(255,255,255,.09)}
+.sh{background:none;border:0;padding:0;font:400 12px/1 Geist,sans-serif;color:#808080;cursor:pointer}
+.sh:hover{color:#d6d6d6}
+.sh[data-on="1"]{color:#fff}
+.mono{font-family:'Geist Mono',monospace}
+/* every action is a button that looks like one; the one that commits is white */
+.btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 14px 0 12px;border:0;border-radius:16px;background:rgba(255,255,255,.075);font:400 13px/1 Geist,sans-serif;color:#e6e6e6;cursor:pointer;white-space:nowrap;transition:background-color .15s,color .15s,box-shadow .15s}
+.btn:hover{background:rgba(255,255,255,.15);color:#fff}
+.btn svg{flex:none;color:#a8a8a8}
+.btn:hover svg{color:#fff}
+.btn.bare{padding:0 14px}
+.btn.s{height:28px;padding:0 12px;border-radius:14px;font-size:12.5px}
+.btn.main{padding:0 18px;background:#fff;color:#000;font-weight:500;box-shadow:0 0 22px rgba(255,255,255,.28)}
+.btn.main:hover{box-shadow:0 0 30px rgba(255,255,255,.5)}
+.btn[disabled]{background:rgba(255,255,255,.05);color:#707070;box-shadow:none;cursor:default}
+.act{background:none;border:0;padding:0;font:400 12px/16px Geist,sans-serif;color:#c4c4c4;cursor:pointer;white-space:nowrap}
+.act:hover{color:#fff;text-shadow:0 0 12px rgba(255,255,255,.5)}
+.act.go{color:#f2f2f2}
+/* the list: tick to merge, click to open */
+.li{display:grid;align-items:center;width:100%;box-sizing:border-box;padding:0 12px 0 4px;border:0 solid transparent;border-width:1px 0;background-clip:padding-box;border-radius:12px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a;cursor:pointer;user-select:none;-webkit-user-select:none;scroll-margin:8px 0 64px}
+.li:hover{background-color:rgba(255,255,255,.04)}
+.tk{display:flex;align-items:center;justify-content:center;width:32px;height:100%;min-height:32px;padding:0;border:0;background:none;cursor:pointer}
+.tk i{display:flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:5px;box-shadow:inset 0 0 0 1.3px #5e5e5e;color:transparent;transition:box-shadow .12s,background-color .12s}
+.li:hover .tk i{box-shadow:inset 0 0 0 1.3px #9a9a9a}
+.tk:hover i{box-shadow:inset 0 0 0 1.3px #fff!important}
+.tk[aria-checked="true"] i{background:#fff;color:#000;box-shadow:0 0 12px rgba(255,255,255,.55)!important}
+.sg{display:flex;align-items:center;gap:12px;width:100%;height:40px;box-sizing:border-box;padding:0 14px;border:0;border-radius:14px;background:rgba(124,240,180,.07);font:400 13.5px/1 Geist,sans-serif;color:#d6f5e5;text-align:left;cursor:pointer;transition:background-color .15s}
+.sg:hover,.sg[data-on="1"]{background:rgba(124,240,180,.15);color:#fff}
+.li:first-child{margin-top:4px}
+.nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rw{display:grid;align-items:center;height:34px;padding:0 10px;margin:0 -10px;border-radius:10px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a}
+.rw:hover{background:rgba(255,255,255,.04)}
+.x{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:none;color:#6e6e6e;cursor:pointer}
+.rw:hover .x{color:#b5b5b5}
+.x:hover{color:#fff!important;background:rgba(255,255,255,.12)}
+.rd{flex:none;width:15px;height:15px;padding:0;border:0;border-radius:50%;background:none;box-shadow:inset 0 0 0 1.3px #6e6e6e;cursor:pointer}
+.rd[aria-checked="true"]{background:radial-gradient(circle,#fff 0 3.6px,transparent 4.2px);box-shadow:inset 0 0 0 1.3px #fff,0 0 10px rgba(255,255,255,.4)}
+.sw{width:16px;height:16px;padding:0;border:0;border-radius:50%;cursor:pointer}
+.sw:hover{transform:scale(1.2)}
+.frost{border-radius:14px;background:rgba(14,14,14,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 44px 8px rgba(0,0,0,.9)}
+.title{margin:0;padding:0;border:0;background:none;font:200 38px/1.15 Geist,sans-serif;letter-spacing:-.035em;color:#fff;outline:none;width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+input.title{caret-color:#fff;text-shadow:0 0 22px rgba(255,255,255,.45)}
+.into{box-sizing:border-box;width:100%;height:44px;padding:0 16px;border:0;border-radius:15px;background:rgba(255,255,255,.07);font:500 16px/1 Geist,sans-serif;letter-spacing:-.01em;outline:none}
+.into:focus{background:rgba(255,255,255,.11)}
+.bead{position:absolute;z-index:6;top:-7px;bottom:0;width:17px;margin-left:-8.5px;cursor:ew-resize}
+.bead::before{content:'';position:absolute;left:8px;top:6px;bottom:0;width:1px;background:rgba(255,255,255,.6)}
+.bead::after{content:'';position:absolute;left:4px;top:0;width:9px;height:9px;border-radius:1px;background:#fff;transform:rotate(45deg);box-shadow:0 0 10px rgba(255,255,255,.8)}
+.tr{display:grid;grid-template-columns:176px minmax(0,1fr) 236px 84px 76px 90px 72px;align-items:center;column-gap:20px;height:35px;padding:0 12px;margin:0 -12px;border-radius:12px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a}
+.tr.b:hover{background:rgba(255,255,255,.04)}
+.pa{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:none;border:0;padding:4px 0;text-align:left;font:400 12px/1 'Geist Mono',monospace;color:#808080;cursor:pointer}
+.pa:hover{color:#fff}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar{transition:none}}
+</style>
+</helmet>
+<div style="position:relative;display:flex;flex-direction:column;height:100vh;min-width:1180px;min-height:760px;background:radial-gradient(70% 560px at 8% 0%,{{wash}},transparent 72%),#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="flex:none;display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9"><button class="vn" data-on="0">{{n.label}}<span class="bar"></span></button></sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:22px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px;padding:6px 0 16px;line-height:1;white-space:nowrap"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>{{synced}}</span>
+      <button class="vn" data-on="1" style="font-size:13px">settings<span class="bar"></span></button>
+    </div>
+  </header>
+
+  <section style="flex:none;display:flex;align-items:flex-end;justify-content:space-between;gap:20px 40px;padding:28px 56px 0">
+    <div>
+      <h1 style="margin:0;font:200 64px/1 Geist,sans-serif;letter-spacing:-0.045em;color:#fff">settings</h1>
+      <div style="margin-top:14px;font-size:14px;color:#9a9a9a">{{sub}}</div>
+    </div>
+    <div role="tablist" aria-label="Settings" style="display:flex;gap:28px;padding-bottom:0">
+      <sc-for list="{{tabs}}" as="t" hint-placeholder-count="3"><button class="vn" role="tab" aria-selected="{{t.sel}}" data-on="{{t.on}}" onClick="{{t.pick}}">{{t.label}}<sc-if value="{{t.has}}" hint-placeholder-val="{{ true }}"><span class="wait">{{t.n}}</span></sc-if><span class="bar"></span></button></sc-for>
+    </div>
+  </section>
+
+  <!-- models and projects share one shape: the list on the left, what you picked on the right -->
+  <sc-if value="{{isTwo}}" hint-placeholder-val="{{ true }}">
+    <section aria-label="{{listLabel}}" style="flex:1;min-height:0;display:flex;gap:76px;padding:34px 56px 0">
+      <div style="flex:none;width:482px;display:flex;flex-direction:column;min-height:0">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:14px">
+          <div role="group" aria-label="Show" style="display:flex;gap:20px"><sc-for list="{{views}}" as="v" hint-placeholder-count="2"><button class="vn sm" data-on="{{v.on}}" onClick="{{v.pick}}" style="padding-bottom:7px">{{v.label}}<span class="ct">{{v.n}}</span><span class="bar"></span></button></sc-for></div>
+          <input class="q" id="find" style="width:220px;{{findSt}}" value="{{q}}" onChange="{{setQ}}" placeholder="{{ph}}" aria-label="{{ph}}">
+        </div>
+        <sc-if value="{{sgOn}}" hint-placeholder-val="{{ true }}">
+          <button class="sg" data-on="{{sgOpen}}" onClick="{{openSg}}"><span aria-hidden="true" style="flex:none;width:6px;height:6px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 9px #7cf0b4"></span><span style="flex:1">{{sgT}}</span><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 2.5 L8 6 L4.5 9.5"></path></svg></button>
+        </sc-if>
+        <sc-if value="{{addOn}}" hint-placeholder-val="{{ false }}">
+          <div style="display:flex;gap:10px"><input class="q mono" style="flex:1;height:34px;border-radius:17px;font-size:12.5px" value="{{rule}}" onChange="{{setRule}}" onKeyDown="{{ruleKey}}" placeholder="~/a/folder/" aria-label="Folder to ignore"><button class="btn bare" disabled="{{noRule}}" onClick="{{addRule}}" style="height:34px">ignore folder</button></div>
+        </sc-if>
+        <div style="display:grid;grid-template-columns:{{cols}};padding:16px 12px 9px 4px"><sc-for list="{{heads}}" as="h" hint-placeholder-count="4"><button class="sh" data-on="{{h.on}}" onClick="{{h.pick}}" style="{{h.st}}">{{h.t}}</button></sc-for></div>
+        <div class="scroll" style="flex:1;min-height:0;padding-bottom:44px">
+          <sc-for list="{{rows}}" as="r" hint-placeholder-count="14">
+            <div class="li" data-key="{{r.name}}" onClick="{{r.open}}" style="grid-template-columns:{{cols}};height:{{rh}}px;{{r.bg}}">
+              <span style="height:100%"><sc-if value="{{r.canTick}}" hint-placeholder-val="{{ true }}"><button class="tk" role="checkbox" aria-checked="{{r.on}}" aria-label="{{r.tl}}" title="{{r.tl}}" onClick="{{r.tick}}"><i><svg width="9" height="9" viewBox="0 0 9 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 4.8 L3.6 6.8 L7.5 2.2"></path></svg></i></button></sc-if></span>
+              <span aria-hidden="true" style="width:{{r.ds}}px;height:{{r.ds}}px;border-radius:50%;box-sizing:border-box;{{r.dot}}"></span>
+              <span style="min-width:0;padding-right:10px"><span class="nm" style="display:block;font:500 13.5px/1.3 Geist,sans-serif;color:{{r.c}}">{{r.name}}</span><sc-if value="{{r.path}}" hint-placeholder-val="{{ false }}"><span class="nm" style="display:block;margin-top:3px;font-size:11px;line-height:1.2;color:#808080">{{r.path}}</span></sc-if></span>
+              <span style="text-align:right">{{r.n}}</span>
+              <span style="text-align:right;color:#808080">{{r.when}}</span>
+              <span style="text-align:right;color:#e6e6e6">{{r.tok}}</span>
+            </div>
+          </sc-for>
+          <sc-if value="{{none}}" hint-placeholder-val="{{ false }}"><div style="padding:18px 12px;font-size:13px;color:#808080">nothing called that</div></sc-if>
+        </div>
+      </div>
+
+      <div style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0">
+
+        <!-- ticked: the merge itself -->
+        <sc-if value="{{pMerge}}" hint-placeholder-val="{{ false }}">
+          <div class="title">{{mg.title}}</div>
+          <div style="margin-top:6px;font-size:13px;color:#8a8a8a">{{mg.sub}}</div>
+          <div class="scroll" style="flex:0 1 auto;min-height:120px;margin-top:22px;-webkit-mask-image:none;mask-image:none">
+            <div style="display:flex;align-items:center">
+              <div style="flex:none;width:300px">
+                <sc-for list="{{mg.picks}}" as="p" hint-placeholder-count="3">
+                  <div style="display:flex;align-items:center;gap:11px;height:44px">
+                    <button class="rd" role="radio" aria-checked="{{p.on}}" aria-label="{{p.rl}}" title="{{p.rl}}" onClick="{{p.use}}"></button>
+                    <button class="nm" onClick="{{p.use}}" style="flex:1;min-width:0;padding:0;border:0;background:none;text-align:left;font:500 13.5px/1.3 Geist,sans-serif;color:{{p.c}};cursor:pointer">{{p.n}}</button>
+                    <span class="mono" style="font-size:12px;color:#8a8a8a">{{p.tok}}</span>
+                    <button class="x" onClick="{{p.drop}}" aria-label="{{p.dl}}" title="{{p.dl}}"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5"></path></svg></button>
+                  </div>
+                </sc-for>
+                <sc-if value="{{mg.one}}" hint-placeholder-val="{{ false }}"><div style="display:flex;align-items:center;gap:11px;height:44px;font-size:13.5px;color:#8a8a8a"><span aria-hidden="true" style="width:15px;height:15px;box-sizing:border-box;border-radius:50%;border:1.3px dashed #6e6e6e"></span>{{mg.ask}}</div></sc-if>
+              </div>
+              <svg aria-hidden="true" width="64" height="{{mg.h}}" viewBox="{{mg.vb}}" fill="none" stroke-width="2" stroke-linecap="round" style="flex:none;margin-left:6px;overflow:visible;filter:drop-shadow(0 0 5px {{mg.glow}})"><sc-for list="{{mg.beams}}" as="b" hint-placeholder-count="3"><path d="{{b.d}}" stroke="{{b.c}}" opacity="{{b.o}}"></path></sc-for></svg>
+              <div style="flex:1;min-width:0;position:relative">
+                <div style="position:absolute;left:16px;bottom:52px;font-size:12px;color:#8a8a8a">shown as</div>
+                <input class="into" value="{{mg.as}}" onChange="{{mg.setAs}}" onKeyDown="{{mg.key}}" aria-label="Shown as" style="color:{{mg.c}};text-shadow:0 0 18px {{mg.glow}};box-shadow:0 0 30px {{mg.halo}}">
+              </div>
+            </div>
+          </div>
+          <div style="flex:none;display:flex;gap:10px;margin-top:26px"><button class="btn main" disabled="{{mg.one}}" onClick="{{mg.go}}">{{mg.goT}}</button><button class="btn bare" onClick="{{mg.cancel}}">cancel</button></div>
+        </sc-if>
+
+        <!-- suggestions, one answer each -->
+        <sc-if value="{{pSugg}}" hint-placeholder-val="{{ false }}">
+          <div style="flex:none;display:flex;align-items:flex-end;justify-content:space-between;gap:20px">
+            <div class="title">{{sgT}}</div>
+            <sc-if value="{{sgAll}}" hint-placeholder-val="{{ true }}"><button class="btn main" style="flex:none;margin-bottom:4px" onClick="{{doAll}}">{{doAllT}}</button></sc-if>
+          </div>
+          <div class="scroll" style="flex:1;min-height:0;margin-top:20px;padding-bottom:44px">
+            <sc-for list="{{sugg}}" as="b" hint-placeholder-count="4">
+              <div style="display:flex;align-items:center;gap:14px;height:58px">
+                <span style="flex:0 1 auto;max-width:262px;min-width:0"><span class="nm mono" style="display:block;font-size:12.5px;line-height:1.3;color:#e6e6e6" title="{{b.raw}}">{{b.raw}}</span><span class="nm" style="display:block;margin-top:5px;font-size:12px;line-height:1.2;color:#808080">{{b.meta}}</span></span>
+                <span aria-hidden="true" style="position:relative;flex:1;min-width:24px;height:2px;border-radius:2px;background:{{b.beam}}"><i style="position:absolute;right:-1px;top:-2px;width:6px;height:6px;border-radius:50%;{{b.head}}"></i></span>
+                <span class="nm" style="flex:none;width:146px;margin:-12px 0 -12px -12px;padding:12px 0 12px 12px;font:500 13.5px/1.3 Geist,sans-serif;color:{{b.c}};text-shadow:{{b.sh}}">{{b.to}}</span>
+                <span style="flex:none;display:flex;justify-content:flex-end;gap:6px;width:128px"><button class="btn s" onClick="{{b.yes}}">{{b.yesT}}</button><button class="btn s" style="background:none;color:#8a8a8a" onClick="{{b.no}}" title="{{b.noTip}}">{{b.noT}}</button></span>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+
+        <!-- one model -->
+        <sc-if value="{{pModel}}" hint-placeholder-val="{{ true }}">
+          <sc-if value="{{notRen}}" hint-placeholder-val="{{ true }}"><button class="title" onClick="{{startRen}}" title="rename" style="flex:none;display:block;text-align:left;cursor:text">{{m.name}}</button></sc-if>
+          <sc-if value="{{isRen}}" hint-placeholder-val="{{ false }}"><input class="title" data-focus="1" style="flex:none" value="{{ren}}" onChange="{{setRen}}" onKeyDown="{{renKey}}" aria-label="New name"></sc-if>
+          <div style="flex:none;margin-top:6px;font-size:13px;color:#8a8a8a"><span style="color:{{m.c}}">{{m.fam}}</span> · {{m.sub}}</div>
+          <sc-if value="{{notRen}}" hint-placeholder-val="{{ true }}"><div style="flex:none;display:flex;flex-wrap:wrap;gap:8px;margin-top:20px"><sc-for list="{{acts}}" as="a" hint-placeholder-count="4"><button class="btn" onClick="{{a.run}}"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{a.d}}"></path></svg>{{a.t}}</button></sc-for></div></sc-if>
+          <sc-if value="{{isRen}}" hint-placeholder-val="{{ false }}"><div style="flex:none;display:flex;gap:8px;margin-top:20px"><button class="btn main" onClick="{{saveRen}}">save name</button><button class="btn bare" onClick="{{endRen}}">cancel</button></div></sc-if>
+          <div style="flex:none;display:flex;justify-content:space-between;margin-top:34px"><h2>{{m.namesT}}</h2></div>
+          <div aria-hidden="true" style="flex:none;display:flex;gap:2px;height:6px;margin:12px 0 8px;filter:drop-shadow(0 0 7px {{m.glow}})"><sc-for list="{{m.bar}}" as="b" hint-placeholder-count="4"><span style="flex:{{b.w}} 1 0;min-width:3px;border-radius:3px;background:{{b.c}};transition:background-color .15s"></span></sc-for></div>
+          <div class="scroll" style="flex:1;min-height:0;padding:0 10px 44px;margin:0 -10px">
+            <sc-for list="{{m.raws}}" as="r" hint-placeholder-count="5">
+              <div class="rw" onMouseEnter="{{r.hover}}" onMouseLeave="{{r.leave}}" style="grid-template-columns:minmax(0,1fr) 150px 64px 70px 30px">
+                <span class="nm" style="font-size:12.5px;line-height:1.3;color:#d6d6d6">{{r.n}}<span style="margin-left:12px;font-size:11px;color:#808080">{{r.when}}</span></span>
+                <span class="nm" style="font:400 12px/1.3 Geist,sans-serif">{{r.from}}</span>
+                <span style="text-align:right;color:#e6e6e6">{{r.tok}}</span>
+                <span style="text-align:right;color:#808080">{{r.last}}</span>
+                <span style="display:flex;justify-content:flex-end;margin-right:-6px"><sc-if value="{{r.free}}" hint-placeholder-val="{{ true }}"><button class="x" onClick="{{r.letGo}}" aria-label="{{r.lt}}" title="{{r.lt}}"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5"></path></svg></button></sc-if></span>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+
+        <!-- one raw name that means different models over time -->
+        <sc-if value="{{pSplit}}" hint-placeholder-val="{{ false }}">
+          <div class="title" style="flex:none">split by date</div>
+          <div style="flex:none;display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:12px"><sc-for list="{{st.names}}" as="n" hint-placeholder-count="2"><button class="vn sm mono" data-on="{{n.on}}" onClick="{{n.pick}}" style="font-family:'Geist Mono',monospace;font-size:12.5px">{{n.n}}<span class="bar"></span></button></sc-for></div>
+          <div data-strip="1" onMouseMove="{{st.move}}" onMouseLeave="{{st.out}}" onMouseDown="{{st.add}}" style="flex:none;position:relative;height:84px;margin-top:38px;cursor:copy">
+            <svg width="100%" height="84" viewBox="0 0 100 84" preserveAspectRatio="none" aria-hidden="true" style="display:block;overflow:visible;filter:drop-shadow(0 0 5px {{m.glow}})"><sc-for list="{{st.segs}}" as="g" hint-placeholder-count="3"><path d="{{g.d}}" fill="{{g.c}}"></path></sc-for></svg>
+            <sc-for list="{{st.beads}}" as="b" hint-placeholder-count="2"><span class="bead" onMouseDown="{{b.down}}" style="left:{{b.x}}%"></span></sc-for>
+            <sc-if value="{{st.ghost}}" hint-placeholder-val="{{ false }}"><span aria-hidden="true" style="position:absolute;left:{{st.gx}}%;top:0;bottom:0;width:1px;background:rgba(255,255,255,.5);pointer-events:none"></span></sc-if>
+            <sc-if value="{{st.tipOn}}" hint-placeholder-val="{{ false }}"><span class="frost" style="position:absolute;z-index:5;left:{{st.gx}}%;bottom:96px;transform:translateX(-50%);padding:8px 12px;border-radius:10px;box-shadow:0 0 18px 4px #000;font-size:12px;color:#fff;white-space:nowrap;pointer-events:none">{{st.tip}}</span></sc-if>
+          </div>
+          <div style="flex:none;display:flex;justify-content:space-between;margin-top:9px;font:400 11px/1 'Geist Mono',monospace;color:#808080"><span>{{st.a}}</span><span>today</span></div>
+          <div style="flex:none;margin-top:22px">
+            <sc-for list="{{st.rows}}" as="s" hint-placeholder-count="3">
+              <div class="rw" style="grid-template-columns:20px 158px minmax(0,1fr) 64px 30px">
+                <span aria-hidden="true" style="width:8px;height:8px;border-radius:2px;background:{{s.c}}"></span>
+                <span>{{s.when}}</span>
+                <span><sc-if value="{{s.named}}" hint-placeholder-val="{{ true }}"><span style="font:500 13.5px/1.3 Geist,sans-serif;color:#ececec">{{s.name}}</span></sc-if><sc-if value="{{s.naming}}" hint-placeholder-val="{{ false }}"><input class="q" data-focus="1" style="height:28px;width:240px" value="{{st.nn}}" onChange="{{st.setNn}}" onKeyDown="{{st.nnKey}}" onBlur="{{st.nnBlur}}" placeholder="name it, then press return" aria-label="Name from this date on"></sc-if></span>
+                <span style="text-align:right;color:#e6e6e6">{{s.tok}}</span>
+                <span style="display:flex;justify-content:flex-end;margin-right:-6px"><sc-if value="{{s.rm}}" hint-placeholder-val="{{ true }}"><button class="x" onClick="{{s.drop}}" aria-label="Remove this date" title="remove this date"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5"></path></svg></button></sc-if></span>
+              </div>
+            </sc-for>
+          </div>
+          <div style="flex:none;display:flex;gap:8px;margin-top:20px"><button class="btn main" onClick="{{st.done}}">done</button><button class="btn bare" onClick="{{st.more}}">add a date</button></div>
+        </sc-if>
+
+        <!-- one project, or one ignored folder -->
+        <sc-if value="{{pProj}}" hint-placeholder-val="{{ false }}">
+          <div class="title" style="flex:none">{{g.name}}</div>
+          <div style="flex:none;margin-top:6px;font-size:13px;color:#8a8a8a">{{g.sub}}</div>
+          <div style="flex:none;display:flex;flex-wrap:wrap;gap:8px;margin-top:20px"><sc-for list="{{acts}}" as="a" hint-placeholder-count="4"><button class="btn" onClick="{{a.run}}"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{a.d}}"></path></svg>{{a.t}}</button></sc-for></div>
+          <sc-if value="{{g.isProj}}" hint-placeholder-val="{{ true }}"><div style="flex:none;display:flex;align-items:center;gap:11px;margin-top:24px"><span style="margin-right:5px;font-size:13px;color:#8a8a8a">colour</span><sc-for list="{{g.sw}}" as="w" hint-placeholder-count="8"><button class="sw" onClick="{{w.pick}}" aria-label="{{w.label}}" style="{{w.st}}"></button></sc-for><button class="sh" data-on="{{g.auto}}" onClick="{{g.unpin}}" style="margin-left:5px;font-size:13px">auto</button></div></sc-if>
+          <div class="scroll" style="flex:1;min-height:0;margin:10px -10px 0;padding:0 10px 44px">
+            <sc-for list="{{g.groups}}" as="k" hint-placeholder-count="3">
+              <div style="padding-top:20px">
+                <h2 style="padding-bottom:6px">{{k.t}}<b>{{k.n}}</b></h2>
+                <sc-for list="{{k.rows}}" as="r" hint-placeholder-count="5">
+                  <div class="rw" style="grid-template-columns:minmax(0,1fr) 64px 70px 30px;height:31px">
+                    <span class="nm" style="padding-left:{{r.pad}}px;font-size:12.5px;line-height:1.3;color:{{r.c}}">{{r.p}}<span style="margin-left:12px;font-size:11px;color:#808080">{{r.note}}</span></span>
+                    <span style="text-align:right;color:{{r.tc}}">{{r.tok}}</span>
+                    <span style="text-align:right;color:#808080">{{r.last}}</span>
+                    <span style="display:flex;justify-content:flex-end;margin-right:-6px"><sc-if value="{{r.act}}" hint-placeholder-val="{{ true }}"><button class="x" onClick="{{r.run}}" aria-label="{{r.act}}" title="{{r.act}}"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5"></path></svg></button></sc-if></span>
+                  </div>
+                </sc-for>
+                <sc-if value="{{k.more}}" hint-placeholder-val="{{ false }}"><button class="act" onClick="{{k.open}}" style="padding:9px 0;color:#8a8a8a">{{k.moreT}}</button></sc-if>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+    </section>
+  </sc-if>
+
+  <!-- ───────────── sources ───────────── -->
+  <sc-if value="{{isSources}}" hint-placeholder-val="{{ false }}">
+    <section aria-label="Storage" style="flex:none;display:flex;justify-content:space-between;align-items:flex-start;gap:40px;padding:34px 56px 0">
+      <sc-for list="{{stats}}" as="s" hint-placeholder-count="4">
+        <div>
+          <div style="display:flex;align-items:baseline;gap:18px;font:300 28px/1 Geist,sans-serif;color:#fff"><sc-for list="{{s.v}}" as="v" hint-placeholder-count="1"><button style="background:none;border:0;padding:0;font:inherit;color:inherit;cursor:{{v.cur}};font-variant-numeric:tabular-nums" onClick="{{v.run}}">{{v.t}}</button></sc-for></div>
+          <div style="display:flex;align-items:baseline;gap:12px;margin-top:8px;font-size:12px;line-height:16px;color:#8a8a8a">{{s.l}}<sc-if value="{{s.has}}" hint-placeholder-val="{{ true }}"><button class="act" style="padding:0;font-size:12px;line-height:16px;color:#c4c4c4" onClick="{{s.run}}">{{s.a}}</button></sc-if></div>
+        </div>
+      </sc-for>
+    </section>
+    <section aria-label="Harnesses" style="flex:1;min-height:0;display:flex;flex-direction:column;padding:30px 56px 0">
+      <div class="tr" style="height:30px;font:400 12px/1 Geist,sans-serif;color:#808080"><span>harness</span><span>reads</span><span>last 90 days</span><span style="text-align:right">calls</span><span style="text-align:right">since</span><span style="text-align:right">last call</span><span style="display:flex;justify-content:flex-end"><button class="act go" onClick="{{syncNow}}">{{syncL}}</button></span></div>
+      <div class="scroll" style="flex:1;min-height:0;padding:0 0 30px;margin:0 -12px">
+        <sc-for list="{{srows}}" as="r" hint-placeholder-count="12">
+          <div class="tr b" style="margin:0">
+            <span style="display:flex;align-items:center;gap:11px;font:500 13.5px/1.3 Geist,sans-serif;color:{{r.c}};padding-left:{{r.pad}}px"><span aria-hidden="true" style="flex:none;width:8px;height:8px;border-radius:50%;box-sizing:border-box;{{r.dot}}"></span>{{r.name}}<span style="margin-left:-3px;font:400 11px/1 Geist,sans-serif;color:#808080">{{r.est}}</span></span>
+            <button class="pa" onClick="{{r.reveal}}" title="{{r.rt}}" style="{{r.pc}}">{{r.path}}</button>
+            <svg width="100%" height="22" viewBox="0 0 236 22" preserveAspectRatio="none" aria-hidden="true" style="filter:drop-shadow(0 0 4px {{r.gl}})"><path d="{{r.d}}" fill="{{r.bc}}"></path></svg>
+            <span style="text-align:right;color:#e6e6e6">{{r.calls}}</span>
+            <span style="text-align:right">{{r.since}}</span>
+            <span style="text-align:right">{{r.last}}</span>
+            <span style="text-align:right;color:{{r.gc}}">{{r.got}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </section>
+  </sc-if>
+
+  <sc-if value="{{toastOn}}" hint-placeholder-val="{{ false }}"><div class="frost" role="status" style="position:absolute;z-index:15;left:50%;bottom:26px;transform:translateX(-50%);display:flex;align-items:center;gap:16px;padding:8px 8px 8px 20px;border-radius:24px;font:400 13px/1 Geist,sans-serif;color:#d6d6d6;white-space:nowrap"><span>{{toast}}</span><button class="btn s" onClick="{{undo}}">undo</button></div></sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":820}}'>
+const FAM = [['claude', 'Claude', '#d97757'], ['gpt', 'GPT', '#10a37f'], ['codex', 'GPT', '#10a37f'], ['gemini', 'Gemini', '#9177c7'], ['gemma', 'Gemini', '#9177c7'], ['deepseek', 'DeepSeek', '#4d6bfe'], ['muse', 'Meta', '#0064e0'], ['mistral', 'Mistral', '#cc5500'], ['kimi', 'Kimi', '#007cff'], ['qwen', 'Qwen', '#615ced'], ['glm', 'GLM', '#6e6a5e'], ['grok', 'Grok', '#e8e8e8'], ['mimo', 'MiMo', '#ff6900'], ['swe', 'SWE', '#5e6ad2'], ['minimax', 'MiniMax', '#ff3763']];
+const HAR = { cc: ['claude code', '#d97757'], cx: ['codex', '#10a37f'], wc: ['wackcode', '#00c2c2'], ag: ['antigravity', '#9177c7'], dv: ['devin cli', '#5e6ad2'], dh: ['deepseek harness', '#4d6bfe'], oc: ['opencode', '#ff1f6f'], zc: ['zcode', '#7c5cff'], vb: ['vibe', '#cc5500'], wk: ['wackchatter', '#c2ee4a'] };
+// shown as | million tokens | first seen, days ago | last used, days ago | raw name, harnesses, share of tokens ; …
+const MODELS = `claude-opus-5-5|12400|25|0|claude-opus-5-5 cc,wc 92;claude-opus-5.5 wc 4;devin/claude-opus-5-5 dv 2;claude-opus-5-5-high dv 1.4;claude-opus-5-5-medium dv .6
+claude-opus-5|9100|148|22|claude-opus-5 cc,wc 95;claude-opus-5-high dv 3;claude-opus-5-medium dv 2
+deepseek-v4.1-flash-1017|3600|64|2|deepseek-v4.1-flash:1017 wc 48;deepseek-v4.1-flash:1017-cloud wc 30;DeepSeek-V4.1-Flash-1017 wk 12;deepseek-v4-1-flash-1017 dv 6;deepseek-ai/DeepSeek-V4.1-Flash-1017 wc 4
+GLM-5.3|5200|110|1|glm-5.3 zc,cc 71;glm-5.3:cloud wc,oc 26;zai-glm-5-3 dv 3
+gpt-5.6-sol|4800|120|31|gpt-5.6-sol cx,wc 100
+gpt-6.1-sol|3900|58|8|gpt-6.1-sol cx,wc 100
+swe-2|3100|90|14|swe-2 dv 40;swe-2-max dv 34;swe-2-high dv 20;devin/swe-2 wc 6
+gemini-4-neon|2700|12|0|gemini-4-neon-xhigh ag 62;gemini-4-neon wc 34;devin/gemini-4-neon dv 4
+deepseek-v4.1-flash-1214|700|5|0|deepseek-v4.1-flash:1214 wc 100
+gemini-4-hydrogen|2100|34|1|gemini-4-hydrogen-xhigh ag 55;gemini-4-hydrogen wc 30;gemini-4-hydrogen-tiered-high ag 15
+deepseek-v4.1-flash|1200|101|40|deepseek-v4.1-flash:cloud wc,oc 52;deepseek-v4.1-flash dh,wc 33;deepseek/deepseek-v4.1-flash wk 7;deepseek-v4-1-flash-max dv 5;deepseek-ai/DeepSeek-V4.1-Flash wc 3
+gemini-3.8-flash|1700|70|21|gemini-3.8-flash-tiered ag 70;gemini-3.8-flash wc 18;gemini-3.8-flash-high ag 12
+gpt-6.3-astra|1500|16|0|gpt-6.3-astra cx,wc 100
+claude-sonnet-5-5|1300|40|3|claude-sonnet-5-5 cc,wc 94;claude-sonnet-5-5-high dv 6
+swe-2-1|1200|24|5|swe-2-1-max dv 58;swe-2-1 dv 22;devin/swe-2-1 wc 12;swe-2-1-medium dv 8
+deepseek-v4-flash:0731|1100|136|60|deepseek-v4-flash:0731-cloud wc,zc 44;deepseek-v4-flash:0731 wc 26;deepseek-v4-flash dh 15;deepseek-v4-flash-free oc 9;deepseek-ai/DeepSeek-V4-Flash wk 6
+gemini-4-argon|1000|48|9|gemini-4-argon-high ag 64;gemini-4-argon wc 30;devin/gemini-4-argon dv 6
+gemini-3.7-flash|900|118|52|gemini-3.7-flash-tiered ag 81;gemini-3.7-flash wc 19
+gpt-6-astra|800|74|26|gpt-6-astra cx,wc 100
+claude-fable-5-2|760|20|0|claude-fable-5-2 cc,wc 100
+kimi-k3|700|96|18|kimi-k3:cloud wc 77;kimi-k3 wc,oc 23
+GLM-5.3-Flash|640|88|7|glm-5.3-flash:cloud wc 60;glm-5.3-flash zc 32;zai-org/GLM-5.3-Flash wk 8
+gpt-6-sol|600|80|44|gpt-6-sol cx 100
+gpt-5.6-luna|520|119|35|gpt-5.6-luna cx,wc 100
+kimi-k3.1-pro|480|38|4|kimi-k3.1-pro:cloud wc 88;kimi-k3.1-pro wk 12
+mimo-v2.6-pro|420|72|12|mimo-v2.6-pro:cloud wc 70;xiaomi/mimo-v2.6-pro wk 18;mimo-v2.6-pro wc 12
+GLM-5.4|390|9|0|glm-5.4:cloud wc 83;glm-5.4 wc 17
+gemini-4-carbon|350|30|11|gemini-4-carbon-high ag 80;devin/gemini-4-carbon dv 12;gemini-4-carbon wc 8
+step-5|300|50|19|step-5-preview-free oc 64;step-5 wc 36
+minimax-m3.1-flash|260|46|15|minimax-m3.1-flash:cloud wc 91;minimax-m3.1-flash wc 9
+claude-opus-4-8|240|150|88|claude-opus-4-8 cc 100
+claude-haiku-5-5|220|33|1|claude-haiku-5-5 cc,wc 100
+gpt-5.5|200|239|130|gpt-5.5 cx 100
+hy4|170|14|3|hy4:cloud wc 90;hy4 wc 10
+mistral-large-4|150|45|20|mistral-large-4-0 vb 74;mistral-large-4 wc 26
+mistral-5-flash|120|8|2|mistralai/mistral-5-flash wk 60;mistral-5-flash wc 40
+ergo-1.0|100|7|2|ergo:cloud wc 96;ergo-1.0 wc 4
+qwen3.8-max|90|66|41|qwen3.8-max wc 100
+gpt-6.1-terra|80|57|30|gpt-6.1-terra cx 100
+kimi-k2.7-code|72|132|97|kimi-k2.7-code:cloud wc 81;kimi-k2.7-code oc 19
+claude-fable-5-1|64|71|27|claude-fable-5-1-high dv 41;claude-fable-5-1-medium dv 24;devin/claude-fable-5-1 wc 18;claude-fable-5-1-low dv 10;claude-fable-5-1 cc 7
+GLM-5.2|58|140|101|glm-5.2:cloud wc 66;glm-5.2 zc 34
+claude-fable-5|52|124|80|claude-fable-5 cc 100
+gpt-6-luna|47|79|48|gpt-6-luna cx 100
+muse-spark-1.3|41|54|36|muse-spark-1.3 wc 100
+claude-opus-4-6|36|147|120|claude-opus-4-6-thinking ag 72;claude-opus-4.6 wk 18;claude-opus-4-6 cc 10
+deepseek-v4-pro:0813|31|127|90|deepseek-v4-pro:0813-cloud wc 50;deepseek-v4-pro:cloud wc 28;deepseek-v4-pro-0813 dv 13;deepseek-v4-pro:0813 wc 9
+longcat-2.5-preview|27|62|55|longcat-2.5-preview-free oc 70;longcat-2.5-preview wc 30
+gpt-6.2-sol|24|22|17|gpt-6.2-sol cx 100
+claude-sonnet-5|21|131|99|claude-sonnet-5 cc 100
+swe-2-flash|19|42|38|swe-2-flash-max dv 88;devin/swe-2-flash wc 12
+hy4-preview|17|29|16|hy4-preview wc 100
+gemini-3.1-pro|12|128|113|gemini-3.1-pro-preview wk 55;gemini-3.1-pro wc 45
+mimo-v2.6-flash|9|60|49|mimo-v2.6-flash-free oc 100
+grok-4.7|7|26|24|grok-4.7 wc 100
+kimi-k2.6|5|144|139|kimi-k2.6 wc 100
+gpt-5.6-terra|3|117|112|gpt-5.6-terra cx 100`;
+const HIDDEN = `codex-auto-review|310|118|0|codex-auto-review cx 100
+gpt-oss:120b|44|139|96|gpt-oss:120b oc 100
+compactor|3|70|6|compactor wc 100
+gpt-4o|2|121|77|gpt-4o wk 100
+gemma4:31b|1.4|84|61|gemma4:31b wk 100
+wackcode-fixture-model|.1|82|1|wackcode-fixture-model wc 100
+design-model|.3|51|33|design-model wc 100
+mock-model|.1|81|10|mock-model wc 100
+qa-chat|.1|77|76|qa-chat wc 100`;
+const INBOX = [
+  { raw: 'devin/claude-fable-5-2', h: 'dv', to: 'claude-fable-5-2', tok: 42, calls: 118, ago: 0 },
+  { raw: 'gemini-4-neon-high', h: 'ag', to: 'gemini-4-neon', tok: 18, calls: 64, ago: 1 },
+  { raw: 'zai-org/GLM-5.4', h: 'wk', to: 'GLM-5.4', tok: 3.1, calls: 41, ago: 1 },
+  { raw: 'codex-auto-title', h: 'cx', to: null, tok: .2, calls: 260, ago: 2 }
+];
+const SW = [['#ff4d00', 'orange'], ['#00c2c2', 'cyan'], ['#c8e600', 'acid'], ['#ff1f6f', 'magenta'], ['#7c5cff', 'violet'], ['#3d8eff', 'blue'], ['#10a37f', 'green'], ['#e8e8e8', 'white']];
+const AUTO = ['#d97757', '#4796e3', '#10a37f', '#b5b0a3', '#ff1f6f', '#7c5cff'];
+// name | path | million tokens | last used | gone? | what the repository is
+const PROJ = `wackcode|~/Documents/Projects/WackCode|9800|0||github.com/you/wackcode
+tokentrail|~/Documents/GitHub/TokenTrail|7400|0||github.com/you/tokentrail
+wackchatter|~/Documents/GitHub/WackChatter|6900|1||github.com/you/wackchatter
+tech-demo|~/Documents/Projects/tech-demo|3100|1||
+city-builder|~/Documents/Projects/city-builder|2200|3||github.com/you/city-builder
+rune-playground|~/dev/rune-playground|1500|9||
+media-logger|~/Documents/GitHub/media-logger|1300|5||github.com/you/media-logger
+zed-extensions|~/dev/zed-extensions|980|10||
+homelab|~/dev/homelab|760|15||github.com/you/homelab
+api-gateway|~/work/api-gateway|690|39|1|
+site|~/Documents/GitHub/site|610|7||github.com/you/site
+raytracer|~/dev/raytracer|440|24|1|
+ml-notebooks|~/dev/ml-notebooks|390|19||
+wasm-game|~/dev/wasm-game|330|9||
+notes|~/notes|310|0||
+budget-app|~/dev/budget-app|260|49|1|
+dotfiles|~/.dotfiles|240|2||github.com/you/dotfiles
+chess-engine|~/dev/chess-engine|180|29|1|
+cargo-cleaner|~/Documents/GitHub/cargo-cleaner|150|33||github.com/you/cargo-cleaner
+sqlite-viz|~/dev/sqlite-viz|140|4||
+discord-bot|~/dev/discord-bot|120|59|1|
+portfolio|~/Documents/GitHub/portfolio|96|55||github.com/you/portfolio
+markdown-parser|~/dev/markdown-parser|80|44|1|
+shader-toy|~/dev/shader-toy|74|7||
+rss-reader|~/dev/rss-reader|51|61|1|
+typing-game|~/dev/typing-game|44|34||
+k8s-lab|~/work/k8s-lab|37|74|1|
+invoice-tool|~/work/invoice-tool|22|56|1|
+emoji-picker|~/dev/emoji-picker|9|14||`;
+// kind: in = inside it, wt = a worktree, old = where it used to live, by = merged by hand. gone folders end in ~
+const FOLD = {
+  wackcode: 'in src 22 0;in src/components 9 0;in src-tauri 12 2;in src-tauri/src 8 2;in native/crates/app 11 0;in native/crates/core 6 1;in docs 1 12;in src/routes~ 3 41;in src/lib~ 4 38;in e2e~ 1 30;in src-tauri/tests~ 1 45;in scripts~ .4 52;in packages/ui~ 2 60;in packages/agent~ 2 58;wt ~/.wackcode/worktrees/wackcode/agent-panel~ 3 8;wt ~/.wackcode/worktrees/wackcode/usage-ledger~ 2 20;wt ~/.claude/worktrees/wackcode-native 4 1;old ~/Documents/GitHub/wackcode~ 34 1',
+  tokentrail: 'in crates/app 14 0;in crates/app/src 6 0;in crates/core 9 0;in crates/core/src 5 1;in design/void 3 0;in src-tauri~ 11 4;in src-tauri/src~ 7 4;in src/routes~ 2 16;in src/lib~ 2 16;wt ~/.claude/worktrees/tokentrail-ledger~ 2 33',
+  'tech-demo': 'in demos 8 1;in demos/ground-zero 14 1;in demos/ground-zero/assets 5 1;in demos/ground-zero/materials 3 1;in demos/ground-zero/scripts 6 2;in demos/lighting 7 6;in demos/water 4 9;in tools 1 14;in demos/crowd~ 2 25',
+  wackchatter: 'in frontend 16 1;in backend 9 1;in backend/routers~ 3 22;in frontend/src~ 4 19;in tools~ 1 40;wt ~/.claude/worktrees/wackchatter-stats~ 2 27',
+  'city-builder': 'in game 19 3;in game/scripts 8 3;in art 4 11;old ~/Documents/GitHub/city-builder~ 21 25',
+  'media-logger': 'in src 12 5;in src-tauri 8 5;by ~/Desktop/log-prototype~ 6 70'
+};
+const LOOSE = [
+  { id: 'a', from: '~/Desktop/Coding/media-logger', to: 'media-logger', why: 'same name · gone since 2 nov', k: 'same' },
+  { id: 'b', from: '~/Documents/GitHub/wackcode', to: 'wackcode', why: 'moved 18 dec · history followed', k: 'moved' },
+  { id: 'c', from: '/private/var/folders/4x/T/tmp.Kq2xV', to: 'unknown', why: 'a temp folder · 2 calls', k: 'temp' }
+];
+const RULES = [['~', 1, [['~', 61, 3]]], ['/private/tmp/', 1, [['/private/tmp/claude-501', 44, 0], ['/private/tmp/wc-e2e', 12, 6], ['/private/tmp/probe', 3, 20]]], ['/tmp/', 1, [['/tmp/x', 1, 80]]], ['~/Library/Application Support/', 1, [['~/Library/Application Support/com.wackcode.desktop', 9, 12]]], ['~/Documents/Codex/', 1, [['~/Documents/Codex/2026-12-07/new-chat', 22, 12], ['~/Documents/Codex/2026-11-20/new-chat', 15, 29]]], ['~/.zcode/workspace/', 1, [['~/.zcode/workspace/default', 130, 57]]], ['~/Documents/deepseek-harness/', 1, [['~/Documents/deepseek-harness/default-workspace', 18, 12]]]];
+const SRC = [['claude code', 'cc', '~/.claude/projects', 91620, 150, 0, 1], ['wackcode', 'wc', '~/Library/Application Support/com.wackcode.desktop/usage/v1', 49208, 82, 0, 1], ['wackcode 3.0', 'wc', '~/Library/Application Support/com.wackcode.desktop.dev/usage/v1', 18225, 24, 0, 1], ['codex', 'cx', '~/.codex/sessions', 42116, 240, 1, 1], ['zcode', 'zc', '~/.zcode/cli/db/db.sqlite', 27732, 126, 57, 0], ['antigravity', 'ag', '~/.gemini/antigravity/conversations', 13904, 127, 1, 1], ['antigravity cli', 'ag', '~/.gemini/antigravity-cli/conversations', 2131, 31, 4, 1], ['devin cli', 'dv', '~/.local/share/devin/cli/sessions.db', 5878, 94, 12, 1], ['wackchatter', 'wk', '~/.wackchatter', 5238, 140, 1, 1], ['deepseek harness', 'dh', '~/.dsh/sessions', 2442, 47, 12, 1], ['opencode', 'oc', '~/.local/share/opencode', 239, 118, 85, 1], ['vibe', 'vb', '~/.vibe/logs/session', 86, 46, 45, 1], ['gemini cli', 'ag', '~/.gemini/tmp', 0, null, null, 0]];
+const TODAY = Date.UTC(2026, 11, 19), DAY = 864e5, MO = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const day = (ago) => { const d = new Date(TODAY - ago * DAY); return d.getUTCDate() + ' ' + MO[d.getUTCMonth()]; };
+const ago = (n) => (n === 0 ? 'today' : n === 1 ? 'yesterday' : day(n));
+const agoS = (n) => (n === 0 ? 'today' : day(n));
+// a long path keeps its start and, whole, the end that tells it apart
+const short = (p, n) => { if (p.length <= n) return p; const s = p.split('/'); let i = 2; while (i < s.length - 1 && ('~/…/' + s.slice(i).join('/')).length > n) i++; return '~/…/' + s.slice(i).join('/'); };
+const fmt = (m) => (m >= 1000 ? (m / 1000).toFixed(1) + 'B' : m >= 10 ? Math.round(m) + 'M' : m >= 1 ? m.toFixed(1) + 'M' : Math.max(1, Math.round(m * 1000)) + 'K');
+const num = (n) => Math.round(n).toLocaleString('en-US');
+const bare = (s) => s.split('/').pop().toLowerCase();
+const fam = (s) => { const b = bare(s); const f = FAM.find((x) => b.startsWith(x[0])); return f ? { n: f[1], c: f[2] } : { n: 'other', c: '#8a8578' }; };
+const lite = (hex, k) => { const v = parseInt(hex.slice(1), 16), ch = [v >> 16, (v >> 8) & 255, v & 255], lum = (0.3 * ch[0] + 0.6 * ch[1] + 0.1 * ch[2]) / 255, t = k != null ? k : lum < 0.45 ? 0.4 : 0.15; return 'rgb(' + ch.map((x) => Math.round(x + (255 - x) * t)).join(',') + ')'; };
+const rng = (seed) => () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const hash = (s) => { let h = 7; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 2147483647; return h || 1; };
+
+const GL = { pen: 'M9 2.5 L11.5 5 L5 11.5 L2 12 L2.5 9 Z', merge: 'M1.5 3 H4 C6.5 3 6 7 8.5 7 H12.5 M1.5 11 H4 C6.5 11 6 7 8.5 7 M10.3 4.8 L12.5 7 L10.3 9.2', split: 'M7 1.5 V12.5 M4.5 4.5 L2 7 L4.5 9.5 M9.5 4.5 L12 7 L9.5 9.5', hide: 'M1.5 7 C3 4.5 5 3.3 7 3.3 C9 3.3 11 4.5 12.5 7 C11 9.5 9 10.7 7 10.7 C5 10.7 3 9.5 1.5 7 M2.5 12 L11.5 2', show: 'M1.5 7 C3 4.5 5 3.3 7 3.3 C9 3.3 11 4.5 12.5 7 C11 9.5 9 10.7 7 10.7 C5 10.7 3 9.5 1.5 7 M5.6 7 A1.4 1.4 0 1 0 8.4 7 A1.4 1.4 0 1 0 5.6 7', dir: 'M1.5 11.5 V3 H5.5 L7 4.8 H12.5 V11.5 Z', auto: 'M3 4.5 H11 M3 9.5 H11 M5 2.5 L3 4.5 L5 6.5 M9 7.5 L11 9.5 L9 11.5' };
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    const raws = {}, map = {}, hidden = [];
+    const read = (text, hid) => text.split('\n').forEach((line) => {
+      const [name, tok, first, last, rs] = line.split('|');
+      if (hid) hidden.push(name);
+      rs.split(';').forEach((r) => {
+        const [n, h, share] = r.split(' '), t = (tok * share) / 100, R = rng(hash(n));
+        const l = Math.min(+first, +last + (share > 30 ? 0 : Math.round(R() * 9)));
+        raws[n] = { n, h: h.split(','), tok: t, calls: Math.max(2, Math.round((t * 1e6) / (70000 + R() * 70000))), first: +first, last: l };
+        map[n] = name;
+      });
+    });
+    read(MODELS); read(HIDDEN, true);
+    raws['deepseek-flash'] = { n: 'deepseek-flash', h: ['wc'], tok: 5200, calls: 46210, first: 100, last: 0 };
+    const pins = { wackcode: '#00c2c2', tokentrail: '#ff4d00', wackchatter: '#c8e600', 'tech-demo': '#ff1f6f', 'city-builder': '#7c5cff' };
+    this.raws = raws;
+    this.state = {
+      tab: 'models', d: { map, hidden, inbox: INBOX, dated: { 'deepseek-flash': [{ at: 100, name: 'deepseek-v4.1-flash' }, { at: 64, name: 'deepseek-v4.1-flash-1017' }, { at: 5, name: 'deepseek-v4.1-flash-1214' }] }, pins, loose: LOOSE, into: {}, apart: ['cargo-cleaner'], rules: RULES.map((r) => r[0]), own: [] },
+      view: 'all', q: '', sort: 'tok', open: { models: 'claude-opus-5-5', projects: 'wackcode' }, pane: 'one', picks: [], as: null, ren: null, hr: null,
+      cut: null, gx: null, nn: '', naming: null, ro: '/private/tmp/', rule: '', more: {}, past: [], toast: '', sync: 0, exp: null, merged: 'brought over 17 dec'
+    };
+  }
+  componentDidMount() {
+    this._mv = (e) => { if (this._bead) this.setBead(this.at(e, this._bead.el)); };
+    this._up = () => { if (this._bead) { this._bead = null; this.setState({ dragBead: false }); } };
+    this._key = (e) => { if (e.key === 'Escape' && this.state.naming == null) this.setState({ picks: [], as: null, ren: null, pane: 'one' }); };
+    window.addEventListener('mousemove', this._mv); window.addEventListener('mouseup', this._up); window.addEventListener('keydown', this._key);
+  }
+  componentWillUnmount() { window.removeEventListener('mousemove', this._mv); window.removeEventListener('mouseup', this._up); window.removeEventListener('keydown', this._key); clearTimeout(this._t); clearInterval(this._i); clearInterval(this._y); }
+  componentDidUpdate() {
+    const f = document.querySelector('input[data-focus]'); if (f && f !== this._f) { f.focus(); f.select(); } this._f = f;
+    const at = this.state.tab + this.state.open[this.state.tab]; if (at !== this._at) { this._at = at; const row = [...document.querySelectorAll('.li')].find((x) => x.getAttribute('data-key') === this.state.open[this.state.tab]); if (row) row.scrollIntoView({ block: 'nearest' }); }
+  }
+
+  // every change is one snapshot, so undo is always exact
+  change(patch, toast, more) {
+    clearTimeout(this._t);
+    this.setState({ past: this.state.past.concat([this.state.d]).slice(-50), d: { ...this.state.d, ...patch }, toast, ...(more || {}) });
+    this._t = setTimeout(() => this.setState({ toast: '' }), 7000);
+  }
+  undo() { const p = this.state.past; if (p.length) this.setState({ d: p[p.length - 1], past: p.slice(0, -1), toast: '' }); }
+  opened(name) { return { ...this.state.open, [this.state.tab]: name }; }
+  // the one way to merge: these names, shown as that one
+  merge(picks, to) {
+    const { d, tab } = this.state, reset = { picks: [], as: null, pane: 'one', view: 'all', q: '', open: this.opened(to) }, msg = picks.length + (tab === 'models' ? ' models' : ' projects') + ' merged into ' + to;
+    if (tab === 'projects') { const into = { ...d.into }; picks.forEach((p) => { if (p !== to) into[p] = to; }); for (const k in into) if (picks.includes(into[k])) into[k] = to; return this.change({ into }, msg, reset); }
+    const map = { ...d.map }, dated = {};
+    for (const r in map) if (picks.includes(map[r])) map[r] = to;
+    for (const r in d.dated) dated[r] = d.dated[r].map((s) => (picks.includes(s.name) ? { ...s, name: to } : s));
+    this.change({ map, dated, hidden: d.hidden.filter((h) => !picks.includes(h)) }, msg, reset);
+  }
+  answer(items, yes) {
+    const { d, open } = this.state, map = { ...d.map }, hidden = d.hidden.slice(), ids = items.map((i) => i.raw), one = items[0];
+    items.forEach((i) => { this.raws[i.raw] = { n: i.raw, h: [i.h], tok: i.tok, calls: i.calls, first: i.ago, last: i.ago }; map[i.raw] = yes && i.to ? i.to : i.raw; if (yes && !i.to) hidden.push(i.raw); });
+    const inbox = d.inbox.filter((x) => !ids.includes(x.raw));
+    this.change({ map, hidden, inbox }, items.length > 1 ? items.length + ' suggestions accepted' : !yes ? one.raw + ' kept as its own model' : one.to ? one.raw + ' merged into ' + one.to : one.raw + ' hidden', { pane: inbox.length ? 'sugg' : 'one', open: yes && one.to && !inbox.length ? this.opened(one.to) : open });
+  }
+  at(e, el) { const b = el.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - b.left) / b.width)); }
+  setBead(x) {
+    const { d } = this.state, { raw, i } = this._bead, R = this.raws[raw], segs = d.dated[raw].slice();
+    const at = Math.round(R.first - x * R.first), hi = segs[i - 1].at - 1, lo = (segs[i + 1] ? segs[i + 1].at : -1) + 1;
+    segs[i] = { ...segs[i], at: Math.max(lo, Math.min(hi, at)) };
+    this.setState({ d: { ...d, dated: { ...d.dated, [raw]: segs } }, gx: x, dragBead: true });
+  }
+  series(raw) {
+    this._s = this._s || {};
+    if (this._s[raw]) return this._s[raw];
+    const R = this.raws[raw], r = rng(hash(raw)), v = [];
+    for (let i = 0; i <= R.first; i++) { const a = R.first - i; v.push(a < R.last || (a > 44 && a < 50) ? 0 : r() < 0.14 ? 0 : 0.15 + r() * r() * 0.85 + (a < 6 ? 0.25 : 0)); }
+    const s = v.reduce((x, y) => x + y, 0) || 1;
+    return (this._s[raw] = v.map((x) => (x / s) * R.tok));
+  }
+  // every shown model with the names it goes by
+  models() {
+    const { d } = this.state, out = {}, put = (name, r) => { const m = (out[name] = out[name] || { name, raws: [], tok: 0, calls: 0, first: 0, last: 9999 }); m.raws.push(r); m.tok += r.tok; m.calls += r.calls; m.first = Math.max(m.first, r.first); m.last = Math.min(m.last, r.last); };
+    for (const n in d.map) if (!d.dated[n]) put(d.map[n], { ...this.raws[n], key: n });
+    for (const n in d.dated) {
+      const R = this.raws[n], s = this.series(n);
+      d.dated[n].forEach((g, i) => {
+        const end = d.dated[n][i + 1] ? d.dated[n][i + 1].at : -1, a = R.first - g.at, b = R.first - end;
+        const tok = s.slice(a, b).reduce((x, y) => x + y, 0), from = i ? 'from ' + day(g.at) : '', to = end >= 0 ? day(end) : '';
+        if (g.name) put(g.name, { ...R, key: n + i, tok, calls: Math.round((tok / R.tok) * R.calls), first: g.at, last: Math.max(R.last, end + 1), when: i && to ? day(g.at) + ' – ' + to : to ? 'until ' + to : from, dated: true });
+      });
+    }
+    return out;
+  }
+  projects() {
+    const { d } = this.state, all = PROJ.split('\n').map((l, i) => { const [name, path, tok, last, gone, remote] = l.split('|'); return { name, path, tok: +tok, last: +last, gone: !!gone, remote, i }; });
+    const by = {}; all.forEach((p) => { by[p.name] = { ...p, fo: [{ k: 'in', p: '', raw: p.path, tok: p.tok * (FOLD[p.name] ? 0.4 : 1), last: p.last, gone: p.gone }] }; });
+    all.forEach((p) => (FOLD[p.name] || '').split(';').filter(Boolean).forEach((f) => { const [k, q, s, l] = f.split(' '), g = q.endsWith('~'); by[p.name].fo.push({ k, p: g ? q.slice(0, -1) : q, raw: k === 'in' ? p.path + '/' + (g ? q.slice(0, -1) : q) : g ? q.slice(0, -1) : q, tok: (p.tok * s) / 100, last: +l, gone: g }); }));
+    d.own.forEach((o) => { const p = by[o.from]; if (!p) return; const f = p.fo.find((x) => x.raw === o.raw); if (!f) return; p.fo = p.fo.filter((x) => x !== f); p.tok -= f.tok; by[o.name] = { name: o.name, path: f.raw, tok: f.tok, last: f.last, gone: f.gone, remote: '', i: 99, fo: [{ ...f, k: 'in', p: '' }] }; });
+    for (const a in d.into) { const s = by[a], t = by[d.into[a]]; if (s && t) { t.tok += s.tok; t.last = Math.min(t.last, s.last); t.fo = t.fo.concat(s.fo.map((f) => ({ ...f, k: 'by', p: f.raw }))); delete by[a]; } }
+    const list = Object.values(by).sort((a, b) => b.tok - a.tok); let k = 0;
+    list.forEach((p) => { const pin = d.pins[p.name]; p.pin = pin; p.c = pin || (k < AUTO.length ? AUTO[k++] : '#4a4a4a'); });
+    return list;
+  }
+
+  renderVals() {
+    const S = this.state, { tab, d, picks } = S, set = (o) => () => this.setState(o), two = tab !== 'sources', waiting = { models: d.inbox.length, projects: d.loose.length, sources: 0 };
+    const RIGHT = 'text-align:right', go = (label) => ({ tab: label, view: 'all', q: '', toast: '', picks: [], as: null, ren: null, pane: 'one', naming: null, sort: 'tok' });
+    const merging = picks.length > 0, pane = merging ? 'merge' : S.pane, sgT = waiting[tab] + (waiting[tab] === 1 ? ' suggestion' : ' suggestions');
+    const bg = (c) => 'background-image:linear-gradient(90deg,' + c + '3a,' + c + '00 85%)';
+    const out = {
+      nav: ['overview', 'models', 'families', 'projects', 'trends', 'activity', 'compare', 'wackcode', 'wackchatter'].map((label) => ({ label })),
+      isTwo: two, isSources: !two, listLabel: tab === 'models' ? 'Model names' : 'Projects and folders',
+      tabs: [['models', 'model names'], ['projects', 'projects'], ['sources', 'sources']].map(([id, label]) => ({ label, n: waiting[id], has: waiting[id] > 0, on: id === tab ? '1' : '0', sel: id === tab ? 'true' : 'false', pick: set(go(id)) })),
+      synced: S.sync ? 'syncing' : 'synced 14:02', toastOn: !!S.toast, toast: S.toast, undo: () => this.undo(),
+      q: S.q, setQ: (e) => this.setState({ q: e.target.value }), ph: tab === 'models' ? 'find a model or raw name' : 'find a project or folder',
+      sgOn: waiting[tab] > 0 && S.view === 'all', sgT, sgOpen: pane === 'sugg' ? '1' : '0', openSg: set({ pane: 'sugg', picks: [], as: null, ren: null }), sgAll: false, doAll: () => {}, doAllT: '', sugg: [],
+      findSt: S.view === 'ignored' ? 'visibility:hidden' : '', addOn: false, rule: S.rule, setRule: (e) => this.setState({ rule: e.target.value }), noRule: !S.rule.trim(), addRule: () => {}, ruleKey: () => {},
+      pMerge: two && pane === 'merge', pSugg: two && pane === 'sugg', pModel: tab === 'models' && pane === 'one', pSplit: tab === 'models' && pane === 'split', pProj: tab === 'projects' && pane === 'one',
+      acts: [], m: { bar: [], raws: [] }, g: { sw: [], groups: [] }, st: { names: [], segs: [], beads: [], rows: [] }, mg: { picks: [], beams: [] }, views: [], rows: [], heads: [], notRen: S.ren === null, isRen: S.ren !== null
+    };
+    const toggle = (n) => this.setState({ picks: picks.includes(n) ? picks.filter((x) => x !== n) : picks.concat([n]), ren: null });
+    const tickable = (n, can) => ({ canTick: can, on: picks.includes(n) ? 'true' : 'false', tl: picks.includes(n) ? 'leave out of the merge' : 'tick to merge', tick: (e) => { e.stopPropagation(); toggle(n); } });
+    const startMerge = (n) => () => { this.setState({ picks: [n], as: null }); const f = document.getElementById('find'); if (f) f.focus(); };
+    // the merge pane: every ticked name runs into the one they will share
+    const compose = (all, col, kind) => {
+      const ps = picks.map((n) => all.find((x) => x.name === n)).filter(Boolean), best = ps.slice().sort((a, b) => b.tok - a.tok)[0]; if (!best) return;
+      const as = S.as == null ? best.name : S.as, c = col(as) || col(best.name), one = ps.length < 2, n = ps.length + (one ? 1 : 0), H = n * 44;
+      const run = () => { if (!one && as.trim()) this.merge(picks, as.trim()); };
+      out.mg = {
+        title: one ? 'merge with…' : 'merge ' + ps.length + ' ' + kind + 's', sub: fmt(ps.reduce((a, p) => a + p.tok, 0)) + ' tokens' + (one ? '' : ' together'), one, ask: 'tick another ' + kind, h: H, vb: '0 0 64 ' + H, as, c: lite(c, 0.25), glow: c + 'aa', halo: c + '22', setAs: (e) => this.setState({ as: e.target.value }), key: (e) => { if (e.key === 'Enter') run(); },
+        picks: ps.map((p) => ({ n: p.name, tok: fmt(p.tok), c: p.name === as ? '#fff' : '#b5b5b5', on: p.name === as ? 'true' : 'false', rl: 'show them all as ' + p.name, use: set({ as: p.name }), dl: 'leave out', drop: () => this.setState({ picks: picks.filter((x) => x !== p.name), as: S.as === p.name ? null : S.as }) })),
+        beams: Array.from({ length: n }, (_, i) => ({ d: 'M4 ' + (i * 44 + 22) + ' C36 ' + (i * 44 + 22) + ' 26 ' + H / 2 + ' 58 ' + H / 2, c: ps[i] ? lite(col(ps[i].name), 0.1) : '#6e6e6e', o: ps[i] ? 1 : 0.4 })),
+        goT: one ? 'merge' : 'merge ' + ps.length + ' ' + kind + 's', go: run, cancel: set({ picks: [], as: null })
+      };
+    };
+    const sugg = (raw, meta, to, c, yesT, yes, noT, no, noTip) => ({ raw, meta, to, c: c ? lite(c) : '#8a8a8a', sh: c ? '0 0 14px ' + c : 'none', beam: c ? 'linear-gradient(90deg,transparent,' + c + ')' : 'linear-gradient(90deg,transparent,#5a5a5a 40%,transparent)', head: c ? 'background:' + c + ';box-shadow:0 0 9px 1px ' + c : 'display:none', yesT, yes, noT, no, noTip });
+    const sorts = (hs) => hs.map(([id, t, st]) => ({ t, st: st || '', on: id && S.sort === id ? '1' : '0', pick: id ? set({ sort: id }) : () => {} }));
+
+    if (tab === 'models') {
+      const ms = this.models(), all = Object.values(ms), shown = all.filter((m) => !d.hidden.includes(m.name)), hid = all.filter((m) => d.hidden.includes(m.name)), q = S.q.trim().toLowerCase();
+      const mo = ms[S.open.models] ? S.open.models : shown[0].name, M = ms[mo], F = fam(mo), isHid = d.hidden.includes(mo), V = { all: shown, hidden: hid };
+      const by = { tok: (a, b) => b.tok - a.tok, name: (a, b) => a.name.localeCompare(b.name), n: (a, b) => b.raws.length - a.raws.length || b.tok - a.tok, when: (a, b) => a.first - b.first || b.tok - a.tok }[S.sort];
+      const list = (q ? (S.view === 'hidden' ? hid : shown) : V[S.view]).filter((m) => !q || m.name.toLowerCase().includes(q) || m.raws.some((r) => r.n.toLowerCase().includes(q))).sort(by);
+      const opens = (name) => ({ open: this.opened(name), pane: 'one', ren: null, cut: null });
+      Object.assign(out, {
+        wash: (merging ? fam(S.as || picks[0]).c : F.c) + '26', sub: shown.length + ' models · ' + all.reduce((a, m) => a + m.raws.length, 0) + ' raw names',
+        views: Object.keys(V).map((label) => ({ label, n: V[label].length, on: label === S.view ? '1' : '0', pick: () => this.setState({ view: label, q: '', picks: [], as: null, pane: 'one', ren: null, open: V[label][0] ? this.opened(V[label][0].name) : S.open }) })),
+        cols: '34px 20px minmax(0,1fr) 64px 84px 62px', rh: 34, none: !list.length, heads: sorts([[null, ''], [null, ''], ['name', 'shown as', 'text-align:left'], ['n', 'names', RIGHT], ['when', 'first seen', RIGHT], ['tok', 'tokens', RIGHT]]),
+        rows: list.map((m) => { const f = fam(m.name), h = d.hidden.includes(m.name), on = picks.includes(m.name), cur = !merging && pane !== 'sugg' && m.name === mo; return { name: m.name, path: '', ds: 8, ...tickable(m.name, !h), open: () => (merging && !h ? toggle(m.name) : this.setState(opens(m.name))), bg: on ? 'background-color:rgba(255,255,255,.07)' : cur ? bg(f.c) : '', dot: h ? 'box-shadow:inset 0 0 0 1.5px #5a5a5a' : 'background:' + f.c + ';box-shadow:0 0 9px ' + f.c, c: h && !cur ? '#9a9a9a' : on || cur ? '#fff' : '#ececec', n: m.raws.length > 1 ? m.raws.length : '', when: agoS(m.first), tok: fmt(m.tok) }; }),
+        sgAll: d.inbox.length > 1, doAllT: 'accept all ' + d.inbox.length, doAll: () => this.answer(d.inbox, true),
+        sugg: d.inbox.map((i) => sugg(i.raw, num(i.calls) + ' calls · ' + HAR[i.h][0] + ' · ' + agoS(i.ago), i.to || 'not a model?', i.to && fam(i.to).c, i.to ? 'merge' : 'hide', () => this.answer([i], true), 'no', () => this.answer([i], false), 'keep it as its own model'))
+      });
+      if (merging) compose(all, (n) => fam(n).c, 'model');
+
+      const rs = M.raws.slice().sort((a, b) => b.tok - a.tok), shade = (i) => lite(F.c, [0.06, 0.3, 0.5, 0.66, 0.78, 0.88][Math.min(i, 5)]);
+      const save = () => { const to = (S.ren || '').trim(); if (!to || to === mo) return this.setState({ ren: null }); const map = { ...d.map }, dated = {}; for (const r in map) if (map[r] === mo) map[r] = to; for (const r in d.dated) dated[r] = d.dated[r].map((s) => (s.name === mo ? { ...s, name: to } : s)); this.change({ map, dated, hidden: d.hidden.map((h) => (h === mo ? to : h)) }, mo + ' is now ' + to, { ren: null, open: this.opened(to) }); };
+      Object.assign(out, { ren: S.ren || '', startRen: set({ ren: mo }), endRen: set({ ren: null }), saveRen: save, setRen: (e) => this.setState({ ren: e.target.value }), renKey: (e) => { if (e.key === 'Enter') save(); } });
+      const datedRaw = rs.find((r) => r.dated), next = shown.filter((m) => m.name !== mo).sort((a, b) => b.tok - a.tok)[0];
+      out.acts = isHid ? [{ t: 'show again', d: GL.show, run: () => this.change({ hidden: d.hidden.filter((h) => h !== mo) }, mo + ' is back', { view: 'all' }) }] : [
+        { t: 'merge with…', d: GL.merge, run: startMerge(mo) }, { t: 'rename', d: GL.pen, run: set({ ren: mo }) }, { t: 'split by date', d: GL.split, run: set({ pane: 'split', cut: (datedRaw || rs[0]).n, gx: null }) }, { t: 'hide', d: GL.hide, run: () => this.change({ hidden: d.hidden.concat([mo]) }, mo + ' hidden everywhere', { open: this.opened(next.name) }) }];
+      out.m = {
+        name: mo, fam: F.n, c: lite(F.c), glow: F.c + '88', sub: (isHid ? 'hidden · ' : '') + fmt(M.tok) + ' tokens · ' + num(M.calls) + ' calls · ' + day(M.first) + ' – ' + ago(M.last), namesT: rs.length > 1 ? rs.length + ' names shown as this' : 'one name',
+        bar: rs.map((r, i) => ({ w: Math.max(0.004, r.tok / M.tok), c: S.hr === r.key ? '#fff' : isHid ? '#4a4a4a' : shade(i) })),
+        raws: rs.map((r) => ({ n: r.n, when: r.when || '', from: r.h.map((h) => HAR[h][0]).join(', '), tok: fmt(r.tok), last: agoS(r.last), hover: set({ hr: r.key }), leave: set({ hr: null }), free: rs.length > 1 && !r.dated && r.n !== mo, lt: 'separate ' + r.n, letGo: () => this.change({ map: { ...d.map, [r.n]: r.n } }, r.n + ' is its own model again') }))
+      };
+      if (pane === 'split' && this.raws[S.cut]) {
+        const n = S.cut, R = this.raws[n], s = this.series(n), N = s.length, top = Math.max(...s), segs = d.dated[n] || [{ at: R.first, name: d.map[n] }], w = 100 / N, tone = (i) => lite(F.c, [0.05, 0.4, 0.66, 0.82][(segs.length - 1 - i) % 4]);
+        const endOf = (i) => (segs[i + 1] ? segs[i + 1].at : -1), xOf = (at) => ((R.first - at) / N) * 100, dayAt = (x) => Math.max(0, Math.min(R.first - 1, Math.round(R.first - x * N))), close = (x) => segs.slice(1).some((g) => Math.abs(xOf(g.at) - x * 100) < 1.6), near = S.gx != null && close(S.gx);
+        const cutAt = (at) => this.change({ dated: { ...d.dated, [n]: segs.concat([{ at, name: '' }]).sort((a, b) => b.at - a.at) } }, '', { naming: at, nn: '', gx: null });
+        const back = () => { const p = this.state.past; if (this.state.naming != null) this.setState({ d: p[p.length - 1], past: p.slice(0, -1), naming: null }); };
+        out.st = {
+          names: rs.map((r) => ({ n: r.n, on: r.n === n ? '1' : '0', pick: set({ cut: r.n, gx: null }) })), a: day(R.first),
+          segs: segs.map((g, i) => ({ c: tone(i), d: s.map((v, j) => [v, j]).filter(([v, j]) => v > 0 && j >= R.first - g.at && j < R.first - endOf(i)).map(([v, j]) => { const h = Math.max(2, Math.sqrt(v / top) * 84); return 'M' + (j * w + w * 0.12).toFixed(2) + ' 84V' + (84 - h).toFixed(1) + 'h' + (w * 0.76).toFixed(2) + 'V84Z'; }).join('') })),
+          beads: segs.slice(1).map((g, i) => ({ x: xOf(g.at).toFixed(2), down: (e) => { e.stopPropagation(); e.preventDefault(); this.setState({ past: S.past.concat([d]) }); this._bead = { raw: n, i: i + 1, el: e.target.closest('[data-strip]') }; } })),
+          ghost: S.gx != null && !near && !S.dragBead, tipOn: S.gx != null, gx: S.gx != null ? (S.gx * 100).toFixed(2) : 0, tip: S.gx == null ? '' : S.dragBead ? day(dayAt(S.gx)) : near ? 'drag to move' : 'split at ' + day(dayAt(S.gx)),
+          move: (e) => { if (!this._bead) this.setState({ gx: this.at(e, e.currentTarget) }); }, out: () => { if (!this._bead) this.setState({ gx: null }); },
+          add: (e) => { const x = this.at(e, e.currentTarget); if (e.target.closest('.bead') || close(x)) return; e.preventDefault(); cutAt(dayAt(x)); },
+          more: () => { const last = segs[segs.length - 1], at = Math.floor(last.at / 2); if (at < last.at) cutAt(at); }, done: set({ pane: 'one' }),
+          nn: S.nn, setNn: (e) => this.setState({ nn: e.target.value }), nnBlur: back,
+          nnKey: (e) => { if (e.key === 'Escape') { e.stopPropagation(); back(); } if (e.key === 'Enter' && S.nn.trim()) this.setState({ d: { ...d, dated: { ...d.dated, [n]: segs.map((g) => (g.at === S.naming ? { ...g, name: S.nn.trim() } : g)) } }, naming: null, toast: n + ' is ' + S.nn.trim() + ' from ' + day(S.naming) }); },
+          rows: segs.map((g, i) => { const e = endOf(i), v = s.slice(R.first - g.at, R.first - e).reduce((a, b) => a + b, 0); return { c: tone(i), when: segs.length === 1 ? 'all along' : !i ? 'until ' + day(e) : e >= 0 ? day(g.at) + ' – ' + day(e) : 'from ' + day(g.at), name: g.name, named: g.at !== S.naming, naming: g.at === S.naming, tok: fmt(v), rm: i > 0 && g.at !== S.naming, drop: () => { const nx = segs.filter((_, j) => j !== i), dated = { ...d.dated, [n]: nx }; this.change(nx.length > 1 ? { dated } : { dated: Object.fromEntries(Object.entries(d.dated).filter(([k]) => k !== n)), map: { ...d.map, [n]: nx[0].name } }, 'split at ' + day(g.at) + ' removed', mo === g.name ? { open: this.opened(nx[i - 1].name) } : {}); } }; })
+        };
+      }
+    }
+
+    if (tab === 'projects') {
+      const ps = this.projects(), q = S.q.trim().toLowerCase(), ig = S.view === 'ignored', P = ps.find((p) => p.name === S.open.projects) || ps[0], V = { all: ps, 'folder gone': ps.filter((p) => p.gone), ignored: d.rules };
+      const rule = (r) => { const x = RULES.find((y) => y[0] === r), f = x ? x[2] : [[r + 'example', 4, 30]]; return { r, f, tok: f.reduce((a, y) => a + y[1], 0) }; }, R = ig && d.rules.length ? rule(d.rules.includes(S.ro) ? S.ro : d.rules[0]) : null;
+      const colOf = (n) => (ps.find((p) => p.name === n) || {}).c, by = { tok: (a, b) => b.tok - a.tok, name: (a, b) => a.name.localeCompare(b.name), n: (a, b) => b.fo.length - a.fo.length, when: (a, b) => a.last - b.last || b.tok - a.tok }[S.sort];
+      const settle = (l, patch, msg, more) => { const loose = d.loose.filter((x) => x !== l); this.change({ loose, ...patch }, msg, { pane: loose.length ? 'sugg' : 'one', ...(more || {}) }); };
+      const list = ig ? [] : V[S.view].filter((p) => !q || p.name.includes(q) || p.path.toLowerCase().includes(q) || p.fo.some((f) => f.raw.toLowerCase().includes(q))).sort(by);
+      const addRule = () => { const r = S.rule.trim(); if (r) this.change({ rules: [r].concat(d.rules.filter((x) => x !== r)) }, r + ' ignored', { rule: '', ro: r }); };
+      Object.assign(out, {
+        wash: ig ? '#5a5a5a26' : (merging ? colOf(S.as || picks[0]) || P.c : P.c) + '24', sub: ps.length + ' projects · ' + ps.reduce((a, p) => a + p.fo.length, 0) + ' folders',
+        views: Object.keys(V).map((label) => ({ label, n: V[label].length, on: label === S.view ? '1' : '0', pick: () => this.setState({ view: label, q: '', picks: [], as: null, pane: 'one', open: label !== 'ignored' && V[label][0] ? this.opened(V[label][0].name) : S.open }) })),
+        cols: '34px 22px minmax(0,1fr) 60px 76px 62px', rh: 46, none: !ig && !list.length, addOn: ig, addRule, ruleKey: (e) => { if (e.key === 'Enter') addRule(); },
+        heads: ig ? [] : sorts([[null, ''], [null, ''], ['name', 'project', 'text-align:left'], ['n', 'folders', RIGHT], ['when', 'last used', RIGHT], ['tok', 'tokens', RIGHT]]),
+        rows: ig ? d.rules.map(rule).map((x) => ({ name: x.r, path: x.f.length + (x.f.length === 1 ? ' folder' : ' folders') + ' ignored', ds: 10, canTick: false, c: x.r === R.r ? '#fff' : '#d6d6d6', dot: 'box-shadow:inset 0 0 0 1.5px #5a5a5a', n: '', when: '', tok: fmt(x.tok), open: set({ ro: x.r }), bg: x.r === R.r ? bg('#8a8a8a') : '' }))
+          : list.map((p) => { const on = picks.includes(p.name), cur = !merging && pane !== 'sugg' && p === P; return { name: p.name, path: p.path, ds: 10, ...tickable(p.name, true), open: () => (merging ? toggle(p.name) : this.setState({ open: this.opened(p.name), pane: 'one' })), c: on || cur ? '#fff' : p.gone ? '#a8a8a8' : '#ececec', dot: p.pin ? 'background:' + p.c + ';box-shadow:0 0 10px ' + p.c : 'box-shadow:inset 0 0 0 2px ' + p.c, n: p.fo.length > 1 ? p.fo.length : '', when: agoS(p.last), tok: fmt(p.tok), bg: on ? 'background-color:rgba(255,255,255,.07)' : cur ? bg(p.c) : '' }; }),
+        sugg: d.loose.map((l) => (l.k === 'same' ? sugg(l.from, l.why, l.to, colOf(l.to), 'merge', () => settle(l, {}, l.from + ' merged into ' + l.to), 'no', () => settle(l, {}, 'kept as two projects'), 'keep them as two projects') : l.k === 'moved' ? sugg(l.from, l.why, l.to, colOf(l.to), 'keep', () => settle(l, {}, l.to + ' stays where it moved'), 'undo', () => settle(l, {}, l.to + ' is back at ' + l.from), 'put it back as its own project') : sugg(l.from, l.why, 'ignore it?', null, 'ignore', () => settle(l, { rules: ['/private/var/folders/'].concat(d.rules) }, 'temp folders ignored'), 'no', () => settle(l, {}, 'kept as a project'), 'keep it as a project')))
+      });
+      if (merging) compose(ps, colOf, 'project');
+      if (ig) { out.acts = R ? [{ t: 'stop ignoring', d: GL.show, run: () => this.change({ rules: d.rules.filter((x) => x !== R.r) }, R.r + ' counts again') }] : []; out.g = { name: R ? R.r : 'nothing ignored', sub: R ? fmt(R.tok) + ' tokens, counted as unknown' : '', isProj: false, sw: [], groups: R ? [{ t: 'folders it covers', n: R.f.length, more: false, rows: R.f.map((f) => ({ p: f[0], note: '', pad: 0, c: '#c4c4c4', tc: '#e6e6e6', tok: fmt(f[1]), last: agoS(f[2]), act: '', run: () => {} })) }] : [] }; } else {
+        const G = [['in', 'in this folder'], ['wt', 'worktrees'], ['old', 'used to be at'], ['by', 'merged in']], own = (f) => () => { const back = Object.keys(d.into).find((k) => PROJ.includes(k + '|' + f.raw + '|')); if (f.k === 'by' && back) { const into = { ...d.into }; delete into[back]; return this.change({ into }, back + ' is its own project again'); } const base = f.raw.split('/').pop(), name = ps.some((p) => p.name === base) ? base + ' (2)' : base; this.change({ own: d.own.concat([{ from: P.name, raw: f.raw, name }]), apart: d.apart.concat([name]) }, f.raw + ' is its own project'); };
+        out.acts = [{ t: 'merge with…', d: GL.merge, run: startMerge(P.name) }].concat(P.gone ? [] : [{ t: 'show in finder', d: GL.dir, run: () => {} }]).concat(d.apart.includes(P.name) ? [{ t: 'group automatically', d: GL.auto, run: () => this.change({ apart: d.apart.filter((x) => x !== P.name), own: d.own.filter((o) => o.name !== P.name) }, P.name + ' groups with its repository again') }] : []);
+        out.g = {
+          name: P.name, isProj: true, sub: P.path + (P.gone ? ' · this folder is gone' : '') + (P.remote ? ' · ' + P.remote : ''), auto: P.pin ? '0' : '1',
+          sw: SW.map(([c, l]) => ({ label: 'Pin ' + l, pick: () => this.change({ pins: { ...d.pins, [P.name]: c } }, P.name + ' is ' + l), st: 'background:' + c + ';box-shadow:' + (P.pin === c ? '0 0 0 3px #000,0 0 0 4.5px ' + c + ',0 0 14px ' + c : '0 0 7px ' + c) })),
+          unpin: () => { const pins = { ...d.pins }; delete pins[P.name]; this.change({ pins }, P.name + ' picks its own colour'); },
+          groups: G.map(([k, t]) => { const fs = P.fo.filter((f) => f.k === k), gone = k === 'in' ? fs.filter((f) => f.gone && f.p) : [], open = S.more[P.name] || gone.length < 3, vis = open ? fs.slice() : fs.filter((f) => !gone.includes(f)), ord = (f) => f.p.split('/').join('\u0001'); vis.sort((a, b) => (ord(a) < ord(b) ? -1 : 1)); return { t, n: fs.length > 1 ? fs.length : '', more: !open, moreT: 'show ' + gone.length + ' more that no longer exist', open: set({ more: { ...S.more, [P.name]: true } }), rows: vis.map((f) => { const dep = k === 'in' && f.p ? f.p.split('/').length : 0, has = dep > 1 && vis.some((x) => x.p === f.p.split('/').slice(0, -1).join('/')); return { p: k === 'in' ? (f.p ? (has ? f.p.split('/').pop() : f.p) : P.path) : f.p, pad: k === 'in' && f.p ? (has ? 18 * dep : 18) : 0, note: f.gone && f.p ? (k === 'old' ? 'moved 18 dec' : 'gone') : '', c: f.gone ? '#8a8a8a' : '#d6d6d6', tc: f.gone ? '#a8a8a8' : '#e6e6e6', tok: fmt(f.tok), last: agoS(f.last), act: k === 'in' && !f.p ? '' : k === 'old' ? 'undo the move' : 'separate this folder', run: own(f) }; }) }; }).filter((x) => x.rows.length)
+        };
+      }
+    }
+
+    if (tab === 'sources') {
+      const total = SRC.reduce((a, s) => a + s[3], 0), ex = S.exp, none = () => {};
+      const exp = (f) => () => { if (ex && ex.p < 1) return; clearInterval(this._i); this.setState({ exp: { f, p: 0 } }); this._i = setInterval(() => { const p = Math.min(1, this.state.exp.p + 0.045); this.setState({ exp: { f, p } }); if (p >= 1) clearInterval(this._i); }, 60); };
+      out.wash = '#d977571f'; out.sub = '9 harnesses on this mac · read every 30 seconds';
+      out.stats = [
+        { v: [{ t: num(total), cur: 'default', run: none }], l: 'calls kept since 23 apr', has: false },
+        { v: [{ t: '76.6 MB', cur: 'default', run: none }], l: 'database', has: true, a: 'show in finder', run: none },
+        { v: [{ t: '18 dec', cur: 'default', run: none }], l: 'weekly copy', has: true, a: 'show in finder', run: none },
+        { v: [{ t: 'csv', cur: 'pointer', run: exp('csv') }, { t: 'json', cur: 'pointer', run: exp('json') }], l: !ex ? 'export every call' : ex.p < 1 ? num(ex.p * total) + ' of ' + num(total) : 'tokentrail-19-dec.' + ex.f, has: !!ex && ex.p >= 1, a: 'show in finder', run: none },
+        { v: [{ t: 'tokentrail 1', cur: 'default', run: none }], l: S.merged, has: true, a: 'bring over again', run: () => this.setState({ merged: 'brought over just now' }) }
+      ];
+      out.syncL = S.sync ? 'reading…' : 'sync now';
+      out.syncNow = () => { if (this.state.sync) return; clearInterval(this._y); this.setState({ sync: 1, got: true }); this._y = setInterval(() => { const n = this.state.sync + 1; if (n > SRC.length) { clearInterval(this._y); this.setState({ sync: 0, got: SRC.length }); } else this.setState({ sync: n }); }, 90); };
+      const NEW = { 'claude code': 14, 'wackcode 3.0': 6 };
+      out.srows = SRC.map(([name, h, path, calls, since, last, found], i) => {
+        const c = HAR[h][1], r = rng(hash(name + h)), cols = [], reading = S.sync && S.sync === i + 1, done = S.got && (!S.sync || S.sync > i + 1) && found;
+        for (let j = 0; j < 90; j++) { const a = 89 - j; if (since == null || a > since || a < last || r() < 0.22 || (a > 44 && a < 49)) continue; const v = 0.12 + r() * r() * 0.88; cols.push('M' + (j * 2.62).toFixed(1) + ' 22v-' + (v * 20).toFixed(1) + 'h1.9V22Z'); }
+        return { name, est: h === 'wk' ? '43% est.' : '', path: short(path, 40), c: found ? lite(c, 0.15) : '#808080', pad: 0, dot: found ? 'background:' + c + ';box-shadow:0 0 ' + (reading ? '16px 3px ' : '9px ') + c : 'box-shadow:inset 0 0 0 1.5px #5a5a5a', rt: found ? 'show in finder' : 'not on this mac', pc: found ? '' : 'cursor:default;color:#666', reveal: none, d: cols.join(''), bc: found ? c : '#5a5a5a', gl: found ? c + '66' : 'transparent', calls: calls ? num(calls) : '–', since: since == null ? '–' : day(since), last: last == null ? '–' : ago(last), got: !found ? 'not here' : done ? (NEW[name] ? '+' + NEW[name] : '·') : '', gc: NEW[name] && done ? '#8fe8bc' : '#808080' };
+      });
+    }
+    return out;
+  }
+}
+</script>
+</body>
+</html>

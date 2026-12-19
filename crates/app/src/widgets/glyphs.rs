@@ -191,3 +191,59 @@ pub fn medallion(kind: &str, tier: Option<&str>) -> El {
         )
         .child(icon)
 }
+
+/// What Settings' buttons draw beside their words, on a 14-point grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Merge,
+    Rename,
+    Split,
+    Hide,
+    Show,
+    Folder,
+    Group,
+}
+
+pub fn act(kind: Act, color: Color) -> El {
+    const EYE: &str = "M1.5 7 C3 4.5 5 3.3 7 3.3 C9 3.3 11 4.5 12.5 7 C11 9.5 9 10.7 7 10.7 C5 10.7 3 9.5 1.5 7";
+    let shape = Shape::new();
+    let line = |shape: Shape, d: &str| shape.stroke_svg_styled(d, 1.3, &round(), color);
+    let shape = match kind {
+        Act::Merge => line(shape, "M1.5 3 H4 C6.5 3 6 7 8.5 7 H12.5 M1.5 11 H4 C6.5 11 6 7 8.5 7 M10.3 4.8 L12.5 7 L10.3 9.2"),
+        Act::Rename => line(shape, "M9 2.5 L11.5 5 L5 11.5 L2 12 L2.5 9 Z"),
+        Act::Split => line(shape, "M7 1.5 V12.5 M4.5 4.5 L2 7 L4.5 9.5 M9.5 4.5 L12 7 L9.5 9.5"),
+        Act::Hide => line(line(shape, EYE), "M2.5 12 L11.5 2"),
+        Act::Show => line(shape, EYE).stroke_path(&Path::arc([7.0, 7.0], 1.4, 0.0, TAU).close(), 1.3, LineCap::Round, color),
+        Act::Folder => line(shape, "M1.5 11.5 V3 H5.5 L7 4.8 H12.5 V11.5 Z"),
+        Act::Group => line(shape, "M3 4.5 H11 M3 9.5 H11 M5 2.5 L3 4.5 L5 6.5 M9 7.5 L11 9.5 L9 11.5"),
+    };
+    glyph(shape, 14.0, 14.0, 14.0, 14.0)
+}
+
+/// The cross that takes a row out, 11 points.
+pub fn cross(color: Color) -> El {
+    glyph(Shape::new().stroke_svg_styled("M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5", 1.5, &round(), color), 12.0, 12.0, 11.0, 11.0)
+}
+
+/// The tick in a ticked box, 9 points.
+pub fn tick(color: Color) -> El {
+    glyph(Shape::new().stroke_svg_styled("M1.5 4.8 L3.6 6.8 L7.5 2.2", 1.7, &round(), color), 9.0, 9.0, 9.0, 9.0)
+}
+
+/// "More this way", 12 points.
+pub fn chevron(color: Color) -> El {
+    glyph(Shape::new().stroke_svg_styled("M4.5 2.5 L8 6 L4.5 9.5", 1.4, &round(), color), 12.0, 12.0, 12.0, 12.0)
+}
+
+/// Names running together into one: a curve from the middle of each `row`-high
+/// line to the middle of them all, `w` wide, in each name's colour.
+pub fn beams(colors: &[Color], row: f32, w: f32) -> El {
+    let h = colors.len() as f32 * row;
+    let mut shape = Shape::new();
+    for (i, &color) in colors.iter().enumerate() {
+        let y = (i as f32 + 0.5) * row;
+        let d = format!("M4 {y} C{} {y} {} {m} {} {m}", w * 0.56, w * 0.4, w - 6.0, m = h / 2.0);
+        shape = shape.stroke_svg(&d, 2.0, LineCap::Round, color);
+    }
+    glyph(shape, w, h, w, h)
+}

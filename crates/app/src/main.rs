@@ -7,6 +7,7 @@ mod format;
 mod motion;
 mod pages;
 mod service;
+mod settings;
 mod shell;
 mod state;
 mod theme;
@@ -74,7 +75,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Compare) => pages::compare::view(s, cx),
         Place::Page(Page::WackCode) => pages::wackcode::view(s, cx),
         Place::Page(Page::WackChatter) => pages::wackchatter::view(s, cx),
+        Place::Page(Page::Settings) => pages::settings::view(s, cx),
     };
+    // Settings fills the window and scrolls its own lists.
+    if s.page == Page::Settings {
+        let body = body.on_escape(|s: &mut State, _: &mut rune::Tx| s.settings_escape());
+        return shell::view(s, cx, body);
+    }
     // Each view scrolls on its own, keyed apart, so a card opens at its top
     // and the list keeps its place underneath.
     let offset = std::rc::Rc::clone(&s.offset);
@@ -337,6 +344,105 @@ const SCENES: &[Scene] = &[
         s.wackcode.range = Range::All;
         s.wackcode.page = fixture::live_wackcode(Range::All).map(Arc::new);
     }),
+    ("settings", |s| settings_scene(s, fixture::settings())),
+    ("settings-merge", |s| {
+        settings_scene(s, fixture::settings());
+        for name in ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"] {
+            s.settings_tick(name);
+        }
+    }),
+    ("settings-merge-one", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tick("gpt-6-sol");
+    }),
+    ("settings-offers", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_offers();
+    }),
+    ("settings-rename", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings.rename = Some(rune::TextEdit::new("claude-opus-5-5"));
+    }),
+    ("settings-hidden", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_show(settings::Show::Hidden);
+    }),
+    ("settings-split", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_row("deepseek-v4.1-flash-1017", true);
+        s.start_split("deepseek-flash");
+    }),
+    ("settings-split-hover", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_row("deepseek-v4.1-flash-1017", true);
+        s.start_split("deepseek-flash");
+        if let Some(split) = s.settings.split.as_mut() {
+            split.hover = Some(58);
+        }
+    }),
+    ("settings-split-naming", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_row("deepseek-v4.1-flash-1017", true);
+        s.start_split("deepseek-flash");
+        let day = tt_core::pages::model_names::local_day(jiff::Timestamp::now().as_millisecond()) - 30;
+        if let Some(split) = s.settings.split.as_mut() {
+            split.naming = Some((tt_core::pages::model_names::day_start(day), rune::TextEdit::new("deepseek-v4.1-flash-11")));
+        }
+    }),
+    ("settings-undo", |s| {
+        settings_scene(s, fixture::settings());
+        s.hide_model("gpt-5.5");
+    }),
+    ("settings-projects", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Projects);
+    }),
+    ("settings-projects-merge", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Projects);
+        for project in s.settings.folders.clone().unwrap().projects.iter().skip(3).take(2) {
+            s.settings_tick(&project.project);
+        }
+    }),
+    ("settings-projects-offers", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Projects);
+        s.settings_offers();
+    }),
+    ("settings-ignored", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Projects);
+        s.settings_show(settings::Show::Ignored);
+    }),
+    ("settings-sources", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Sources);
+    }),
+    ("settings-synced", |s| {
+        settings_scene(s, fixture::settings());
+        s.settings_tab(settings::Tab::Sources);
+        s.settings.synced = true;
+        s.settings.pass.stats = vec![("claude_code".into(), Ok(14)), ("wackcode".into(), Ok(6)), ("codex".into(), Ok(0)), ("devin".into(), Err("read sessions.db: locked".into()))];
+        s.settings.export = Some(service::Export::Done("/tmp/tokentrail-2026-12-19.csv".into()));
+    }),
+    ("live-settings", |s| live_settings_scene(s)),
+    ("live-settings-projects", |s| {
+        live_settings_scene(s);
+        s.settings_tab(settings::Tab::Projects);
+    }),
+    ("live-settings-offers", |s| {
+        live_settings_scene(s);
+        s.settings_offers();
+    }),
+    ("live-settings-moved", |s| {
+        live_settings_scene(s);
+        s.settings_tab(settings::Tab::Projects);
+        s.settings_offers();
+    }),
+    ("live-settings-sources", |s| {
+        live_settings_scene(s);
+        s.settings_tab(settings::Tab::Sources);
+    }),
     ("wackchatter", |s| wackchatter_scene(s)),
     ("wackchatter-focus", |s| {
         wackchatter_scene(s);
@@ -478,6 +584,26 @@ fn wackchatter_scene(s: &mut State) {
     s.wackchatter.library = Some(Arc::new(lib));
     s.wackchatter.range_snap = Some(Arc::new(page));
     s.wackchatter.library_stamp = 1;
+}
+
+type SettingsPages = (
+    tt_core::pages::model_names::NamesPage,
+    tt_core::pages::project_folders::FoldersPage,
+    tt_core::pages::sources::SourcesPage,
+);
+
+fn settings_scene(s: &mut State, (names, folders, sources): SettingsPages) {
+    synced(s);
+    s.page = Page::Settings;
+    s.settings.names = Some(Arc::new(names));
+    s.settings.folders = Some(Arc::new(folders));
+    s.settings.sources = Some(Arc::new(sources));
+}
+
+fn live_settings_scene(s: &mut State) {
+    if let Some(pages) = fixture::live_settings() {
+        settings_scene(s, pages);
+    }
 }
 
 fn wackcode_scene(s: &mut State, focus: Option<&str>, open_first: bool) {
@@ -2092,4 +2218,415 @@ mod tests {
         assert!(rt.find("wackchatter/stats").is_none());
     }
 
+    // ── settings ────────────────────────────────────────────────────────
+
+    use crate::settings::{Pane, Show, Tab};
+    use service::Change;
+    use tt_core::names::NameChange;
+    use tt_core::pages::project_folders::FolderChange;
+
+    fn settings_runtime(tab: Tab, size: (f32, f32)) -> Runtime<State> {
+        let mut s = State::new(Arc::new(Shared::default()));
+        settings_scene(&mut s, fixture::settings());
+        s.settings_tab(tab);
+        let mut rt = Runtime::new(s, view, size, Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        settle(&mut rt);
+        rt
+    }
+
+    fn type_text(rt: &mut Runtime<State>, typed: &str) {
+        rt.ime(rune::Ime::Commit(typed.into()));
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn press(rt: &mut Runtime<State>, key: rune::Key) {
+        rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn last_change(rt: &Runtime<State>) -> Change {
+        match rt.state.shared.queued().pop() {
+            Some(Command::Change(change)) => change,
+            other => panic!("expected a change, got {other:?}"),
+        }
+    }
+
+    fn open_of(rt: &Runtime<State>) -> String {
+        rt.state.settings.open_model().unwrap().name.clone()
+    }
+
+    #[test]
+    fn ticking_models_and_naming_the_merge_shows_it_at_once() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        let page = rt.state.settings.names.clone().unwrap();
+        let sum = page.model("claude-opus-5").unwrap().tokens + page.model("gpt-5.6-sol").unwrap().tokens;
+
+        // One tick starts a merge; with it under way a press on a row joins it.
+        click(&mut rt, "settings/models/row/gpt-5.6-sol/tick");
+        assert!(rt.find("settings/merge/go").is_some());
+        click(&mut rt, "settings/merge/go");
+        assert!(rt.state.shared.queued().is_empty(), "one model is not a merge");
+        click(&mut rt, "settings/models/row/claude-opus-5");
+        assert_eq!(rt.state.settings.models.picks, ["gpt-5.6-sol", "claude-opus-5"]);
+        assert_eq!(rt.state.settings.into.text, "claude-opus-5", "it starts as the biggest");
+
+        // Choosing another name, or typing one.
+        click(&mut rt, "settings/merge/gpt-5.6-sol/keep");
+        assert_eq!(rt.state.settings.into.text, "gpt-5.6-sol");
+        click(&mut rt, "settings/merge/into");
+        rt.update(|s, _| s.settings.into.set_selection(0, "gpt-5.6-sol".len()));
+        type_text(&mut rt, "big one");
+        assert_eq!(rt.state.settings.into.text, "big one");
+        // A refresh underneath leaves the typed name alone.
+        let refreshed = (*page).clone();
+        rt.update(|s, _| {
+            let mut next = refreshed;
+            next.models[0].calls += 1;
+            assert!(s.settings.land_names(0, Ok(next)));
+        });
+        assert_eq!(rt.state.settings.into.text, "big one");
+        press(&mut rt, rune::Key::Enter);
+
+        let merged = NameChange::Merge { names: vec!["gpt-5.6-sol".into(), "claude-opus-5".into()], into: "big one".into() };
+        assert_eq!(last_change(&rt), Change::Names(merged));
+        let ui = &rt.state.settings;
+        assert_eq!(ui.names.as_ref().unwrap().model("big one").unwrap().tokens, sum);
+        assert_eq!((open_of(&rt).as_str(), ui.models.picks.len()), ("big one", 0));
+        assert_eq!(ui.toast.as_ref().unwrap().text, "2 models merged into big one");
+        // A snapshot read before the write would undo it on screen.
+        let old = (*page).clone();
+        rt.update(|s, _| assert!(!s.settings.land_names(0, Ok(old))));
+        assert!(rt.state.settings.names.as_ref().unwrap().model("big one").is_some());
+
+        click(&mut rt, "settings/undo");
+        assert_eq!(rt.state.shared.queued().last(), Some(&Command::Undo(1)));
+        assert!(rt.state.settings.names.as_ref().unwrap().model("big one").is_none());
+        assert!(rt.state.settings.toast.is_none() && rt.find("settings/undo").is_none());
+    }
+
+    #[test]
+    fn merge_with_readies_the_search_and_escape_lets_go() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        click(&mut rt, "settings/merge-with");
+        assert_eq!(rt.state.settings.models.picks, ["claude-opus-5-5"]);
+        type_text(&mut rt, "gpt-6");
+        assert_eq!(rt.state.settings.models.search.text, "gpt-6", "the search had the caret");
+        assert!(rt.find("settings/models/row/claude-opus-5").is_none());
+        assert!(rt.find("settings/models/row/gpt-6-sol").is_some());
+        press(&mut rt, rune::Key::Escape);
+        assert!(!rt.state.settings.models.merging());
+        assert_eq!(rt.state.settings.models.search.text, "gpt-6");
+        press(&mut rt, rune::Key::Escape);
+        assert_eq!(rt.state.settings.models.search.text, "");
+        // A raw name finds the model it is shown as.
+        rt.update(|s, _| s.settings.models.search = rune::TextEdit::new("zai-glm"));
+        settle(&mut rt);
+        assert!(rt.find("settings/models/row/GLM-5.3").is_some());
+    }
+
+    #[test]
+    fn renaming_hiding_and_letting_a_raw_name_go() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        click(&mut rt, "settings/start-rename");
+        // The whole name is selected, so typing replaces it.
+        type_text(&mut rt, "opus");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(last_change(&rt), Change::Names(NameChange::Merge { names: vec!["claude-opus-5-5".into()], into: "opus".into() }));
+        assert_eq!(open_of(&rt), "opus");
+        click(&mut rt, "settings/raw/claude-opus-5.5/0/separate");
+        assert_eq!(last_change(&rt), Change::Names(NameChange::Separate { raw: "claude-opus-5.5".into() }));
+        assert!(rt.state.settings.names.as_ref().unwrap().model("claude-opus-5.5").is_some());
+        click(&mut rt, "settings/hide");
+        assert_eq!(last_change(&rt), Change::Names(NameChange::Hide { name: "opus".into() }));
+        assert_ne!(open_of(&rt), "opus", "the next model opens");
+        click(&mut rt, "settings/models/list/show/hidden");
+        assert_eq!(open_of(&rt), "opus", "the biggest hidden one");
+        assert!(rt.find("settings/models/row/opus/tick").is_none(), "a hidden model isn't merged");
+        click(&mut rt, "settings/unhide");
+        assert_eq!((rt.state.settings.models.show, open_of(&rt).as_str()), (Show::All, "opus"));
+    }
+
+    #[test]
+    fn a_press_on_the_strip_splits_and_a_bead_drags() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        rt.update(|s, _| s.settings_row("deepseek-v4.1-flash-1017", true));
+        settle(&mut rt);
+        click(&mut rt, "settings/start-split");
+        assert_eq!(rt.state.settings.split.as_ref().unwrap().raw, "deepseek-flash", "the one already split comes first");
+        settle(&mut rt);
+        let [x, y, w, h] = rt.presented("settings/strip").unwrap().0;
+        let days = rt.state.settings.names.as_ref().unwrap().usage.days("deepseek-flash").unwrap().1.len() as f32;
+        let at = |day: f32| x + (day + 0.5) / days * w;
+
+        rt.pointer_move(at(70.0), y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.split.as_ref().unwrap().hover, Some(70));
+        rt.pointer_down(at(70.0), y + h / 2.0);
+        rt.pointer_up(at(70.0), y + h / 2.0);
+        settle(&mut rt);
+        assert!(rt.state.shared.queued().is_empty(), "nothing is written until it has a name");
+        type_text(&mut rt, "flash-x");
+        press(&mut rt, rune::Key::Enter);
+        let Change::Names(NameChange::Split { raw, at: cut, name }) = last_change(&rt) else { panic!("a split") };
+        assert_eq!((raw.as_str(), name.as_str()), ("deepseek-flash", "flash-x"));
+        assert!(rt.state.settings.names.as_ref().unwrap().model("flash-x").is_some());
+
+        // Drag that bead four days on; it never passes its neighbour.
+        settle(&mut rt);
+        let bead = x + 70.0 / days * w;
+        rt.pointer_move(bead, y + 30.0);
+        rt.pointer_down(bead, y + 30.0);
+        rt.pointer_move(x + 74.0 / days * w, y + 30.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 74.0 / days * w, y + 30.0);
+        settle(&mut rt);
+        let Change::Names(NameChange::MoveSplit { at: from, to, .. }) = last_change(&rt) else { panic!("a move") };
+        assert_eq!(from, cut);
+        assert_eq!(((to - from) as f64 / 86_400_000.0).round(), 4.0);
+
+        click(&mut rt, &format!("settings/stretch/{to}/drop"));
+        assert!(matches!(last_change(&rt), Change::Names(NameChange::Unsplit { at, .. }) if at == to));
+        assert!(rt.state.settings.names.as_ref().unwrap().model("flash-x").is_none());
+    }
+
+    #[test]
+    fn suggestions_are_answered_one_by_one_or_together() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        let waiting = rt.state.settings.waiting(Tab::Models);
+        assert_eq!(waiting, 5);
+        click(&mut rt, "settings/offers");
+        click(&mut rt, "settings/offer/hy4-preview/no");
+        assert_eq!(rt.state.settings.waiting(Tab::Models), waiting - 1);
+        assert_eq!(rt.state.settings.models.pane, Pane::Offers, "the rest stay up");
+        click(&mut rt, "settings/offers/all");
+        assert_eq!(rt.state.settings.waiting(Tab::Models), 0);
+        assert!(rt.state.settings.names.as_ref().unwrap().model("codex-auto-title").unwrap().hidden);
+        assert!(rt.find("settings/offers").is_none(), "with none left there is no line for them");
+        assert_eq!(rt.state.settings.models.pane, Pane::Open);
+    }
+
+    /// A suggestion says what it is about at every size: both folders (or the
+    /// name) and both answers have room.
+    #[test]
+    fn every_suggestion_names_what_it_is_about() {
+        for size in [(940.0, 640.0), (1100.0, 700.0), (1280.0, 820.0), (1900.0, 1100.0)] {
+            let mut rt = settings_runtime(Tab::Models, size);
+            click(&mut rt, "settings/offers");
+            settle(&mut rt);
+            let wide = |rt: &Runtime<State>, key: String| {
+                let [x, _, w, _] = rt.presented(&key).unwrap_or_else(|| panic!("{key} is drawn")).0;
+                assert!(w >= 40.0 && x + w <= size.0, "{key} is {w} wide at {size:?}");
+            };
+            for o in &rt.state.settings.names.clone().unwrap().suggestions {
+                for part in ["what", "yes", "no"] {
+                    wide(&rt, format!("settings/offer/{}/{part}", o.name));
+                }
+            }
+            click(&mut rt, "settings/tab/projects");
+            click(&mut rt, "settings/offers");
+            settle(&mut rt);
+            for o in &rt.state.settings.folders.clone().unwrap().offers {
+                for part in ["says", "side/0", "side/1", "yes", "no"] {
+                    wide(&rt, format!("settings/offer/{}/{part}", o.from));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeping_a_moved_project_changes_nothing_and_splitting_it_makes_two() {
+        let mut rt = settings_runtime(Tab::Projects, (1280.0, 820.0));
+        click(&mut rt, "settings/offers");
+        let page = rt.state.settings.folders.clone().unwrap();
+        let moved = page.offers.iter().find(|o| o.why == tt_core::pages::project_folders::Why::Moved).unwrap().clone();
+        let total = page.project(&moved.to).unwrap().tokens;
+        click(&mut rt, &format!("settings/offer/{}/yes", moved.from));
+        let kept = rt.state.settings.folders.clone().unwrap();
+        assert_eq!((kept.projects.len(), kept.project(&moved.to).unwrap().tokens), (page.projects.len(), total));
+        assert!(!kept.offers.contains(&moved));
+        click(&mut rt, "settings/undo");
+        click(&mut rt, &format!("settings/offer/{}/no", moved.from));
+        let split = rt.state.settings.folders.clone().unwrap();
+        assert_eq!(split.projects.len(), page.projects.len() + 1);
+        assert_eq!(split.project(&moved.from).unwrap().tokens + split.project(&moved.to).unwrap().tokens, total);
+    }
+
+    #[test]
+    fn projects_merge_into_one_of_them_and_take_a_colour() {
+        let mut rt = settings_runtime(Tab::Projects, (1280.0, 820.0));
+        let projects = rt.state.settings.folders.clone().unwrap().projects.clone();
+        let (a, b) = (projects[3].project.clone(), projects[4].project.clone());
+        click(&mut rt, &format!("settings/projects/row/{a}/tick"));
+        click(&mut rt, &format!("settings/projects/row/{b}/tick"));
+        assert_eq!(rt.state.settings.kept(), Some(a.as_str()));
+        click(&mut rt, &format!("settings/merge/{b}/keep"));
+        click(&mut rt, "settings/merge/go");
+        assert_eq!(last_change(&rt), Change::Folders(FolderChange::Merge { projects: vec![a.clone(), b.clone()], into: b.clone() }));
+        assert_eq!(rt.state.settings.open_project().unwrap().project, b);
+        click(&mut rt, "settings/colour/white");
+        assert_eq!(last_change(&rt), Change::Folders(FolderChange::Pin { project: b.clone(), color: Some("#e8e8e8".into()) }));
+        click(&mut rt, "settings/undo");
+        assert_eq!(rt.state.settings.open_project().unwrap().paint.pin, Some("#7c5cff".into()));
+
+        // An ignored folder, typed without its slash, covers all beneath it.
+        click(&mut rt, "settings/projects/list/show/ignored");
+        click(&mut rt, "settings/ignore");
+        assert!(!matches!(last_change_or_none(&rt), Some(Change::Folders(FolderChange::Ignore { .. }))), "nothing typed yet");
+        click(&mut rt, "settings/rule");
+        type_text(&mut rt, "~/dev");
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(last_change(&rt), Change::Folders(FolderChange::Ignore { folder: "~/dev".into() }));
+        let page = rt.state.settings.folders.clone().unwrap();
+        assert_eq!(page.rules[0], "~/dev/");
+        assert!(page.ignored[0].len() > 5 && rt.find("settings/unignore").is_some());
+    }
+
+    fn last_change_or_none(rt: &Runtime<State>) -> Option<Change> {
+        match rt.state.shared.queued().pop() {
+            Some(Command::Change(change)) => Some(change),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_message_goes_on_its_own_and_then_the_window_rests() {
+        let mut rt = settings_runtime(Tab::Models, (1280.0, 820.0));
+        click(&mut rt, "settings/hide");
+        let s = &mut rt.state;
+        let poll = |s: &mut State, t: f64| state::poll(s, t, &mut rune::Tx::at(t));
+        poll(s, 100.0);
+        poll(s, 100.0 + crate::settings::TOAST_SECS - 0.1);
+        assert!(s.settings.toast.is_some());
+        assert!(poll(s, 100.0 + crate::settings::TOAST_SECS), "its going is drawn");
+        assert!(s.settings.toast.is_none());
+        assert!(!poll(s, 108.0));
+    }
+
+    #[test]
+    fn everything_stays_in_the_smallest_window() {
+        for tab in Tab::ALL {
+            let mut rt = settings_runtime(tab, (940.0, 640.0));
+            let inside = |rt: &Runtime<State>, key: &str| {
+                let [x, y, w, h] = rt.presented(key).unwrap_or_else(|| panic!("{key} is drawn")).0;
+                assert!(x >= 0.0 && x + w <= 940.0 && y + h <= 640.0, "{key} at {x} {y} {w} {h}");
+            };
+            inside(&rt, "nav/settings");
+            match tab {
+                Tab::Models => {
+                    inside(&rt, "settings/hide");
+                    click(&mut rt, "settings/offers");
+                    settle(&mut rt);
+                    inside(&rt, "settings/offer/hy4-preview/no");
+                    rt.update(|s, _| s.settings_row("deepseek-v4.1-flash-1017", true));
+                    rt.update(|s, _| s.start_split("deepseek-flash"));
+                    settle(&mut rt);
+                    inside(&rt, "settings/split/done");
+                }
+                Tab::Projects => inside(&rt, "settings/colour/auto"),
+                Tab::Sources => {
+                    inside(&rt, "settings/sync");
+                    inside(&rt, "settings/bring-over");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sources_sync_export_and_bring_over_answer_where_they_were_asked() {
+        let mut rt = settings_runtime(Tab::Sources, (1280.0, 820.0));
+        click(&mut rt, "settings/sync");
+        click(&mut rt, "settings/export/json");
+        click(&mut rt, "settings/export/csv");
+        click(&mut rt, "settings/bring-over");
+        let queued = rt.state.shared.queued();
+        assert_eq!(queued, [Command::SyncNow, Command::Export(tt_core::export::Format::Json), Command::BringOverTt1], "one export at a time");
+        let shared = Arc::clone(&rt.state.shared);
+        // A pass that was already under way doesn't answer.
+        *shared.pass.lock().unwrap() = service::Pass { answers: 0, stats: vec![] };
+        state::poll(&mut rt.state, 1.0, &mut rune::Tx::at(1.0));
+        assert!(rt.state.settings.sync.is_some());
+        *shared.pass.lock().unwrap() = service::Pass { answers: 1, stats: vec![("codex".into(), Ok(3))] };
+        *shared.export.lock().unwrap() = Some(service::Export::Done("/x/tokentrail.json".into()));
+        *shared.brought.lock().unwrap() = Some((3, Ok(12)));
+        assert!(state::poll(&mut rt.state, 2.0, &mut rune::Tx::at(2.0)));
+        let ui = &rt.state.settings;
+        assert!(ui.sync.is_none() && ui.synced && ui.bringing.is_none());
+        assert_eq!(ui.brought, Some(Ok(12)));
+        rt.update(|_, _| {});
+        settle(&mut rt);
+        assert!(rt.find("settings/show/export").is_some());
+    }
+
+    /// The whole way round on a real store: the click, the write, the page
+    /// that comes back, and the undo.
+    #[test]
+    fn a_merge_is_written_read_back_and_undone_exactly() {
+        let dir = std::env::temp_dir().join(format!("tt-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(tt_core::store::Store::open(&dir.join("t.db")).unwrap());
+        let event = |id: &str, model: &str, tokens: i64| tt_core::models::UsageEvent {
+            source: tt_core::models::Source::Codex,
+            source_event_id: id.into(),
+            ts: 1_790_000_000_000,
+            session_id: None,
+            project: None,
+            provider: None,
+            provider_name: None,
+            model: Some(model.into()),
+            input_tokens: tokens,
+            output_tokens: 0,
+            reasoning_tokens: None,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: None,
+            duration_ms: None,
+            ttft_ms: None,
+            is_subagent: false,
+            estimated: false,
+            purpose: None,
+            outcome: None,
+            workspace: None,
+            subagent_id: None,
+            mode: None,
+        };
+        store.insert_events(&[event("1", "gpt-a", 900), event("2", "gpt-b", 50), event("3", "gpt-c", 7)]).unwrap();
+        let before = store.settings().unwrap();
+
+        let shared = Arc::new(Shared::default());
+        let _ = shared.store.set(Arc::clone(&store));
+        let mut s = State::new(Arc::clone(&shared));
+        s.page = Page::Settings;
+        let mut rt = Runtime::new(s, view, (1280.0, 820.0), Env { system_dark: true, scale: 1.0 });
+        let settled = |rt: &mut Runtime<State>, until: &dyn Fn(&State) -> bool| {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                state::poll(&mut rt.state, 0.0, &mut rune::Tx::at(0.0));
+                if until(&rt.state) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < give_up, "the page never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            rt.update(|_, _| {});
+            settle(rt);
+        };
+        settled(&mut rt, &|s| s.settings.names.is_some() && s.settings.folders.is_some());
+        click(&mut rt, "settings/models/row/gpt-a/tick");
+        click(&mut rt, "settings/models/row/gpt-b/tick");
+        click(&mut rt, "settings/merge/go");
+        let shown = rt.state.settings.names.clone().unwrap();
+        service::run_queued(&shared);
+        assert_eq!(*shown, tt_core::pages::model_names::names_page(&store).unwrap(), "the click showed what was written");
+        settled(&mut rt, &|s| s.settings.names.as_ref().is_some_and(|p| p.models.len() == 2));
+
+        click(&mut rt, "settings/undo");
+        service::run_queued(&shared);
+        assert_eq!(store.settings().unwrap(), before, "every table is as it was");
+        settled(&mut rt, &|s| s.settings.names.as_ref().is_some_and(|p| p.models.len() == 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

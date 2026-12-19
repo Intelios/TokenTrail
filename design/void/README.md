@@ -50,6 +50,10 @@ Anything left out is listed below.
 
 - `WackChatter.dc.html` — wackchatter — library and usage as one page
 
+### void · settings
+
+- `Settings.dc.html` — settings — model names, projects and sources (drawn here, so not on the canvas)
+
 ### Other files
 
 - `canvas.json` — the canvas: its pages, where each artboard sits, its notes and shapes

@@ -17,9 +17,12 @@ use tt_core::pages::compare::{compare_page, Spend};
 use tt_core::pages::families::families_page;
 use tt_core::pages::family_card::family_card;
 use tt_core::pages::model_card::model_card;
+use tt_core::pages::model_names::names_page;
 use tt_core::pages::models::models_page;
 use tt_core::pages::project_card::project_card;
+use tt_core::pages::project_folders::folders_page;
 use tt_core::pages::projects::projects_page;
+use tt_core::pages::sources::sources_page;
 use tt_core::pages::trends::trends_page;
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page};
 use tt_core::pages::overview::{overview_page, Range};
@@ -57,6 +60,10 @@ fn main() {
         time(&format!("trends_page {}", range.label()), || trends_page(&store, range).map(|_| ()));
     }
     time("activity_page", || activity_page(&store).map(|_| ()));
+    time("names_page", || names_page(&store).map(|_| ()));
+    time("folders_page", || folders_page(&store).map(|_| ()));
+    let home = tt_core::project_id::home_dir();
+    time("sources_page", || sources_page(&store, &home, true).map(|_| ()));
     for range in [Range::D7, Range::D30, Range::D90, Range::All] {
         time(&format!("wackcode_page {}", range.label()), || wackcode_page(&store, range).map(|_| ()));
     }

@@ -16,6 +16,9 @@ use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 use tt_core::pages::project_card::{project_card, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectsPage};
+use tt_core::pages::model_names::names_page;
+use tt_core::pages::project_folders::folders_page;
+use tt_core::pages::sources::sources_page;
 use tt_core::pages::trends::{trends_page, TrendsPage};
 use tt_core::pages::wackchatter::{
     wackchatter_library, wackchatter_range, WackChatterLibrary, WackChatterRange, WackLibraryState,
@@ -23,7 +26,8 @@ use tt_core::pages::wackchatter::{
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, WackCodePage};
 use tt_core::store::Store;
 
-use crate::service::{Command, Shared, Status};
+use crate::service::{Command, Export, Shared, Status};
+use crate::settings::{SettingsUi, Tab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -36,9 +40,11 @@ pub enum Page {
     Activity,
     WackCode,
     WackChatter,
+    Settings,
 }
 
 impl Page {
+    /// The nav's words; settings sits apart, at the other end of the header.
     pub const ALL: [Page; 9] = [
         Page::Overview,
         Page::Models,
@@ -62,6 +68,7 @@ impl Page {
             Page::Activity => "activity",
             Page::WackCode => "wackcode",
             Page::WackChatter => "wackchatter",
+            Page::Settings => "settings",
         }
     }
 }
@@ -796,6 +803,7 @@ pub struct State {
     pub compare: CompareUi,
     pub wackcode: WackCodeUi,
     pub wackchatter: WackChatterUi,
+    pub settings: SettingsUi,
     /// Where the page is scrolled to, written by its viewport as it moves, so
     /// Back puts a view where it was.
     pub offset: Rc<Cell<f32>>,
@@ -829,6 +837,7 @@ impl State {
             compare: CompareUi::default(),
             wackcode: WackCodeUi { range: Range::All, ..WackCodeUi::default() },
             wackchatter: WackChatterUi { range: Range::All, ..WackChatterUi::default() },
+            settings: SettingsUi::default(),
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
@@ -896,6 +905,8 @@ impl State {
                 (Some(lib), Some(range)) => crate::pages::wackchatter::figures(lib, range),
                 _ => Vec::new(),
             },
+            // Settings' figures are there to be read, not arrived at.
+            Place::Page(Page::Settings) => Vec::new(),
         }
     }
 
@@ -925,6 +936,7 @@ impl State {
             Place::Page(Page::WackChatter) => self.wackchatter.library.as_ref().is_some_and(|l| {
                 l.state != WackLibraryState::Ready || self.wackchatter.range_snap.is_some()
             }),
+            Place::Page(Page::Settings) => false,
         }
     }
 
@@ -995,6 +1007,9 @@ impl State {
         self.projects.card_query.set_waker(waker.clone());
         self.trends.query.set_waker(waker.clone());
         self.activity.query.set_waker(waker.clone());
+        self.settings.names_query.set_waker(waker.clone());
+        self.settings.folders_query.set_waker(waker.clone());
+        self.settings.sources_query.set_waker(waker.clone());
         self.shared.set_waker(waker);
     }
 
@@ -1685,6 +1700,57 @@ fn poll_wackcode_calls(s: &mut State, store: &Arc<Store>, generation: u64) -> bo
     changed
 }
 
+/// Settings' three snapshots, its message's clock, and what the service has
+/// to say about a sync, an export or TokenTrail 1's history.
+fn poll_settings(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let shared = Arc::clone(&s.shared);
+    let ui = &mut s.settings;
+    let mut changed = ui.tick(t, tx);
+    let first = (ui.names.is_none(), ui.folders.is_none(), ui.sources.is_none());
+    if let Some((applied, result)) = ui.names_query.take() {
+        changed |= ui.land_names(applied, result);
+    }
+    if let Some((applied, result)) = ui.folders_query.take() {
+        changed |= ui.land_folders(applied, result);
+    }
+    if let Some(result) = ui.sources_query.take() {
+        changed |= ui.land_sources(result);
+    }
+    let arrived = match ui.tab {
+        Tab::Models => first.0 && ui.names.is_some(),
+        Tab::Projects => first.1 && ui.folders.is_some(),
+        Tab::Sources => first.2 && ui.sources.is_some(),
+    };
+    if arrived {
+        tx.animated();
+    }
+    if let Some(asked) = ui.sync {
+        let pass = shared.pass.lock().unwrap_or_else(|p| p.into_inner());
+        if pass.answers >= asked {
+            ui.sync = None;
+            ui.synced = true;
+            ui.pass = pass.clone();
+            changed = true;
+        }
+    }
+    if matches!(ui.export, Some(Export::Writing(_))) {
+        let export = shared.export.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if export.is_some() && export != ui.export {
+            ui.export = export;
+            changed = true;
+        }
+    }
+    if let Some(asked) = ui.bringing {
+        let brought = shared.brought.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some((_, result)) = brought.filter(|(seq, _)| *seq >= asked) {
+            ui.bringing = None;
+            ui.brought = Some(result);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Runs at the start of every frame the app is woken for. Returns true only
 /// when something on screen changed: an identical snapshot after a sync that
 /// re-read the same files changes nothing and draws nothing.
@@ -1967,6 +2033,8 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    changed |= poll_settings(s, t, tx);
+
     if s.shared.running.load(Ordering::SeqCst) {
         let synced = s.shared.synced_at.load(Ordering::SeqCst);
         if synced != s.synced_at {
@@ -2051,6 +2119,24 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 &(s.wackcode.range, generation),
                 move |(range, _)| wackcode_page(&store, range).map_err(|e| e.to_string()),
             ),
+            Place::Page(Page::Settings) => {
+                // Both lists: each tab's word counts the suggestions waiting.
+                let names = Arc::clone(&store);
+                s.settings.names_query.request_if_changed(&generation, move |_| {
+                    (applied, names_page(&names).map_err(|e| e.to_string()))
+                });
+                let folders = Arc::clone(&store);
+                s.settings.folders_query.request_if_changed(&generation, move |_| {
+                    (applied, folders_page(&folders).map_err(|e| e.to_string()))
+                });
+                if s.settings.tab == Tab::Sources {
+                    let home = crate::service::home();
+                    s.settings.sources_query.request_if_changed(&generation, move |_| {
+                        let tt1 = tt_core::tt1_import::find_tt1().is_some();
+                        sources_page(&store, &home, tt1).map_err(|e| e.to_string())
+                    });
+                }
+            }
             Place::Page(Page::WackChatter) => {
                 let stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
                 let home = crate::service::home();

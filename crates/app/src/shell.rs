@@ -44,6 +44,7 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
         .or_else(|| crate::pages::trends::wash(s))
         .or_else(|| crate::pages::activity::wash(s))
         .or_else(|| crate::pages::wackcode::wash(s))
+        .or_else(|| crate::pages::settings::wash(s))
     {
         root = root.child(
             el().key("wash")
@@ -87,7 +88,7 @@ pub fn view(s: &State, cx: &mut Cx<State>, body: El) -> El {
     root
 }
 
-fn header(s: &State, _cx: &mut Cx<State>) -> El {
+fn header(s: &State, cx: &mut Cx<State>) -> El {
     let brand = row()
         .items_center()
         .gap(10.0)
@@ -96,7 +97,10 @@ fn header(s: &State, _cx: &mut Cx<State>) -> El {
         .child(theme::glow(dot(6.0, theme::bright()), Color::WHITE.alpha(0.7), 10.0))
         .child(text("tokentrail").font(theme::BRAND).color(theme::bright()));
 
-    let nav = row().gap(10.0).children(Page::ALL.map(|page| {
+    // At the narrowest the words close up and the sync keeps only its dot, so
+    // settings stays on screen.
+    let narrow = cx.window_size().0 < 1160.0;
+    let nav = row().gap(if narrow { 2.0 } else { 10.0 }).children(Page::ALL.map(|page| {
         nav_word(
             format!("nav/{}", page.label()),
             page.label(),
@@ -116,19 +120,24 @@ fn header(s: &State, _cx: &mut Cx<State>) -> El {
         .pt(28.0)
         .items_end()
         .justify_between()
-        .child(row().items_end().gap(40.0).child(brand).child(nav))
+        .child(row().items_end().gap(if narrow { 24.0 } else { 40.0 }).child(brand).child(nav))
         .child(
             row()
-                .items_center()
-                .gap(22.0)
-                .pt(6.0)
-                .pb(16.0)
-                .child(sync_indicator(s))
-                .child(text("settings").font(theme::CAPTION).color(theme::mute())),
+                .items_end()
+                .mr(-8.0)
+                .gap(if narrow { 4.0 } else { 14.0 })
+                .child(sync_indicator(s, narrow).pt(6.0).pb(16.0))
+                .child(nav_word(
+                    "nav/settings".into(),
+                    Page::Settings.label(),
+                    s.page == Page::Settings,
+                    theme::NAV,
+                    |s: &mut State, tx: &mut Tx| s.go(Page::Settings, tx),
+                )),
         )
 }
 
-fn sync_indicator(s: &State) -> El {
+fn sync_indicator(s: &State, narrow: bool) -> El {
     let (label, color) = match &s.status {
         Status::Opening => ("opening".to_string(), theme::mute()),
         Status::Importing => ("bringing over your history".to_string(), theme::live()),
@@ -137,11 +146,15 @@ fn sync_indicator(s: &State) -> El {
         Status::Ready if s.synced_at == 0 => ("syncing".to_string(), theme::live()),
         Status::Ready => (format!("synced {}", format::clock(s.synced_at)), theme::live()),
     };
+    let mark = theme::glow(dot(5.0, color), color, 8.0);
+    if narrow {
+        return row().key("sync").items_center().h(37.0).help(label).child(mark);
+    }
     row()
         .key("sync")
         .items_center()
         .gap(8.0)
-        .child(theme::glow(dot(5.0, color), color, 8.0))
+        .child(mark)
         .child(text(label).font(theme::CAPTION).color(theme::mute()))
 }
 
@@ -155,6 +168,18 @@ pub fn dot(d: f32, color: Color) -> El {
 pub fn nav_word(
     key: String,
     label: &str,
+    on: bool,
+    font: TextStyle,
+    pick: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    nav_word_with(key, label, None, on, font, pick)
+}
+
+/// A nav word with something small after it (a count), over the same bar.
+pub fn nav_word_with(
+    key: String,
+    label: &str,
+    after: Option<El>,
     on: bool,
     font: TextStyle,
     pick: impl Fn(&mut State, &mut Tx) + 'static,
@@ -197,6 +222,9 @@ pub fn nav_word(
         .role("tab")
         .label(label.to_string())
         .on_press(pick)
-        .child(word)
+        .child(match after {
+            Some(after) => row().items_center().gap(6.0).child(word).child(after),
+            None => word,
+        })
         .child(bar)
 }

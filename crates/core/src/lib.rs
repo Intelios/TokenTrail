@@ -11,6 +11,7 @@ pub mod export;
 pub mod families;
 mod migrate;
 pub mod models;
+pub mod names;
 pub mod pages;
 pub mod pricing;
 pub mod project_id;

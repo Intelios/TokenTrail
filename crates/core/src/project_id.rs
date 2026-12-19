@@ -319,6 +319,11 @@ fn inode_key(dir: &Path) -> Option<String> {
     }
 }
 
+/// Whether `path` is `folder` or lies beneath it.
+pub fn is_within(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Does `path` fall under any ignore rule? A rule ending in `/` covers that path
 /// and everything below it; a rule without one matches exactly, so `~/dev` cannot
 /// swallow every repository under it. `~` expands at match time.

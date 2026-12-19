@@ -10,6 +10,8 @@ use crate::models::{
     ProjectStack, Source, UsageEvent,
 };
 use crate::migrate;
+use crate::names::{ModelNames, NameChange};
+use crate::pages::project_folders::{ignore_rule, FolderChange, Why};
 use crate::pricing;
 use crate::project_id::{self, Repo};
 use crate::schema::{self, Dict, Interner};
@@ -147,6 +149,12 @@ CREATE TABLE IF NOT EXISTS model_alias (
 );
 CREATE TABLE IF NOT EXISTS hidden_model (
     name TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS suggestion_refused (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(kind, name, target)
 );
 CREATE TABLE IF NOT EXISTS project_color (
     project TEXT PRIMARY KEY,
@@ -368,7 +376,8 @@ fn reprice_rows(conn: &Connection) -> rusqlite::Result<usize> {
         conn.prepare_cached("UPDATE event SET cost_usd = CASE WHEN estimated=0 THEN ?2 END WHERE id = ?1")?;
     let mut n = 0usize;
     for (id, model, ts, input, output, cr, cw, cw_1h) in rows {
-        let cost = pricing::cost_for(model.as_deref(), ts, input, output, cr, cw, cw_1h);
+        let name = priced_name(conn, model.as_deref(), ts)?;
+        let cost = pricing::cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
         n += update.execute(params![id, cost])?;
     }
     Ok(n)
@@ -650,7 +659,11 @@ fn upsert_rows(
             }
             let e = &merged;
             // An estimated count is not a measured one: it never gets a price.
-            let cost = if e.estimated { None } else { pricing::cost_usd(e.model.as_deref(), e) };
+            let cost = if e.estimated {
+                None
+            } else {
+                pricing::cost_usd(priced_name(tx, e.model.as_deref(), e.ts)?.as_deref(), e)
+            };
             let mut id = |dict: Dict, text: Option<&str>| ids.id(tx, dict, text);
             let refs = [
                 id(Dict::Source, Some(e.source.as_str()))?,
@@ -1381,178 +1394,89 @@ impl Store {
         Ok(rows)
     }
 
-    /// Merge `names` into one display name `canonical` (which must be one of the
-    /// names). Existing aliases whose canonical is being absorbed are repointed to
-    /// `canonical` so the table never forms alias -> alias chains. Idempotent.
-    ///
-    /// An absorbed raw name with dated segments keeps them: only the time it
-    /// still displays under its own name is folded in, which is exactly what the
-    /// user saw listed under that name.
-    pub fn merge_models(&self, names: &[String], canonical: &str) -> Result<usize, String> {
-        if names.len() < 2 {
-            return Err("merge needs at least two model names".to_string());
-        }
-        if !names.iter().any(|n| n == canonical) {
-            return Err("canonical name must be one of the merged names".to_string());
-        }
+    /// Every naming decision: renames, merges, dates, hidden names and the
+    /// suggestions turned down.
+    pub fn model_names(&self) -> rusqlite::Result<ModelNames> {
+        read_model_names(&self.read_conn())
+    }
+
+    /// Make one change to how models are named and write what moved. Events
+    /// keep their raw names; only the estimates of names with no list price of
+    /// their own follow (see `price_unlisted`).
+    pub fn change_names(&self, change: &NameChange) -> Result<(), String> {
         let conn = self.writer();
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("begin merge transaction: {e}"))?;
-        // A canonical that was previously an alias must not keep its own row.
-        clear_plain_self_alias(&tx, canonical)?;
-        let mut n = 0usize;
-        let mut seen = std::collections::HashSet::new();
-        for name in names.iter().filter(|n| *n != canonical) {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            // Existing aliases pointing at an absorbed name follow it to the new canonical.
-            n += tx
-                .execute(
-                    "UPDATE model_alias SET canonical = ?1 WHERE canonical = ?2 AND alias <> ?1",
-                    params![canonical, name],
-                )
-                .map_err(|e| format!("repoint aliases: {e}"))?;
-            n += fill_alias_gaps(&tx, name, canonical)?;
-        }
-        tx.commit().map_err(|e| format!("commit merge: {e}"))?;
+        let tx = conn.unchecked_transaction().map_err(|e| format!("change model names: {e}"))?;
+        let before = read_model_names(&tx).map_err(|e| format!("read model names: {e}"))?;
+        let mut names = before.clone();
+        names.apply(change)?;
+        write_model_names(&tx, &before, &names)
+            .and_then(|()| price_unlisted(&tx))
+            .and_then(|_| tx.commit())
+            .map_err(|e| format!("write model names: {e}"))
+    }
+
+    /// Price the calls whose raw name no list price covers as the model they
+    /// are shown as. Run at startup and after every naming change; only rows
+    /// whose estimate really moves are written. Returns how many.
+    pub fn price_unlisted(&self) -> rusqlite::Result<usize> {
+        let conn = self.writer();
+        let tx = conn.unchecked_transaction()?;
+        let n = price_unlisted(&tx)?;
+        tx.commit()?;
         Ok(n)
     }
 
-    /// Reset a raw name entirely: every segment goes, all of its history
-    /// displays under its own name again.
-    pub fn remove_model_alias(&self, alias: &str) -> rusqlite::Result<usize> {
-        let conn = self.writer();
-        conn.execute("DELETE FROM model_alias WHERE alias = ?1", params![alias])
+    /// Every row the user's own changes can touch, to tell afterwards what one
+    /// of them did (`changed_since`).
+    pub fn settings(&self) -> Result<Settings, String> {
+        Settings::read(&self.writer()).map_err(|e| format!("read settings: {e}"))
     }
 
-    pub fn remove_aliases_for(&self, canonical: &str) -> rusqlite::Result<usize> {
-        let conn = self.writer();
-        conn.execute(
-            "DELETE FROM model_alias WHERE canonical = ?1",
-            params![canonical],
-        )
+    /// What has changed since `before` was read: what `undo` puts back.
+    pub fn changed_since(&self, before: &Settings) -> Result<Undo, String> {
+        Ok(Undo(before.diff(&self.settings()?)))
     }
 
-    /// From `at_ms` onward, show raw model `alias` as `canonical`. Cuts the
-    /// segment (or the unaliased gap) covering `at_ms` in two; the earlier half
-    /// keeps its name. The new segment ends where the covering one ended, so a
-    /// later cutover the user already made is left alone. `canonical == alias`
-    /// means "from here on, back to the raw name".
-    pub fn split_model_alias(&self, alias: &str, at_ms: i64, canonical: &str) -> Result<(), String> {
-        let alias = alias.trim();
-        let canonical = canonical.trim();
-        if alias.is_empty() {
-            return Err("model name cannot be empty".to_string());
-        }
-        if canonical.is_empty() {
-            return Err("new model name cannot be empty".to_string());
-        }
-        if at_ms < 0 {
-            return Err("cutover must not be before 1970".to_string());
-        }
+    /// Put back exactly the rows a change touched, and nothing written since.
+    pub fn undo(&self, undo: &Undo) -> Result<(), String> {
         let conn = self.writer();
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("begin split transaction: {e}"))?;
-        let segs = read_segments(&tx, alias)?;
-        let after = if canonical == alias { None } else { Some(canonical.to_string()) };
-        let mut out: Vec<Segment> = Vec::new();
-        let mut placed = false;
-        for s in &segs {
-            if s.from <= at_ms && at_ms < s.until {
-                if s.from < at_ms {
-                    out.push(Segment { until: at_ms, ..s.clone() });
+        let put_back = || -> rusqlite::Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            for pass in [false, true] {
+                for (table, key, row) in &undo.0 {
+                    let (name, keys) = SETTINGS[*table];
+                    if !pass {
+                        let test: Vec<String> = keys.iter().enumerate().map(|(i, k)| format!("{k} = ?{}", i + 1)).collect();
+                        tx.execute(&format!("DELETE FROM {name} WHERE {}", test.join(" AND ")), rusqlite::params_from_iter(key))?;
+                    } else if let Some(row) = row {
+                        let holes = vec!["?"; row.len()].join(",");
+                        tx.execute(&format!("INSERT OR REPLACE INTO {name} VALUES ({holes})"), rusqlite::params_from_iter(row))?;
+                    }
                 }
-                if let Some(c) = &after {
-                    out.push(Segment { from: at_ms, until: s.until, canonical: c.clone() });
-                }
-                placed = true;
-            } else {
-                out.push(s.clone());
             }
-        }
-        if !placed {
-            // `at_ms` falls in a gap: the new name runs until the next segment.
-            if let Some(c) = after {
-                let until = segs
-                    .iter()
-                    .map(|s| s.from)
-                    .filter(|&f| f > at_ms)
-                    .min()
-                    .unwrap_or(ALIAS_OPEN_END);
-                out.push(Segment { from: at_ms, until, canonical: c });
-            }
-        }
-        write_segments(&tx, alias, out)?;
-        tx.commit().map_err(|e| format!("commit split: {e}"))?;
-        Ok(())
-    }
-
-    /// Remove one dated segment of `alias`. The segment just before it, when
-    /// they touch, grows over the freed range, so removing a cutover rejoins the
-    /// two halves under the earlier name; with nothing before it the range goes
-    /// back to the raw name.
-    pub fn remove_model_alias_segment(&self, alias: &str, from_ts: i64) -> Result<(), String> {
-        let conn = self.writer();
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("begin segment removal: {e}"))?;
-        let mut segs = read_segments(&tx, alias)?;
-        let Some(i) = segs.iter().position(|s| s.from == from_ts) else {
-            return Err(format!("no alias segment for {alias} starting at {from_ts}"));
+            price_unlisted(&tx)?;
+            tx.commit()
         };
-        let removed = segs.remove(i);
-        if i > 0 && segs[i - 1].until == removed.from {
-            segs[i - 1].until = removed.until;
-        }
-        write_segments(&tx, alias, segs)?;
-        tx.commit().map_err(|e| format!("commit segment removal: {e}"))?;
-        Ok(())
+        put_back().map_err(|e| format!("undo: {e}"))
     }
 
-    /// Rename a model display name: sets `current_name` to display as `new_name`.
-    /// Pure query-time alias; raw `usage_event` rows are completely untouched.
-    /// If `current_name == new_name`, removes any existing alias (reverting to default).
-    /// If `current_name` was previously a canonical name for other aliases, repoints them to `new_name`.
-    /// A raw name with dated segments keeps them: only the time still shown
-    /// under `current_name` itself is renamed.
-    pub fn rename_model(&self, current_name: &str, new_name: &str) -> Result<(), String> {
-        let current = current_name.trim();
-        let target = new_name.trim();
-        if current.is_empty() {
-            return Err("current model name cannot be empty".to_string());
+    /// Merge `names` into `canonical`, which must be one of them.
+    pub fn merge_models(&self, names: &[String], canonical: &str) -> Result<(), String> {
+        if names.len() < 2 || !names.iter().any(|n| n == canonical) {
+            return Err("merge needs two model names, one of them the name to keep".to_string());
         }
-        if target.is_empty() {
-            return Err("new model name cannot be empty".to_string());
-        }
-        let conn = self.writer();
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("begin rename transaction: {e}"))?;
+        self.change_names(&NameChange::Merge { names: names.to_vec(), into: canonical.to_string() })
+    }
 
-        if current == target {
-            // Reverting to default / removing alias
-            tx.execute("DELETE FROM model_alias WHERE alias = ?1", params![current])
-                .map_err(|e| format!("remove alias: {e}"))?;
-        } else {
-            // Target must not have a self-alias
-            clear_plain_self_alias(&tx, target)?;
+    /// Show the model shown as `current` as `new` instead.
+    pub fn rename_model(&self, current: &str, new: &str) -> Result<(), String> {
+        self.change_names(&NameChange::Merge { names: vec![current.to_string()], into: new.to_string() })
+    }
 
-            // If `current` was a canonical name for other aliases, repoint them to `target`
-            tx.execute(
-                "UPDATE model_alias SET canonical = ?1 WHERE canonical = ?2 AND alias <> ?1",
-                params![target, current],
-            )
-            .map_err(|e| format!("repoint aliases: {e}"))?;
-
-            // Set current -> target wherever current still shows as itself
-            fill_alias_gaps(&tx, current, target)?;
-        }
-
-        tx.commit().map_err(|e| format!("commit rename: {e}"))?;
-        Ok(())
+    /// From `at_ms` onward, show raw model `alias` as `canonical`, up to the
+    /// next date already set. `canonical == alias` goes back to the raw name.
+    pub fn split_model_alias(&self, alias: &str, at_ms: i64, canonical: &str) -> Result<(), String> {
+        self.change_names(&NameChange::Split { raw: alias.to_string(), at: at_ms, name: canonical.to_string() })
     }
 
     pub fn get_hidden_models(&self) -> rusqlite::Result<Vec<String>> {
@@ -1564,33 +1488,13 @@ impl Store {
         Ok(rows)
     }
 
-    /// Record `names` as hidden so they are excluded from every aggregate.
-    /// Idempotent; existing entries are left untouched.
-    pub fn hide_models(&self, names: &[String]) -> Result<usize, String> {
-        let conn = self.writer();
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("begin hide transaction: {e}"))?;
-        let mut n = 0usize;
-        let mut seen = std::collections::HashSet::new();
-        for name in names {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            n += tx
-                .execute(
-                    "INSERT INTO hidden_model(name) VALUES(?1) ON CONFLICT(name) DO NOTHING",
-                    params![name],
-                )
-                .map_err(|e| format!("hide model: {e}"))?;
-        }
-        tx.commit().map_err(|e| format!("commit hide: {e}"))?;
-        Ok(n)
+    /// Hide `names` from every aggregate. Their events stay stored.
+    pub fn hide_models(&self, names: &[String]) -> Result<(), String> {
+        names.iter().try_for_each(|name| self.change_names(&NameChange::Hide { name: name.clone() }))
     }
 
-    pub fn unhide_model(&self, name: &str) -> rusqlite::Result<usize> {
-        let conn = self.writer();
-        conn.execute("DELETE FROM hidden_model WHERE name = ?1", params![name])
+    pub fn unhide_model(&self, name: &str) -> Result<(), String> {
+        self.change_names(&NameChange::Unhide { name: name.to_string() })
     }
 
     pub fn get_project_colors(&self) -> rusqlite::Result<Vec<ProjectColor>> {
@@ -2098,28 +2002,92 @@ impl Store {
         Ok(n)
     }
 
-    /// Hand each folder back to automatic resolution: drop the recorded decision
-    /// and let the ladder (identity, ignore rules, repository root) decide again.
+    /// Make one change to how folders are grouped, coloured or ignored.
+    pub fn change_folders(&self, change: &FolderChange) -> Result<(), String> {
+        match change {
+            FolderChange::Merge { projects, into } => self.merge_projects(projects, into).map(|_| ()),
+            FolderChange::Separate { folder } => self.separate_folder(folder),
+            FolderChange::Regroup { project } => self.regroup_projects(std::slice::from_ref(project)).map(|_| ()),
+            FolderChange::Pin { project, color: Some(color) } => self.set_project_color(project, color),
+            FolderChange::Pin { project, color: None } => {
+                self.clear_project_color(project).map(|_| ()).map_err(|e| format!("clear project color: {e}"))
+            }
+            FolderChange::Ignore { folder } => self.add_project_ignore(&ignore_rule(folder)?).map(|_| ()),
+            FolderChange::Unignore { rule } => self.remove_project_ignore(rule).map(|_| ()),
+            FolderChange::Answer { offer, yes } => match (offer.why, yes) {
+                // It already counts here; saying so only stops the question.
+                (Why::Moved, true) => self
+                    .writer()
+                    .execute(
+                        "INSERT OR IGNORE INTO suggestion_refused(kind, name, target) VALUES('moved', ?1, ?2)",
+                        params![offer.from, offer.to],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("keep moved project: {e}")),
+                (Why::Moved, false) => self.separate_folder(&offer.from),
+                (_, true) => self.merge_projects(&[offer.from.clone(), offer.to.clone()], &offer.to).map(|_| ()),
+                (_, false) => self.unmerge_projects(std::slice::from_ref(&offer.from)).map(|_| ()),
+            },
+        }
+    }
+
+    /// Make `folder` a project of its own, with every folder recorded beneath
+    /// it that counted under the same project.
+    pub fn separate_folder(&self, folder: &str) -> Result<(), String> {
+        let home = {
+            let conn = self.writer();
+            let key = project_id::normalize_project_path(folder);
+            let from = project_canonical(&conn, folder);
+            let beneath: Vec<String> = aliases_of(&conn, &from)
+                .map_err(|e| format!("read folders: {e}"))?
+                .into_iter()
+                .filter(|alias| project_id::is_within(&project_id::normalize_project_path(alias), &key))
+                .collect();
+            force_keys(&conn, &beneath, &key).map_err(|e| format!("separate folder: {e}"))?;
+            key
+        };
+        self.unmerge_projects(&[home]).map(|_| ())
+    }
+
+    /// Hand each project back to automatic resolution: drop the decisions
+    /// recorded for it and the folders beneath it, and let the ladder
+    /// (identity, ignore rules, repository root) decide again. Folders merged
+    /// into it from elsewhere follow it to wherever it now counts.
     pub fn regroup_projects(&self, names: &[String]) -> Result<usize, String> {
         let conn = self.writer();
+        let failed = |e: rusqlite::Error| format!("regroup project: {e}");
         let mut n = 0usize;
         let mut seen = std::collections::HashSet::new();
         for name in names.iter().filter(|n| !n.is_empty() && **n != "unknown") {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            conn.execute("DELETE FROM project_alias WHERE alias = ?1", params![name])
-                .map_err(|e| format!("clear project mapping: {e}"))?;
             let key = project_id::normalize_project_path(name);
-            if key != *name {
-                conn.execute("DELETE FROM project_alias WHERE alias = ?1", params![key])
-                    .map_err(|e| format!("clear project mapping: {e}"))?;
+            let (own, merged): (Vec<String>, Vec<String>) = aliases_of(&conn, name)
+                .map_err(failed)?
+                .into_iter()
+                .filter(|alias| alias != name)
+                .partition(|alias| project_id::is_within(&project_id::normalize_project_path(alias), &key));
+            for alias in own.iter().chain([name, &key]) {
+                conn.execute("DELETE FROM project_alias WHERE alias = ?1", params![alias]).map_err(failed)?;
             }
-            n += fold_project_alias(&conn, name)
-                .map_err(|e| format!("resolve project root: {e}"))?;
+            n += fold_project_alias(&conn, name).map_err(failed)?;
+            for alias in &own {
+                n += fold_project_alias(&conn, alias).map_err(failed)?;
+            }
+            n += force_keys(&conn, &merged, &project_canonical(&conn, name)).map_err(failed)?;
         }
+        remap_project_colors(&conn).map_err(failed)?;
+        remap_project_stacks(&conn).map_err(failed)?;
         Ok(n)
     }
+}
+
+/// Every recorded spelling that counts under `canonical`.
+fn aliases_of(conn: &Connection, canonical: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached("SELECT alias FROM project_alias WHERE canonical = ?1 ORDER BY alias")?
+        .query_map([canonical], |r| r.get(0))?
+        .collect()
 }
 
 /// Milliseconds since the epoch; audit rows and identity freshness only.
@@ -2484,6 +2452,9 @@ const PROJECT_IGNORE_ADDITIONS: &[(i64, &str)] = &[
     // DeepSeek Harness keeps its own workspaces here; chats with no folder
     // chosen land in the default workspace under it.
     (2, "~/Documents/deepseek-harness/"),
+    // macOS's per-user temp folders, where test runs and scripts land.
+    (3, "/private/var/folders/"),
+    (3, "/var/folders/"),
 ];
 
 fn seed_project_ignores(conn: &Connection) -> rusqlite::Result<()> {
@@ -2675,100 +2646,163 @@ impl std::ops::Deref for ReadConn<'_> {
     }
 }
 
-/// One `model_alias` row: `[from, until)` of a raw name shown as `canonical`.
-#[derive(Debug, Clone)]
-struct Segment {
-    from: i64,
-    until: i64,
-    canonical: String,
-}
+/// The tables the user's own changes write to, with their keys.
+const SETTINGS: [(&str, &[&str]); 9] = [
+    ("model_alias", &["alias", "from_ts"]),
+    ("hidden_model", &["name"]),
+    ("suggestion_refused", &["kind", "name", "target"]),
+    ("project_alias", &["alias"]),
+    ("project_color", &["project"]),
+    ("project_stack", &["project", "tag"]),
+    ("project_identity", &["kind", "value"]),
+    ("project_ignore", &["prefix"]),
+    ("project_auto_link", &["id"]),
+];
 
-fn read_segments(conn: &Connection, alias: &str) -> Result<Vec<Segment>, String> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT from_ts, until_ts, canonical FROM model_alias WHERE alias = ?1 ORDER BY from_ts",
-        )
-        .map_err(|e| format!("read alias segments: {e}"))?;
-    let rows = stmt
-        .query_map(params![alias], |r| {
-            Ok(Segment { from: r.get(0)?, until: r.get(1)?, canonical: r.get(2)? })
-        })
-        .map_err(|e| format!("read alias segments: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("read alias segments: {e}"))?;
-    Ok(rows)
-}
+type Row = Vec<rusqlite::types::Value>;
 
-/// Replace every segment of `alias` with `segs`, sorted, dropping empty ranges
-/// and joining touching neighbours that share a name. The one writer of
-/// segment layout, so the non-overlap invariant `MODEL_ALIAS_JOIN` relies on
-/// is enforced in one place.
-fn write_segments(conn: &Connection, alias: &str, mut segs: Vec<Segment>) -> Result<(), String> {
-    segs.retain(|s| s.from < s.until);
-    segs.sort_by_key(|s| s.from);
-    let mut out: Vec<Segment> = Vec::with_capacity(segs.len());
-    for s in segs {
-        if let Some(last) = out.last_mut() {
-            if s.from < last.until {
-                return Err(format!("overlapping alias segments for {alias}"));
+/// Every row of the settings tables at one moment, a few hundred in all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings(Vec<Vec<(Row, Row)>>);
+
+/// The rows one change touched, as they were before it: (table, key, row).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Undo(Vec<(usize, Row, Option<Row>)>);
+
+impl Settings {
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        SETTINGS
+            .iter()
+            .map(|(table, keys)| {
+                let mut stmt = conn.prepare_cached(&format!("SELECT {0}, * FROM {table} ORDER BY {0}", keys.join(", ")))?;
+                let (k, n) = (keys.len(), stmt.column_count());
+                let rows = stmt.query_map([], |r| {
+                    let read = |range: std::ops::Range<usize>| range.map(|i| r.get(i)).collect::<rusqlite::Result<Row>>();
+                    Ok((read(0..k)?, read(k..n)?))
+                })?;
+                rows.collect()
+            })
+            .collect::<rusqlite::Result<_>>()
+            .map(Settings)
+    }
+
+    fn diff(&self, after: &Settings) -> Vec<(usize, Row, Option<Row>)> {
+        let mut out = Vec::new();
+        for (table, (was, now)) in self.0.iter().zip(&after.0).enumerate() {
+            // Values have no order of their own; their debug form is one.
+            let index = |rows: &'_ [(Row, Row)]| -> std::collections::HashMap<String, usize> {
+                rows.iter().enumerate().map(|(i, (key, _))| (format!("{key:?}"), i)).collect()
+            };
+            let (in_was, in_now) = (index(was), index(now));
+            for (key, row) in was {
+                let same = in_now.get(&format!("{key:?}")).is_some_and(|&i| now[i].1 == *row);
+                if !same {
+                    out.push((table, key.clone(), Some(row.clone())));
+                }
             }
-            if last.until == s.from && last.canonical == s.canonical {
-                last.until = s.until;
-                continue;
+            for (key, _) in now {
+                if !in_was.contains_key(&format!("{key:?}")) {
+                    out.push((table, key.clone(), None));
+                }
             }
         }
-        out.push(s);
+        out
     }
-    conn.execute("DELETE FROM model_alias WHERE alias = ?1", params![alias])
-        .map_err(|e| format!("clear alias segments: {e}"))?;
-    for s in out {
-        conn.execute(
-            "INSERT INTO model_alias(alias, canonical, from_ts, until_ts) VALUES(?1, ?2, ?3, ?4)",
-            params![alias, s.canonical, s.from, s.until],
-        )
-        .map_err(|e| format!("write alias segment: {e}"))?;
+}
+
+fn read_model_names(conn: &Connection) -> rusqlite::Result<ModelNames> {
+    let rows = conn
+        .prepare_cached("SELECT alias, canonical, from_ts, until_ts FROM model_alias")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut names = ModelNames::new(rows);
+    names.hidden = conn
+        .prepare_cached("SELECT name FROM hidden_model")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    names.refused = conn
+        .prepare_cached("SELECT name, target FROM suggestion_refused WHERE kind = 'model'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(names)
+}
+
+/// Write what changed between two sets of names. The one writer of
+/// `model_alias`: stretches come out of `ModelNames` in order, so one raw
+/// name's rows never overlap, which is what `MODEL_ALIAS_JOIN` relies on.
+/// Time shown under the raw name itself has no row.
+fn write_model_names(conn: &Connection, before: &ModelNames, after: &ModelNames) -> rusqlite::Result<()> {
+    let was: std::collections::BTreeMap<_, _> = before.renamed().collect();
+    let now: std::collections::BTreeMap<_, _> = after.renamed().collect();
+    for raw in was.keys().chain(now.keys().filter(|raw| !was.contains_key(*raw))) {
+        if was.get(raw) == now.get(raw) {
+            continue;
+        }
+        conn.execute("DELETE FROM model_alias WHERE alias = ?1", [raw])?;
+        for s in now.get(raw).into_iter().flatten().filter(|s| s.name != **raw) {
+            conn.execute(
+                "INSERT INTO model_alias(alias, canonical, from_ts, until_ts) VALUES(?1, ?2, ?3, ?4)",
+                params![raw, s.name, s.from, s.until],
+            )?;
+        }
+    }
+    for name in before.hidden.difference(&after.hidden) {
+        conn.execute("DELETE FROM hidden_model WHERE name = ?1", [name])?;
+    }
+    for name in after.hidden.difference(&before.hidden) {
+        conn.execute("INSERT INTO hidden_model(name) VALUES(?1)", [name])?;
+    }
+    for (name, into) in after.refused.difference(&before.refused) {
+        conn.execute("INSERT OR IGNORE INTO suggestion_refused(kind, name, target) VALUES('model', ?1, ?2)", [name, into])?;
     }
     Ok(())
 }
 
-/// Point every stretch of time where `alias` still displays as itself at
-/// `canonical`. With no dated segments that is all of time — the plain rename,
-/// which also replaces an earlier plain rename the way it always has.
-fn fill_alias_gaps(conn: &Connection, alias: &str, canonical: &str) -> Result<usize, String> {
-    let mut segs = read_segments(conn, alias)?;
-    if let [only] = segs.as_slice() {
-        if only.from == 0 && only.until == ALIAS_OPEN_END {
-            segs.clear();
-        }
-    }
-    let mut out = segs.clone();
-    let mut cursor = 0i64;
-    let mut filled = 0usize;
-    for s in &segs {
-        if s.from > cursor {
-            out.push(Segment { from: cursor, until: s.from, canonical: canonical.to_string() });
-            filled += 1;
-        }
-        cursor = cursor.max(s.until);
-    }
-    if cursor < ALIAS_OPEN_END {
-        out.push(Segment { from: cursor, until: ALIAS_OPEN_END, canonical: canonical.to_string() });
-        filled += 1;
-    }
-    write_segments(conn, alias, out)?;
-    Ok(filled)
+/// What `raw` is shown as at `ts`, when it is renamed there.
+fn shown_as(conn: &Connection, raw: &str, ts: i64) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT canonical FROM model_alias WHERE alias = ?1 AND from_ts <= ?2 AND until_ts > ?2")?
+        .query_row(params![raw, ts], |r| r.get(0))
+        .optional()
 }
 
-/// A name about to become a display target must not stay renamed itself for
-/// all time (the old alias -> alias chain). Dated segments are the user's
-/// cutovers and stay: the join is single-level, so they cannot chain.
-fn clear_plain_self_alias(conn: &Connection, name: &str) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM model_alias WHERE alias = ?1 AND from_ts = 0 AND until_ts = ?2",
-        params![name, ALIAS_OPEN_END],
-    )
-    .map_err(|e| format!("clear canonical self-alias: {e}"))?;
-    Ok(())
+/// The name a call is priced by: its own, or, when no list price covers that
+/// (`beam:cloud`, a provider's private label), the model it is shown as.
+fn priced_name(conn: &Connection, raw: Option<&str>, ts: i64) -> rusqlite::Result<Option<String>> {
+    match raw {
+        Some(raw) if !pricing::is_priced(raw) => Ok(shown_as(conn, raw, ts)?.or(Some(raw.to_string()))),
+        raw => Ok(raw.map(String::from)),
+    }
+}
+
+/// See `Store::price_unlisted`.
+fn price_unlisted(conn: &Connection) -> rusqlite::Result<usize> {
+    let raws: Vec<(i64, String)> = conn
+        .prepare_cached(&format!("SELECT id, text FROM dict_model d WHERE text <> '' AND {USED_MODEL}"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for (id, raw) in raws.iter().filter(|(_, raw)| !pricing::is_priced(raw)) {
+        type Row = (i64, i64, i64, i64, i64, i64, Option<i64>, Option<f64>);
+        let rows: Vec<Row> = conn
+            .prepare_cached(
+                "SELECT id, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        cache_write_1h_tokens, cost_usd FROM event WHERE model_ref = ?1 AND estimated = 0",
+            )?
+            .query_map([id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (event, ts, input, output, cr, cw, cw_1h, stored) in rows {
+            let name = shown_as(conn, raw, ts)?;
+            let cost = pricing::cost_for(name.as_deref(), ts, input, output, cr, cw, cw_1h);
+            if cost != stored {
+                n += conn
+                    .prepare_cached("UPDATE event SET cost_usd = ?2 WHERE id = ?1")?
+                    .execute(params![event, cost])?;
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// Databases from before dated aliases keyed `model_alias` on `alias` alone.
@@ -2855,8 +2889,14 @@ pub(crate) fn assert_rollup_exact(store: &Store) {
 mod tests {
     use super::*;
 
+    /// The fixtures' repositories live in the OS temp folder, which is ignored
+    /// out of the box; lifting that rule, as a user could, makes them projects.
     fn test_store() -> Store {
-        Store::open(std::path::Path::new(":memory:")).unwrap()
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        store.ensure_project_aliases().unwrap();
+        store.remove_project_ignore("/private/var/folders/").unwrap();
+        store.remove_project_ignore("/var/folders/").unwrap();
+        store
     }
 
     fn segs(store: &Store, alias: &str) -> Vec<(i64, i64, String)> {
@@ -2896,9 +2936,9 @@ mod tests {
             segs(&store, "deepseek-flash"),
             vec![(0, 1000, "V4.1".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
         );
-        store.remove_model_alias_segment("deepseek-flash", 1000).unwrap();
+        store.change_names(&NameChange::Unsplit { raw: "deepseek-flash".into(), at: 1000 }).unwrap();
         assert_eq!(segs(&store, "deepseek-flash"), vec![(0, ALIAS_OPEN_END, "V4.1".into())]);
-        assert!(store.remove_model_alias_segment("deepseek-flash", 1000).is_err());
+        assert!(store.change_names(&NameChange::Unsplit { raw: "deepseek-flash".into(), at: 1000 }).is_err());
     }
 
     #[test]
@@ -2912,8 +2952,8 @@ mod tests {
             segs(&store, "deepseek-flash"),
             vec![(0, 1000, "V4.1".into()), (1000, ALIAS_OPEN_END, "V4.2".into())]
         );
-        // Removing the first segment hands its range back to the raw name.
-        store.remove_model_alias_segment("deepseek-flash", 0).unwrap();
+        // Splitting at the start hands that range back to the raw name.
+        store.split_model_alias("deepseek-flash", 0, "deepseek-flash").unwrap();
         assert_eq!(segs(&store, "deepseek-flash"), vec![(1000, ALIAS_OPEN_END, "V4.2".into())]);
         // Splitting back to the raw name truncates without a new row.
         store.split_model_alias("deepseek-flash", 1500, "deepseek-flash").unwrap();
@@ -2939,6 +2979,40 @@ mod tests {
             segs(&store, "deepseek-v4.2-flash"),
             vec![(0, ALIAS_OPEN_END, "deepseek-flash".into())]
         );
+    }
+
+    /// A name with no list price takes the price of the model it is shown as,
+    /// at ingest and when the merge comes later; undo takes it back.
+    #[test]
+    fn unlisted_names_are_priced_as_shown_and_undo_restores_both() {
+        let store = test_store();
+        let call = |id: &str, model: &str| UsageEvent { model: Some(model.into()), input_tokens: 1_000_000, ..ev(id, None) };
+        let cost = |id: &str| -> Option<f64> {
+            store
+                .read_conn()
+                .query_row("SELECT cost_usd FROM usage_event WHERE source_event_id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        store.insert_events(&[call("a", "nobody-knows:cloud"), call("b", "claude-opus-5")]).unwrap();
+        assert!(cost("a").is_none() && cost("b").is_some());
+        store.change_names(&NameChange::Hide { name: "other".into() }).unwrap();
+
+        let before = store.settings().unwrap();
+        store.merge_models(&["nobody-knows:cloud".into(), "claude-opus-5".into()], "claude-opus-5").unwrap();
+        let undo = store.changed_since(&before).unwrap();
+        assert_eq!(cost("a"), cost("b"));
+        store.insert_events(&[call("c", "nobody-knows:cloud")]).unwrap();
+        assert_eq!(cost("c"), cost("b"), "a later call is priced the same way");
+        assert_rollup_exact(&store);
+        assert_eq!(store.price_unlisted().unwrap(), 0, "nothing left to correct");
+
+        // Something else changed since: undo leaves it alone.
+        store.change_names(&NameChange::Hide { name: "later".into() }).unwrap();
+        store.undo(&undo).unwrap();
+        assert!(store.get_model_aliases().unwrap().is_empty());
+        assert!(cost("a").is_none() && cost("c").is_none() && cost("b").is_some());
+        assert_eq!(store.get_hidden_models().unwrap(), ["later", "other"]);
+        assert_rollup_exact(&store);
     }
 
     #[test]
@@ -2982,13 +3056,11 @@ mod tests {
             }
         );
 
-        store.remove_aliases_for("GLM-5.3").unwrap();
+        store.change_names(&NameChange::Separate { raw: "glm-5.3".into() }).unwrap();
         assert!(store.get_model_aliases().unwrap().is_empty());
     }
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
-        // Under `target/`, not the OS temp dir: default ignore rules cover the temp
-        // tree, and a project fixture must be a project.
         let dir = crate::collectors::test_root().join(format!("tt-repo-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3361,7 +3433,7 @@ mod tests {
         store
             .merge_models(&["A".into(), "B".into(), "C".into()], "A")
             .unwrap();
-        store.remove_model_alias("B").unwrap();
+        store.change_names(&NameChange::Separate { raw: "B".into() }).unwrap();
         let aliases = store.get_model_aliases().unwrap();
         assert_eq!(aliases.len(), 1);
         assert_eq!(aliases[0].alias, "C");
@@ -3890,19 +3962,15 @@ mod tests {
         assert_eq!(aliases[0].alias, "deepseek-v4-flash:0731");
         assert_eq!(aliases[0].canonical, "DeepSeek V4 Flash");
 
-        // Renaming to a new display name updates the alias
+        // Renaming what it is shown as updates the alias
         store
-            .rename_model("deepseek-v4-flash:0731", "DeepSeek Flash")
+            .rename_model("DeepSeek V4 Flash", "DeepSeek Flash")
             .unwrap();
-        let aliases = store.get_model_aliases().unwrap();
-        assert_eq!(aliases.len(), 1);
-        assert_eq!(aliases[0].canonical, "DeepSeek Flash");
+        assert_eq!(segs(&store, "deepseek-v4-flash:0731"), vec![(0, ALIAS_OPEN_END, "DeepSeek Flash".into())]);
 
         // Renaming back to itself (raw name) removes the alias
-        store
-            .rename_model("deepseek-v4-flash:0731", "deepseek-v4-flash:0731")
-            .unwrap();
-        assert!(store.get_model_aliases().unwrap().is_empty());
+        store.rename_model("DeepSeek Flash", "deepseek-v4-flash:0731").unwrap();
+        assert!(segs(&store, "deepseek-v4-flash:0731").is_empty());
     }
 
     #[test]

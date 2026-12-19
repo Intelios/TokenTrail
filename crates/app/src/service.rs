@@ -7,13 +7,18 @@
 //! What the user changes (a project's colour, its stack) goes to this thread
 //! as a `Command`, which it applies between passes the moment it arrives.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::Waker;
-use tt_core::store::Store;
+use tt_core::export::{self, Format};
+use tt_core::models::IngestStats;
+use tt_core::names::NameChange;
+use tt_core::pages::project_folders::FolderChange;
+use tt_core::store::{Store, Undo};
 use tt_core::{collectors, pricing, tt1_import, wackchatter};
 
 /// Full scan on launch, then an incremental pass every 30 seconds, as TT1.
@@ -30,9 +35,47 @@ pub enum Status {
     Failed(String),
 }
 
+/// How many of Settings' changes can still be undone. The page offers only
+/// the last; the rest cover clicks that cross on the way.
+const UNDOS: usize = 8;
+
+/// A change made in Settings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Names(NameChange),
+    Folders(FolderChange),
+}
+
+/// Where an export of every call has got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Export {
+    /// Calls written so far.
+    Writing(usize),
+    Done(PathBuf),
+    Failed(String),
+}
+
+/// The last pass over every harness.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pass {
+    /// The newest `SyncNow` it came after.
+    pub answers: u64,
+    pub stats: Vec<(String, Result<usize, String>)>,
+}
+
 /// A change the user made, for the service to write.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    /// A change in Settings. What it touched is remembered for `Undo`.
+    Change(Change),
+    /// Take back the `Change` with this number, exactly.
+    Undo(u64),
+    /// Read every harness again now rather than at the next pass.
+    SyncNow,
+    /// Write every call to a file in Downloads.
+    Export(Format),
+    /// Add whatever TokenTrail 1 has that this database lacks.
+    BringOverTt1,
     /// Pin a project's colour (`#rrggbb`), or `None` to let it go back to auto.
     PinProjectColor { project: String, color: Option<String> },
     /// Replace a project's stack tags.
@@ -51,7 +94,10 @@ pub fn apply(store: &Store, command: &Command) -> Result<(), String> {
             store.clear_project_color(project).map(|_| ()).map_err(|e| format!("clear project color: {e}"))
         }
         Command::SetProjectStack { project, stack } => store.set_project_stack(project, stack),
-        Command::OpenWackChatter { .. } => Ok(()),
+        Command::Change(Change::Names(change)) => store.change_names(change),
+        Command::Change(Change::Folders(change)) => store.change_folders(change),
+        // Not writes of one value: `apply_all` sees to these itself.
+        Command::Undo(_) | Command::SyncNow | Command::Export(_) | Command::BringOverTt1 | Command::OpenWackChatter { .. } => Ok(()),
     }
 }
 
@@ -77,6 +123,13 @@ pub struct Shared {
     pub wackchatter_stamp: AtomicU64,
     /// The latest `OpenWackChatter` answer, by command number.
     pub open_result: Mutex<Option<(u64, Result<(), String>)>>,
+    /// The last pass, for Settings' sources.
+    pub pass: Mutex<Pass>,
+    /// The export last asked for.
+    pub export: Mutex<Option<Export>>,
+    /// The last `BringOverTt1`, by command number, and how many calls it added.
+    pub brought: Mutex<Option<(u64, Result<usize, String>)>>,
+    undos: Mutex<VecDeque<(u64, Undo)>>,
     status: Mutex<Status>,
     waker: Mutex<Option<Waker>>,
     commands: Mutex<Vec<(u64, Command)>>,
@@ -94,6 +147,10 @@ impl Default for Shared {
             applied: AtomicU64::new(0),
             wackchatter_stamp: AtomicU64::new(0),
             open_result: Mutex::new(None),
+            pass: Mutex::default(),
+            export: Mutex::new(None),
+            brought: Mutex::new(None),
+            undos: Mutex::default(),
             status: Mutex::new(Status::Opening),
             waker: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
@@ -220,6 +277,10 @@ fn run(shared: &Arc<Shared>, options: &Options) {
             Err(e) => eprintln!("tokentrail: reprice failed: {e}"),
         }
     }
+    // Names no list price covers cost what the model they are shown as does.
+    if let Err(e) = store.price_unlisted() {
+        eprintln!("tokentrail: pricing unlisted names failed: {e}");
+    }
     if let Err(e) = store.ensure_project_aliases() {
         eprintln!("tokentrail: folding project folders failed: {e}");
     }
@@ -242,20 +303,27 @@ fn run(shared: &Arc<Shared>, options: &Options) {
     let home = home();
     shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
     shared.set_status(Status::Ready);
+    let mut asked = 0;
     loop {
         // Before the first pass too: a one-time re-read (a collector's new
         // format) then always has a restore point from just before it.
         match store.snapshot_if_due(now_ms() / 1000) {
-            Ok(true) => eprintln!("tokentrail: wrote the weekly snapshot"),
+            Ok(true) => {
+                eprintln!("tokentrail: wrote the weekly snapshot");
+                // Settings gives its date.
+                shared.generation.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(false) => {}
             Err(e) => eprintln!("tokentrail: weekly snapshot failed: {e}"),
         }
         let before = store.generation();
-        for s in collectors::sync_all(&store, &home) {
-            if let Some(e) = s.error {
-                eprintln!("tokentrail: {} sync failed: {e}", s.source);
+        let stats = collectors::sync_all(&store, &home).into_iter().map(|IngestStats { source, processed, error }| {
+            if let Some(e) = &error {
+                eprintln!("tokentrail: {source} sync failed: {e}");
             }
-        }
+            (source, error.map_or(Ok(processed), Err))
+        });
+        *shared.pass.lock().unwrap_or_else(|p| p.into_inner()) = Pass { answers: asked, stats: stats.collect() };
         if store.generation() != before {
             store.checkpoint();
             shared.generation.fetch_add(1, Ordering::SeqCst);
@@ -270,7 +338,12 @@ fn run(shared: &Arc<Shared>, options: &Options) {
             if commands.is_empty() {
                 break;
             }
+            let sync = commands.iter().filter(|(_, c)| *c == Command::SyncNow).map(|(seq, _)| *seq).max();
             apply_all(shared, &store, commands);
+            if let Some(seq) = sync {
+                asked = seq;
+                break;
+            }
         }
     }
 }
@@ -279,19 +352,45 @@ fn run(shared: &Arc<Shared>, options: &Options) {
 fn apply_all(shared: &Arc<Shared>, store: &Store, commands: Vec<(u64, Command)>) {
     let mut wrote = false;
     for (seq, command) in commands {
-        if let Command::OpenWackChatter { library } = command {
-            shared.applied.store(seq, Ordering::SeqCst);
-            let shared = Arc::clone(shared);
-            let home = home();
-            std::thread::spawn(move || {
-                let result = open_wackchatter(&home, &library);
-                *shared.open_result.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result));
-                shared.wake();
-            });
-            continue;
-        }
-        wrote = true;
-        if let Err(e) = apply(store, &command) {
+        let result = match &command {
+            Command::OpenWackChatter { library } => {
+                let (shared, home, library) = (Arc::clone(shared), home(), library.clone());
+                std::thread::spawn(move || {
+                    let result = open_wackchatter(&home, &library);
+                    *shared.open_result.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result));
+                    shared.wake();
+                });
+                Ok(())
+            }
+            Command::Export(format) => {
+                start_export(shared, *format);
+                Ok(())
+            }
+            Command::SyncNow => Ok(()),
+            Command::BringOverTt1 => {
+                wrote = true;
+                let result = bring_over(store);
+                *shared.brought.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result.clone()));
+                result.map(|_| ())
+            }
+            Command::Change(_) => {
+                wrote = true;
+                change(shared, store, seq, &command)
+            }
+            Command::Undo(change) => {
+                wrote = true;
+                let mut undos = shared.undos.lock().unwrap_or_else(|p| p.into_inner());
+                match undos.iter().position(|(seq, _)| seq == change).and_then(|i| undos.remove(i)) {
+                    Some((_, undo)) => store.undo(&undo),
+                    None => Ok(()),
+                }
+            }
+            command => {
+                wrote = true;
+                apply(store, command)
+            }
+        };
+        if let Err(e) = result {
             eprintln!("tokentrail: {e}");
         }
         shared.applied.store(seq, Ordering::SeqCst);
@@ -302,6 +401,53 @@ fn apply_all(shared: &Arc<Shared>, store: &Store, commands: Vec<(u64, Command)>)
         shared.generation.fetch_add(1, Ordering::SeqCst);
     }
     shared.wake();
+}
+
+/// Write what is queued on this thread, for tests, which have no service.
+#[cfg(test)]
+pub fn run_queued(shared: &Arc<Shared>) {
+    let store = Arc::clone(shared.store.get().expect("a store"));
+    apply_all(shared, &store, shared.wait_commands(Instant::now()));
+}
+
+/// Make a Settings change and remember the rows it touched.
+fn change(shared: &Shared, store: &Store, seq: u64, command: &Command) -> Result<(), String> {
+    let before = store.settings()?;
+    // Even a change that failed half way can be put back.
+    let result = apply(store, command);
+    let undo = store.changed_since(&before)?;
+    let mut undos = shared.undos.lock().unwrap_or_else(|p| p.into_inner());
+    undos.push_back((seq, undo));
+    while undos.len() > UNDOS {
+        undos.pop_front();
+    }
+    result
+}
+
+fn bring_over(store: &Store) -> Result<usize, String> {
+    let tt1 = tt1_import::find_tt1().ok_or("TokenTrail 1 isn't on this machine")?;
+    let report = tt1_import::merge_from_tt1(store, &tt1)?;
+    store.set_watermark("tt1_imported_at", now_ms());
+    Ok(report.events)
+}
+
+/// Write an export on a thread of its own: it reads the whole history, and a
+/// sync needn't wait for it.
+fn start_export(shared: &Arc<Shared>, format: Format) {
+    let set = |shared: &Shared, export: Export| {
+        *shared.export.lock().unwrap_or_else(|p| p.into_inner()) = Some(export);
+        shared.wake();
+    };
+    set(shared, Export::Writing(0));
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let dir = dirs::download_dir().unwrap_or_else(home);
+        let result = match shared.store.get() {
+            Some(store) => export::export_rows(store, &dir, format, |n| set(&shared, Export::Writing(n))),
+            None => Err("the history isn't open yet".into()),
+        };
+        set(&shared, result.map_or_else(Export::Failed, Export::Done));
+    });
 }
 
 fn open_wackchatter(home: &std::path::Path, library: &str) -> Result<(), String> {
@@ -369,6 +515,23 @@ mod tests {
         assert_eq!(shared.applied.load(Ordering::SeqCst), 4);
         // Nothing queued: the wait ends at its deadline.
         assert!(shared.wait_commands(Instant::now() + Duration::from_millis(5)).is_empty());
+    }
+
+    #[test]
+    fn undo_takes_back_the_change_it_names() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let shared = Arc::new(Shared::default());
+        let hide = |name: &str| Command::Change(Change::Names(NameChange::Hide { name: name.into() }));
+        let (a, b) = (shared.send(hide("a")), shared.send(hide("b")));
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert_eq!(store.get_hidden_models().unwrap(), ["a", "b"]);
+        shared.send(Command::Undo(a));
+        // Twice, or for something never made, does nothing.
+        shared.send(Command::Undo(a));
+        shared.send(Command::Undo(99));
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert_eq!(store.get_hidden_models().unwrap(), ["b"]);
+        assert_eq!(shared.applied.load(Ordering::SeqCst), b + 3);
     }
 
     #[test]

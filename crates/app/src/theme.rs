@@ -59,6 +59,12 @@ pub const RECORD_VALUE: TextStyle = TextStyle::new(30.0, 300.0).lh(30.0).trackin
 pub const RECORD_UNIT: TextStyle = TextStyle::new(15.0, 400.0);
 /// A card's name: the title style, with the model's colour beside it.
 pub const CARD_TITLE: TextStyle = TextStyle::new(64.0, 200.0).lh(64.0).tracking(-2.88);
+/// What Settings has open, by name.
+pub const PANE_TITLE: TextStyle = TextStyle::new(38.0, 200.0).lh(44.0).tracking(-1.33);
+/// The name a merge will show.
+pub const PANE_NAME: TextStyle = TextStyle::new(16.0, 500.0).tracking(-0.16);
+/// What a button that commits says.
+pub const COMMIT: TextStyle = TextStyle::new(13.0, 500.0);
 /// The rank in a tile.
 pub const RANK: TextStyle = TextStyle::new(12.0, 600.0).mono();
 /// The measure a table is sorted by stands out in its column.

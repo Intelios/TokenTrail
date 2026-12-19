@@ -4646,7 +4646,7 @@ mod tests {
         assert_eq!(daily[0].tokens, 300);
 
         // Unmerging restores the original two rows.
-        store.remove_aliases_for("GLM-5.3").unwrap();
+        store.change_names(&crate::names::NameChange::Separate { raw: "glm-5.3".into() }).unwrap();
         let stats = model_stats(&store, 3650).unwrap();
         assert_eq!(stats.len(), 2);
     }
@@ -5255,14 +5255,6 @@ mod tests {
                 test_event("gpt-5", now - 2000, 150),
             ])
             .unwrap();
-        // Merge the two Claude rows under the canonical name.
-        store
-            .merge_models(
-                &["claude-opus-5".into(), "claude-opus-5".into()],
-                "claude-opus-5",
-            )
-            .unwrap();
-
         let families = family_stats(&store, 3650).unwrap();
         assert_eq!(families[0].family, "Claude");
         assert_eq!(families[0].tokens, 500);
