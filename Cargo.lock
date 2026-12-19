@@ -1747,6 +1747,7 @@ dependencies = [
  "rune",
  "rune-update",
  "tokentrail-core",
+ "url",
 ]
 
 [[package]]

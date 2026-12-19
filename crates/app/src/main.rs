@@ -47,8 +47,7 @@ fn install_if_asked() {
             let spec = ProductSpec::new("TokenTrail", "com.tokentrail.app", "tokentrail.exe", env!("CARGO_PKG_VERSION"))
                 .with_publisher("Intelios")
                 .with_homepage("https://github.com/Intelios/TokenTrail")
-                // It defaults to `tokentrail://`, which the app doesn't open yet.
-                .with_scheme("");
+                .with_scheme("tokentrail");
             Some(spec)
         },
         || None,
@@ -58,9 +57,15 @@ fn install_if_asked() {
 fn main() {
     #[cfg(windows)]
     install_if_asked();
-    rune::prewarm_gpu();
+    const APP_ID: &str = "com.tokentrail.app";
+    rune::set_app_id(APP_ID);
+    rune::url_schemes(["tokentrail"]);
     let args: Vec<String> = std::env::args().collect();
     let headless = args.iter().any(|a| HEADLESS_FLAGS.contains(&a.as_str()));
+    if !headless && !rune::single_instance(APP_ID) {
+        return;
+    }
+    rune::prewarm_gpu();
     let shared = Arc::new(Shared::default());
     if !headless {
         let merge_tt1 = args.iter().any(|a| a == "--merge-tt1") || std::env::var_os("TT_MERGE_TT1").is_some();
@@ -80,6 +85,7 @@ fn main() {
     // twice, AppKit's own and Rune's, and the window sprang straight back.
     spec.with_init(move || State::new(shared))
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
+        .on_open_url(state::open_url)
         .run();
 }
 
@@ -2239,6 +2245,81 @@ mod tests {
         assert!(rt.state.wackchatter.library.as_ref().unwrap().state == tt_core::pages::wackchatter::WackLibraryState::Missing);
         assert!(rt.find("wackchatter").is_some());
         assert!(rt.find("wackchatter/stats").is_none());
+    }
+
+    #[test]
+    fn a_tokentrail_wackchatter_link_opens_stats_with_its_library_and_character() {
+        let url = "tokentrail://wackchatter?library=2026%3A01&character=A%20%26%20B.png";
+        let want = state::WackChatterLink {
+            library: Some("2026:01".into()),
+            character: Some("A & B.png".into()),
+        };
+        assert_eq!(state::tokentrail_link(url), Some(want.clone()));
+
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let (lib, page) = fixture::wackchatter();
+            s.wackchatter.library = Some(Arc::new(lib));
+            s.wackchatter.range_snap = Some(Arc::new(page));
+            s.wackchatter.library_stamp = 1;
+        });
+        rt.update(|s, tx| state::open_url(s, url, tx));
+        assert_eq!(rt.state.page, Page::WackChatter);
+        assert_eq!(rt.state.wackchatter.link, Some(want));
+        assert!(rt.state.history.is_empty(), "a link opens the page fresh");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wackchatter").is_some(), "the Stats page is on screen");
+
+        // The nav word leaves the link behind when the page is chosen again.
+        click(&mut rt, "nav/wackchatter");
+        assert_eq!(rt.state.page, Page::WackChatter);
+        assert!(rt.state.wackchatter.link.is_none());
+
+        // And so does leaving for another page.
+        rt.update(|s, tx| state::open_url(s, url, tx));
+        click(&mut rt, "nav/overview");
+        assert_eq!(rt.state.page, Page::Overview);
+        assert!(rt.state.wackchatter.link.is_none());
+    }
+
+    #[test]
+    fn token_trail_links_accept_only_the_known_wackchatter_destination() {
+        for bad in [
+            "file:///etc/passwd",
+            "https://wackchatter",
+            "tokentrail://settings",
+            "tokentrail://wackchatter/../../settings",
+            "tokentrail://evil@wackchatter",
+        ] {
+            assert_eq!(state::tokentrail_link(bad), None, "{bad}");
+        }
+        assert_eq!(
+            state::tokentrail_link("tokentrail://wackchatter?path=/etc/passwd&action=delete"),
+            Some(state::WackChatterLink { library: None, character: None }),
+            "unknown parameters are not carried"
+        );
+        let long = format!("tokentrail://wackchatter?library={}", "x".repeat(2049));
+        assert_eq!(state::tokentrail_link(&long), None);
+        let mut rt = runtime();
+        rt.update(|s, tx| state::open_url(s, "file:///etc/passwd", tx));
+        assert_eq!(rt.state.page, Page::Overview, "unknown links change nothing");
+    }
+
+    #[test]
+    fn a_link_to_another_library_shows_an_explicit_unavailable_state() {
+        let mut rt = wackchatter_runtime();
+        rt.update(|s, tx| state::open_url(s, "tokentrail://wackchatter?library=other-library", tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wackchatter").is_some());
+        assert!(rt.find("wackchatter/stats").is_none(), "another library's stats are not shown");
+
+        rt.update(|s, tx| {
+            state::open_url(s, "tokentrail://wackchatter?library=fixture-library&character=Oriel.png", tx)
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("wackchatter/stats").is_some(), "the matching library shows its stats");
+        let (_, aura) = crate::pages::wackchatter::washes(&rt.state).unwrap();
+        assert_eq!(aura, rune::Color::srgb(0xe6c46e), "the linked character tints the page");
     }
 
     // ── settings ────────────────────────────────────────────────────────

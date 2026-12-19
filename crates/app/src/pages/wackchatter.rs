@@ -90,6 +90,27 @@ fn character_name(lib: Option<&WackChatterLibrary>, id: &str) -> String {
         .unwrap_or_else(|| id.strip_suffix(".png").unwrap_or(id).to_string())
 }
 
+/// Whether a deep link asked for a different library than the one on screen.
+fn wrong_library(s: &State, lib: &WackChatterLibrary) -> bool {
+    s.wackchatter
+        .link
+        .as_ref()
+        .and_then(|l| l.library.as_deref())
+        .is_some_and(|requested| lib.id != requested)
+}
+
+/// The character a deep link asked for, when it belongs to the library on
+/// screen. A link for another library lights nothing here.
+fn linked_character(s: &State) -> Option<&str> {
+    let link = s.wackchatter.link.as_ref()?;
+    let id = link.character.as_deref()?;
+    let lib = s.wackchatter.library.as_deref()?;
+    if wrong_library(s, lib) {
+        return None;
+    }
+    lib.characters.iter().any(|c| c.id == id).then_some(id)
+}
+
 /// A short label for the name under a message bucket.
 fn short_name(name: &str) -> String {
     for title in ["The ", "Dr. ", "Lady ", "Captain ", "Old ", "Madame "] {
@@ -153,16 +174,20 @@ pub fn figures(lib: &WackChatterLibrary, r: &WackChatterRange) -> Vec<(String, f
     out
 }
 
-/// The page's two corner washes: WackChatter lime and the range's top aura.
+/// The page's two corner washes: WackChatter lime and the range's top aura,
+/// or the linked character's aura.
 pub fn washes(s: &State) -> Option<(Color, Color)> {
     (s.page == Page::WackChatter).then(|| {
-        let top = s
-            .wackchatter
-            .range_snap
-            .as_ref()
-            .and_then(|r| r.cast.first())
-            .map(|c| character_color(s.wackchatter.library.as_deref(), &c.character_id))
-            .unwrap_or(lime());
+        let top = linked_character(s)
+            .or_else(|| {
+                s.wackchatter
+                    .range_snap
+                    .as_ref()
+                    .and_then(|r| r.cast.first())
+                    .map(|c| c.character_id.as_str())
+            })
+            .map(|id| character_color(s.wackchatter.library.as_deref(), id))
+            .unwrap_or_else(lime);
         (lime(), top)
     })
 }
@@ -192,6 +217,19 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
             .w_full()
             .child(rise(head(s, lib), 0))
             .child(text(message).font(theme::CAPTION).color(theme::dim()).px(GUTTER).pt(48.0));
+    }
+    if wrong_library(s, lib) {
+        return col()
+            .key("wackchatter")
+            .w_full()
+            .child(rise(head(s, lib), 0))
+            .child(
+                text("This WackChatter library is unavailable. Start WackChatter with this library, then try the link again.")
+                    .font(theme::CAPTION)
+                    .color(theme::dim())
+                    .px(GUTTER)
+                    .pt(48.0),
+            );
     }
     let Some(page) = s.wackchatter.range_snap.as_deref() else {
         if let Some(e) = &s.wackchatter.error {
@@ -277,7 +315,7 @@ fn head(s: &State, lib: &WackChatterLibrary) -> El {
         .gap(32.0)
         .flex_wrap()
         .child(title_col.key("wackchatter/head/title"));
-    if lib.state == WackLibraryState::Ready {
+    if lib.state == WackLibraryState::Ready && !wrong_library(s, lib) {
         row_out = row_out.child(
             row().key("wackchatter/head/ranges").gap(18.0).children(WACKCHATTER_RANGES.map(|r| {
                 nav_word(
@@ -464,6 +502,7 @@ fn shade() -> El {
 fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt_core::pages::wackchatter::WackCastActivity) -> El {
     let aura = character_color(Some(lib), &c.character_id);
     let name = character_name(Some(lib), &c.character_id);
+    let linked = linked_character(s) == Some(c.character_id.as_str());
     let first = lib
         .characters
         .iter()
@@ -479,7 +518,10 @@ fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt
         .px(14.0)
         .py(14.0)
         .justify_end()
-        .drop_shadow(0.0, 0.0, 60.0, aura.alpha(0.25));
+        .drop_shadow(0.0, 0.0, 60.0, aura.alpha(if linked { 0.5 } else { 0.25 }));
+    if linked {
+        card = card.border(1.5, aura);
+    }
     if let Some(px) = portrait(s, lib, &c.character_id) {
         card = card.pixels_fit(px, SurfaceFit::Fill);
     } else {
@@ -511,6 +553,7 @@ fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt
 fn grid_card(s: &State, lib: &WackChatterLibrary, c: &tt_core::pages::wackchatter::WackCastActivity, rank: usize) -> El {
     let aura = character_color(Some(lib), &c.character_id);
     let name = character_name(Some(lib), &c.character_id);
+    let linked = linked_character(s) == Some(c.character_id.as_str());
     let mut card = col()
         .key(format!("wackchatter/card/{}", c.character_id))
         .w_full()
@@ -519,7 +562,10 @@ fn grid_card(s: &State, lib: &WackChatterLibrary, c: &tt_core::pages::wackchatte
         .px(10.0)
         .py(10.0)
         .justify_between()
-        .drop_shadow(0.0, 0.0, 34.0, aura.alpha(0.18));
+        .drop_shadow(0.0, 0.0, 34.0, aura.alpha(if linked { 0.42 } else { 0.18 }));
+    if linked {
+        card = card.border(1.5, aura);
+    }
     if let Some(px) = portrait(s, lib, &c.character_id) {
         card = card.pixels_fit(px, SurfaceFit::Fill);
     } else {

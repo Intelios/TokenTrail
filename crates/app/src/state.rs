@@ -242,6 +242,67 @@ type PortraitBatch = (
     Vec<(String, u64, u32, u32, Vec<u8>)>,
 );
 
+/// What a `tokentrail://wackchatter` link asks for. Links come from outside
+/// the app, so only the known destination and its two bounded query values are
+/// read: other destinations, paths, credentials and parameters are ignored or
+/// rejected, as TT1's deep-link router did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WackChatterLink {
+    pub library: Option<String>,
+    pub character: Option<String>,
+}
+
+/// The longest library or character id a link may carry.
+const LINK_ID_MAX: usize = 2048;
+
+/// Parse `tokentrail://wackchatter?library=<id>&character=<id>`.
+pub fn tokentrail_link(raw: &str) -> Option<WackChatterLink> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "tokentrail"
+        || !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("wackchatter"))
+        || !matches!(url.path(), "" | "/")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let mut library = None;
+    let mut character = None;
+    let (mut library_seen, mut character_seen) = (false, false);
+    for (key, value) in url.query_pairs() {
+        let is_library = match key.as_ref() {
+            "library" if !library_seen => {
+                library_seen = true;
+                true
+            }
+            "character" if !character_seen => {
+                character_seen = true;
+                false
+            }
+            _ => continue,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        if value.chars().count() > LINK_ID_MAX {
+            return None;
+        }
+        if is_library {
+            library = Some(value.into_owned());
+        } else {
+            character = Some(value.into_owned());
+        }
+    }
+    Some(WackChatterLink { library, character })
+}
+
+/// Handle a link the OS opened with TokenTrail (`App::on_open_url`). Unknown
+/// or malformed links change nothing.
+pub fn open_url(s: &mut State, raw: &str, tx: &mut Tx) {
+    let Some(link) = tokentrail_link(raw) else { return };
+    s.open_wackchatter_link(link, tx);
+}
+
 /// WackChatter: the current library snapshot (when the library's source
 /// stamp moves) and the selected range snapshot (when the range or stored
 /// usage changes). Hover, focus, show-all and portrait choices are local.
@@ -250,6 +311,8 @@ pub struct WackChatterUi {
     pub range: Range,
     pub library: Option<Arc<WackChatterLibrary>>,
     pub range_snap: Option<Arc<WackChatterRange>>,
+    /// The deep link that opened the page, until the user leaves it.
+    pub link: Option<WackChatterLink>,
     /// The source stamp the visible library snapshot came from.
     pub library_stamp: u64,
     pub error: Option<String>,
@@ -1028,6 +1091,9 @@ impl State {
     /// Show `page` from the nav. Its own word while one of its cards is open
     /// goes back to the list. The back history starts over.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
+        // Any nav word leaves a deep link behind; the link handler sets its own
+        // after `go`.
+        self.wackchatter.link = None;
         if page == self.page {
             if self.place() != Place::Page(page) {
                 self.back_to_list(page, tx);
@@ -1038,6 +1104,16 @@ impl State {
         self.page = page;
         self.offset.set(0.0);
         self.arrived();
+    }
+
+    /// Open the WackChatter Stats destination for a validated `tokentrail://`
+    /// link, at the page's top.
+    pub fn open_wackchatter_link(&mut self, link: WackChatterLink, tx: &mut Tx) {
+        self.go(Page::WackChatter, tx);
+        self.history.clear();
+        self.offset.set(0.0);
+        tx.scroll_to_instant(scroll_key(self), 0.0, 0.0);
+        self.wackchatter.link = Some(link);
     }
 
     /// A view just came on screen by a link or the nav: it opens at its top,

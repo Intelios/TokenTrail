@@ -11,6 +11,7 @@ tokentrail-core.workspace = true
 rune.workspace = true
 jiff = "0.2"
 dirs = "6"
+url = "2"
 
 # The Windows installer is the app's own exe with the files packed behind it:
 # `main` unpacks them when it is run as setup (`rune bundle --format win-setup`).
@@ -34,3 +35,4 @@ icon = "assets/icons/icon.icns"
 category = "public.app-category.developer-tools"
 copyright = "© Intelios. MIT licensed."
 publisher = "CN=Intelios"
+schemes = ["tokentrail"]
