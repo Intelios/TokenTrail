@@ -15,6 +15,7 @@ mod settings;
 mod shell;
 mod state;
 mod theme;
+mod view_prefs;
 mod widgets;
 
 use std::sync::Arc;
@@ -84,6 +85,7 @@ fn main() {
         service::start(Arc::clone(&shared), Options { dev: cfg!(debug_assertions), db, merge_tt1 });
     }
 
+    let prefs = if headless { rune::prefs::Prefs::memory() } else { rune::prefs::Prefs::open(APP_ID) };
     let mut spec = AppSpec::without_init("TokenTrail", (1240.0, 820.0), view);
     spec.min_size = Some((940.0, 640.0));
     spec.fonts = FONTS;
@@ -94,9 +96,11 @@ fn main() {
     // Rune owns the title bar: the header is the window's grab area
     // (`shell::header`). Left to AppKit, a double-click on the bar zoomed
     // twice, AppKit's own and Rune's, and the window sprang straight back.
-    spec.with_init(move || State::new(shared))
+    spec.with_init(move || State::with_prefs(shared, prefs))
         .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
         .on_open_url(state::open_url)
+        .on_close(|s: &mut State, _| s.flush_prefs())
+        .on_quit(|s: &mut State, _| s.flush_prefs())
         .run();
 }
 
@@ -771,6 +775,28 @@ mod tests {
         let mut rt = Runtime::new(s, view, (1240.0, 820.0), env);
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn remember_range_and_measure_clicks_through_the_page_controls() {
+        let dir = std::env::temp_dir().join(format!("tokentrail-ui-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        let mut s = State::with_prefs(Arc::new(Shared::default()), rune::prefs::Prefs::at(&path));
+        s.page = Page::Models;
+        s.models.page = Some(Arc::new(fixture::models(Range::All)));
+        let mut rt = Runtime::new(s, view, (1240.0, 820.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+
+        click(&mut rt, "models/range/30d");
+        click(&mut rt, "models/measure/cost");
+        drop(rt);
+
+        let s = State::with_prefs(Arc::new(Shared::default()), rune::prefs::Prefs::at(&path));
+        assert_eq!(s.models.range, Range::D30);
+        assert_eq!(s.models.measure, Measure::Cost);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn families_runtime(card: bool) -> Runtime<State> {
@@ -1583,7 +1609,7 @@ mod tests {
         assert!(rt.find("family-card/daily").is_some());
         click(&mut rt, "family-card/range/30d");
         assert_eq!(rt.state.families.card.as_ref().unwrap().range, Range::D30);
-        assert_eq!(rt.state.families.range, Range::All, "the card's range is its own");
+        assert_eq!(rt.state.families.range, Range::D30, "the card shares its range with the list");
         let model = rt
             .state
             .families

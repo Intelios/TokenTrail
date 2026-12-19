@@ -146,9 +146,7 @@ fn head(s: &State, ui: &ProjectCardUi, card: &ProjectCard, color: Color, pinned:
     );
     let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(format!("pcard/range/{}", r.label()), r.label(), ui.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            if let Some(card) = card_ui(s) {
-                card.range = r;
-            }
+            s.set_project_card_range(r);
         })
     }));
 

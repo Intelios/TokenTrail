@@ -167,11 +167,7 @@ fn head(s: &State, page: &ProjectsPage, shown: &[bool]) -> El {
     };
     let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(format!("projects/range/{}", r.label()), r.label(), ui.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            if s.projects.range != r {
-                s.projects.range = r;
-                s.projects.hover = None;
-                s.projects.row_hover = None;
-            }
+            s.set_projects_range(r);
         })
     }));
     row()
@@ -283,7 +279,7 @@ fn chart(s: &State, look: &Look, pinned: &[bool]) -> El {
             "highlight pinned",
             ui.highlight_pinned,
             theme::NAV_SM,
-            |s: &mut State, _: &mut rune::Tx| s.projects.highlight_pinned = !s.projects.highlight_pinned,
+            |s: &mut State, _: &mut rune::Tx| s.toggle_highlight_pinned(),
         ));
     }
     col().key("projects/chart").w_full().px(GUTTER).pt(40.0).child(bar).child(project_stack::view(look, ui.hover))

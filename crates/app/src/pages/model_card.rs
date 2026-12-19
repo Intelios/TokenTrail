@@ -83,9 +83,7 @@ fn head(ui: &CardUi, card: &ModelCard, family: &str, rank: usize, color: Color, 
     let since = card.first_ts.map(|t| format!(" · since {}", format::moment(t).split(',').next().unwrap_or_default())).unwrap_or_default();
     let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(format!("card/range/{}", r.label()), r.label(), ui.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            if let Some(card) = s.models.card.as_mut() {
-                card.range = r;
-            }
+            s.set_model_card_range(r);
         })
     }));
     let dot = marks::family_fill(el(), family, rank).size(14.0, 14.0).radius(7.0).drop_shadow(0.0, 0.0, 18.0, color);

@@ -136,22 +136,7 @@ fn head(s: &State, page: &FamiliesPage, m: Measure, count: usize, models: usize)
             choice.label(),
             s.families.measure == choice,
             theme::NAV_SM,
-            move |s: &mut State, _tx: &mut rune::Tx| {
-                let m = ui_measure(choice);
-                if m == ui_measure(s.families.measure) {
-                    return;
-                }
-                let from = s.figures();
-                s.families.measure = choice;
-                s.families.share_hover = None;
-                s.counter = Some(crate::state::Counter {
-                    start: None,
-                    secs: crate::state::MEASURE_SECS,
-                    from,
-                    from_zero: false,
-                    progress: 0.0,
-                });
-            },
+            move |s: &mut State, _tx: &mut rune::Tx| s.set_families_measure(choice),
         )
     }));
     let ranges = row().gap(18.0).children(MODEL_RANGES.map(|r| {
@@ -161,8 +146,7 @@ fn head(s: &State, page: &FamiliesPage, m: Measure, count: usize, models: usize)
             s.families.range == r,
             theme::NAV_SM,
             move |s: &mut State, _: &mut rune::Tx| {
-                s.families.range = r;
-                s.families.share_hover = None;
+                s.set_families_range(r);
             },
         )
     }));

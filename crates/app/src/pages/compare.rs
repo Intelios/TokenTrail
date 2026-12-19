@@ -117,13 +117,7 @@ fn head(s: &State, sub: &str) -> El {
             r.label(),
             s.compare.range == r,
             theme::NAV_SM,
-            move |s: &mut State, _: &mut rune::Tx| {
-                if s.compare.range == r {
-                    return;
-                }
-                s.compare.range = r;
-                s.compare.hover = None;
-            },
+            move |s: &mut State, _: &mut rune::Tx| s.set_compare_range(r),
         )
     }));
     row()

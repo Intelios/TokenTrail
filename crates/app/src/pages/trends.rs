@@ -80,10 +80,7 @@ fn head(s: &State, page: &TrendsPage) -> El {
     let ui = &s.trends;
     let ranges = row().gap(10.0).children(TREND_RANGES.map(|r| {
         nav_word(format!("trends/range/{}", r.label()), range_label(r), ui.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            if s.trends.range != r {
-                s.trends.range = r;
-                s.trends.unhover();
-            }
+            s.set_trends_range(r);
         })
     }));
     row()

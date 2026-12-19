@@ -323,7 +323,7 @@ fn head(s: &State, lib: &WackChatterLibrary) -> El {
                     r.label(),
                     w.range == r,
                     theme::NAV_SM,
-                    move |s: &mut State, _: &mut rune::Tx| s.wackchatter.set_range(r),
+                    move |s: &mut State, _: &mut rune::Tx| s.set_wackchatter_range(r),
                 )
             })),
         );

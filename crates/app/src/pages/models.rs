@@ -238,7 +238,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
 
     let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(format!("models/range/{}", r.label()), r.label(), s.models.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            s.models.range = r;
+            s.set_models_range(r);
         })
     }));
     let measures = row().gap(10.0).children(Measure::ALL.map(|x| {

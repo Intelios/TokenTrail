@@ -124,10 +124,7 @@ fn head(ui: &FamilyCardUi, card: &FamilyCard, color: Color) -> El {
             ui.range == r,
             theme::NAV_SM,
             move |s: &mut State, _: &mut rune::Tx| {
-                if let Some(card) = s.families.card.as_mut() {
-                    card.range = r;
-                    card.hover = None;
-                }
+                s.set_family_card_range(r);
             },
         )
     }));

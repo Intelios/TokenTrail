@@ -189,7 +189,7 @@ fn head(s: &State, page: &WackCodePage) -> El {
             r.label(),
             s.wackcode.range == r,
             theme::NAV_SM,
-            move |s: &mut State, _: &mut rune::Tx| s.wackcode.set_range(r),
+            move |s: &mut State, _: &mut rune::Tx| s.set_wackcode_range(r),
         )
     }));
     row()

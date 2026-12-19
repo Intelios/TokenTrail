@@ -28,6 +28,7 @@ use tt_core::store::Store;
 
 use crate::service::{Command, Export, Shared, Status};
 use crate::settings::{SettingsUi, Tab};
+use crate::view_prefs::{MeasurePref, RangePref, ViewPrefs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -878,33 +879,62 @@ pub struct State {
     /// The system's Reduce Motion, as the last view saw it: figures then
     /// show their values at once.
     pub reduce_motion: Cell<bool>,
+    remembered: ViewPrefs,
     overview_query: Latest<Result<OverviewPage, String>>,
 }
 
 impl State {
+    #[cfg(test)]
     pub fn new(shared: Arc<Shared>) -> Self {
+        Self::with_prefs(shared, rune::prefs::Prefs::memory())
+    }
+
+    pub fn with_prefs(shared: Arc<Shared>, prefs: rune::prefs::Prefs) -> Self {
+        let saved = ViewPrefs::load(&prefs);
+        let remembered = ViewPrefs::start(prefs);
+        let models = ModelsUi {
+            range: saved.range(RangePref::Models),
+            measure: saved.measure(MeasurePref::Models),
+            ..ModelsUi::default()
+        };
+        let families = FamiliesUi {
+            range: saved.range(RangePref::Families),
+            measure: saved.measure(MeasurePref::Families),
+            ..FamiliesUi::default()
+        };
+        let projects = ProjectsUi {
+            range: saved.range(RangePref::Projects),
+            highlight_pinned: saved.highlight_pinned(),
+            ..ProjectsUi::default()
+        };
+        let trends = TrendsUi { range: saved.range(RangePref::Trends), ..TrendsUi::default() };
+        let activity = ActivityUi { window: saved.range(RangePref::PeakWindow), ..ActivityUi::default() };
+        let compare = CompareUi { range: saved.range(RangePref::Compare), ..CompareUi::default() };
+        let wackcode = WackCodeUi { range: saved.range(RangePref::WackCode), ..WackCodeUi::default() };
+        let wackchatter = WackChatterUi { range: saved.range(RangePref::WackChatter), ..WackChatterUi::default() };
         State {
             shared,
             page: Page::Overview,
-            range: Range::All,
+            range: saved.range(RangePref::Overview),
             overview: None,
             hover: None,
             synced_at: 0,
             status: Status::Opening,
             error: None,
-            models: ModelsUi::default(),
-            families: FamiliesUi::default(),
-            projects: ProjectsUi::default(),
-            trends: TrendsUi::default(),
-            activity: ActivityUi { window: Range::All, ..ActivityUi::default() },
-            compare: CompareUi::default(),
-            wackcode: WackCodeUi { range: Range::All, ..WackCodeUi::default() },
-            wackchatter: WackChatterUi { range: Range::All, ..WackChatterUi::default() },
+            models,
+            families,
+            projects,
+            trends,
+            activity,
+            compare,
+            wackcode,
+            wackchatter,
             settings: SettingsUi::default(),
             offset: Rc::new(Cell::new(0.0)),
             history: Vec::new(),
             counter: None,
             reduce_motion: Cell::new(false),
+            remembered,
             overview_query: Latest::default(),
         }
     }
@@ -1045,7 +1075,108 @@ impl State {
         }
         let from = self.figures();
         self.models.measure = m;
+        self.remembered.set_measure(MeasurePref::Models, m);
         self.counter = Some(Counter { start: None, secs: MEASURE_SECS, from, from_zero: false, progress: 0.0 });
+    }
+
+    pub fn set_models_range(&mut self, range: Range) {
+        if self.models.range == range {
+            return;
+        }
+        self.models.range = range;
+        self.remembered.set_range(RangePref::Models, range);
+    }
+
+    pub fn set_model_card_range(&mut self, range: Range) {
+        let Some(card) = self.models.card.as_mut().filter(|card| card.range != range) else { return };
+        card.range = range;
+        self.models.range = range;
+        self.remembered.set_range(RangePref::Models, range);
+    }
+
+    /// Switch the Families measure, counting every figure from what it shows.
+    pub fn set_families_measure(&mut self, m: Measure) {
+        if m == self.families.measure {
+            return;
+        }
+        let from = self.figures();
+        self.families.measure = m;
+        self.families.share_hover = None;
+        self.remembered.set_measure(MeasurePref::Families, m);
+        self.counter = Some(Counter { start: None, secs: MEASURE_SECS, from, from_zero: false, progress: 0.0 });
+    }
+
+    pub fn set_families_range(&mut self, range: Range) {
+        if self.families.range == range {
+            return;
+        }
+        self.families.range = range;
+        self.families.share_hover = None;
+        self.remembered.set_range(RangePref::Families, range);
+    }
+
+    pub fn set_family_card_range(&mut self, range: Range) {
+        let Some(card) = self.families.card.as_mut().filter(|card| card.range != range) else { return };
+        card.range = range;
+        card.hover = None;
+        self.families.range = range;
+        self.remembered.set_range(RangePref::Families, range);
+    }
+
+    pub fn set_projects_range(&mut self, range: Range) {
+        if self.projects.range == range {
+            return;
+        }
+        self.projects.range = range;
+        self.projects.hover = None;
+        self.projects.row_hover = None;
+        self.remembered.set_range(RangePref::Projects, range);
+    }
+
+    pub fn set_project_card_range(&mut self, range: Range) {
+        let Some(card) = self.projects.card.as_mut().filter(|card| card.range != range) else { return };
+        card.range = range;
+        self.projects.range = range;
+        self.remembered.set_range(RangePref::Projects, range);
+    }
+
+    pub fn toggle_highlight_pinned(&mut self) {
+        self.projects.highlight_pinned = !self.projects.highlight_pinned;
+        self.remembered.set_highlight_pinned(self.projects.highlight_pinned);
+    }
+
+    pub fn set_trends_range(&mut self, range: Range) {
+        if self.trends.range == range {
+            return;
+        }
+        self.trends.range = range;
+        self.trends.unhover();
+        self.remembered.set_range(RangePref::Trends, range);
+    }
+
+    pub fn set_compare_range(&mut self, range: Range) {
+        if self.compare.range == range {
+            return;
+        }
+        self.compare.range = range;
+        self.compare.hover = None;
+        self.remembered.set_range(RangePref::Compare, range);
+    }
+
+    pub fn set_wackcode_range(&mut self, range: Range) {
+        if self.wackcode.range == range {
+            return;
+        }
+        self.wackcode.set_range(range);
+        self.remembered.set_range(RangePref::WackCode, range);
+    }
+
+    pub fn set_wackchatter_range(&mut self, range: Range) {
+        if self.wackchatter.range == range {
+            return;
+        }
+        self.wackchatter.set_range(range);
+        self.remembered.set_range(RangePref::WackChatter, range);
     }
 
     /// Switch Peak days' window. Every window is already in the snapshot, so
@@ -1057,6 +1188,7 @@ impl State {
         let from = self.figures();
         self.activity.window = window;
         self.activity.unhover();
+        self.remembered.set_range(RangePref::PeakWindow, window);
         self.counter = Some(Counter { start: None, secs: CHANGE_SECS, from, from_zero: false, progress: 0.0 });
     }
 
@@ -1081,10 +1213,16 @@ impl State {
         self.shared.set_waker(waker);
     }
 
+    /// Wait for queued view-choice saves before the app leaves.
+    pub fn flush_prefs(&mut self) {
+        self.remembered.flush();
+    }
+
     pub fn set_range(&mut self, range: Range) {
         if self.range != range {
             self.range = range;
             self.hover = None;
+            self.remembered.set_range(RangePref::Overview, range);
         }
     }
 
@@ -2276,4 +2414,134 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch() -> std::path::PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tokentrail-state-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_at(path: &std::path::Path) -> State {
+        State::with_prefs(Arc::new(Shared::default()), rune::prefs::Prefs::at(path))
+    }
+
+    #[test]
+    fn remembered_choices_are_in_place_before_the_first_query() {
+        let dir = scratch();
+        let path = dir.join("prefs.json");
+        {
+            let mut s = state_at(&path);
+            s.set_range(Range::D7);
+            s.set_models_range(Range::D30);
+            s.set_measure(Measure::Cost);
+            s.set_families_range(Range::D90);
+            s.set_families_measure(Measure::Calls);
+            s.set_projects_range(Range::D90);
+            s.toggle_highlight_pinned();
+            s.set_trends_range(Range::Y1);
+            s.set_compare_range(Range::D30);
+            s.set_peak_window(Range::Y1);
+            s.set_wackcode_range(Range::D7);
+            s.set_wackchatter_range(Range::D90);
+        }
+
+        let s = state_at(&path);
+        assert_eq!(s.range, Range::D7);
+        assert_eq!(s.models.range, Range::D30);
+        assert_eq!(s.models.measure, Measure::Cost);
+        assert_eq!(s.families.range, Range::D90);
+        assert_eq!(s.families.measure, Measure::Calls);
+        assert_eq!(s.projects.range, Range::D90);
+        assert!(s.projects.highlight_pinned);
+        assert_eq!(s.trends.range, Range::Y1);
+        assert_eq!(s.compare.range, Range::D30);
+        assert_eq!(s.activity.window, Range::Y1);
+        assert_eq!(s.wackcode.range, Range::D7);
+        assert_eq!(s.wackchatter.range, Range::D90);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_inherited_card_range_stays_local_until_the_user_changes_it() {
+        let dir = scratch();
+        let path = dir.join("prefs.json");
+        {
+            let mut s = state_at(&path);
+            s.set_models_range(Range::D90);
+            s.set_projects_range(Range::D90);
+            s.set_families_range(Range::D90);
+        }
+
+        let mut s = state_at(&path);
+        s.open_card_at("model".into(), Range::D7);
+        s.open_project_at("project".into(), Range::D7);
+        s.families.card = Some(FamilyCardUi::new("family".into(), Range::D7));
+        drop(s);
+
+        let s = state_at(&path);
+        assert_eq!(s.models.range, Range::D90, "opening a card does not overwrite the models choice");
+        assert_eq!(s.projects.range, Range::D90, "opening a card does not overwrite the projects choice");
+        assert_eq!(s.families.range, Range::D90, "opening a card does not overwrite the families choice");
+
+        let mut s = s;
+        s.open_card_at("model".into(), Range::D7);
+        s.open_project_at("project".into(), Range::D7);
+        s.families.card = Some(FamilyCardUi::new("family".into(), Range::D7));
+        s.set_model_card_range(Range::D30);
+        s.set_project_card_range(Range::D30);
+        s.set_family_card_range(Range::D30);
+        assert_eq!(s.models.range, Range::D30);
+        assert_eq!(s.projects.range, Range::D30);
+        assert_eq!(s.families.range, Range::D30);
+        drop(s);
+
+        let s = state_at(&path);
+        assert_eq!(s.models.range, Range::D30);
+        assert_eq!(s.projects.range, Range::D30);
+        assert_eq!(s.families.range, Range::D30);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn choosing_the_value_already_shown_does_not_rewrite_another_launches_change() {
+        let dir = scratch();
+        let path = dir.join("prefs.json");
+        {
+            let mut setup = state_at(&path);
+            setup.set_projects_range(Range::D90);
+        }
+        let mut first = state_at(&path);
+        {
+            let mut second = state_at(&path);
+            second.set_projects_range(Range::D7);
+        }
+
+        first.set_projects_range(Range::D90);
+        drop(first);
+
+        assert_eq!(state_at(&path).projects.range, Range::D7);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_save_still_applies_the_choice_for_this_run() {
+        let dir = scratch();
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut s = state_at(&blocker.join("prefs.json"));
+        s.set_projects_range(Range::D30);
+        assert_eq!(s.projects.range, Range::D30);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
