@@ -421,7 +421,7 @@ mod tests {
                 (name.to_string(), Listed { now: Price { rates, long: vec![] }, ..Listed::default() })
             })
             .collect();
-        Prices { version: prices::VERSION, captured: 0, names }
+        Prices { version: prices::VERSION, captured: 0, names, weights: Default::default() }
     }
 
     #[test]
@@ -665,8 +665,8 @@ mod tests {
         assert_eq!(rates_for("deepseek-v4-flash-vision-exp").map(|r| r.output), Some(1.2));
         // The $0 free variant keeps its exact-model override over the family.
         assert_eq!(rates_for("deepseek-v4-flash-free").map(|r| r.input), Some(0.0));
-        // Unrelated deepseek spellings keep the catch-all rate.
-        assert_eq!(rates_for("deepseek-chat").map(|r| r.input), Some(0.44));
+        // A DeepSeek nobody lists keeps the catch-all rate.
+        assert_eq!(rates_for("deepseek-unheard-of").map(|r| r.input), Some(0.44));
     }
 
     #[test]

@@ -1352,7 +1352,7 @@ impl Store {
     pub fn take_prices(&self, mut fresh: Prices, tag: Option<&str>) -> rusqlite::Result<usize> {
         let before = self.pricing();
         fresh.carry(before.list());
-        let moved = fresh.names != before.list().names;
+        let moved = fresh.names != before.list().names || fresh.weights != before.list().weights;
         {
             let conn = self.writer();
             let tx = conn.unchecked_transaction()?;
@@ -4072,6 +4072,13 @@ mod tests {
         assert_eq!((store.generation(), writes(&store)), (generation, written + 1));
         assert_eq!(store.take_prices(list(first + day, 2.0), Some("b")).unwrap(), 0);
         assert_eq!(writes(&store), written + 1, "nothing new to write");
+
+        // Whose weights are open is kept too, and moves no price.
+        let mut opened = list(first + day, 2.0);
+        opened.weights.insert("nova-9".into(), true);
+        assert_eq!(store.take_prices(opened, Some("b")).unwrap(), 0);
+        assert_eq!((store.generation(), cost(&store, "new")), (generation, Some(2.0)));
+        assert_eq!(Store::open(&path).unwrap().pricing().list().open_weights("nova-9"), Some(true));
 
         // A price that changes later leaves the calls before it alone.
         let later = first + 40 * day;

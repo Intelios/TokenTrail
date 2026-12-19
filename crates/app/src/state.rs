@@ -25,6 +25,7 @@ use tt_core::pages::wackchatter::{
 };
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, WackCodePage};
 use tt_core::store::Store;
+use tt_core::weights::Weights;
 
 use crate::service::{Command, Export, Shared, Status};
 use crate::settings::{SettingsUi, Tab};
@@ -662,6 +663,9 @@ type CardResult = (String, Range, Result<Option<ModelCard>, String>);
 pub struct ModelsUi {
     pub range: Range,
     pub measure: Measure,
+    /// Only models with open or closed weights, or every model. Not kept
+    /// between launches: the page opens on all of them.
+    pub show: Option<Weights>,
     pub search: TextEdit,
     /// Leaderboard group lines that are open, by `FeedItem::key`.
     pub open: HashSet<String>,
@@ -710,6 +714,7 @@ impl Default for ModelsUi {
         ModelsUi {
             range: Range::All,
             measure: Measure::Tokens,
+            show: None,
             search: TextEdit::default(),
             open: HashSet::new(),
             page: None,
@@ -974,7 +979,7 @@ impl State {
         match self.place() {
             Place::Page(Page::Overview) => self.overview.as_deref().map(crate::pages::overview::figures).unwrap_or_default(),
             Place::Page(Page::Models) => {
-                self.models.page.as_deref().map(|p| crate::pages::models::figures(p, self.models.measure)).unwrap_or_default()
+                self.models.page.as_deref().map(|p| crate::pages::models::figures(p, self.models.measure, self.models.show)).unwrap_or_default()
             }
             Place::Model { .. } => self.models.card_page().map(crate::pages::model_card::figures).unwrap_or_default(),
             Place::Page(Page::Families) => self
@@ -1090,6 +1095,18 @@ impl State {
         self.models.measure = m;
         self.remembered.set_measure(MeasurePref::Models, m);
         self.counter = Some(Counter { start: None, secs: MEASURE_SECS, from, from_zero: false, progress: 0.0 });
+    }
+
+    /// Narrow the Models page to open or closed weights (`None`: every
+    /// model), counting its figures from what they showed.
+    pub fn set_models_show(&mut self, show: Option<Weights>) {
+        if self.models.show == show {
+            return;
+        }
+        let from = self.figures();
+        self.models.show = show;
+        self.models.share_hover = None;
+        self.counter = Some(Counter { start: None, secs: CHANGE_SECS, from, from_zero: false, progress: 0.0 });
     }
 
     pub fn set_models_range(&mut self, range: Range) {

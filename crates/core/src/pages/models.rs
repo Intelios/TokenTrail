@@ -3,9 +3,10 @@
 //!
 //! Ordering by a measure, the top six, the top and costliest model and search
 //! are left to the view, which derives them from `rows`: switching measure or
-//! typing never asks the database anything.
+//! typing never asks the database anything. Neither does narrowing the page to
+//! open or closed models: the snapshot has a `Group` for each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::aggregate::{self, DbResult};
 use crate::families;
@@ -13,6 +14,7 @@ use crate::logos::{self, Brand};
 use crate::pages::overview::Range;
 use crate::pages::{days_between, utc_date};
 use crate::store::Store;
+use crate::weights::{Answers, Weights};
 
 /// Days in a row's trend: the last 90, today included, oldest first.
 pub const TREND_DAYS: usize = 90;
@@ -22,11 +24,36 @@ pub struct ModelsPage {
     pub range: Range,
     /// Most tokens first.
     pub rows: Vec<ModelRow>,
+    pub all: Group,
+    pub open: Group,
+    pub closed: Group,
+}
+
+impl ModelsPage {
+    /// The figures of the models with these weights, or of every model.
+    pub fn group(&self, weights: Option<Weights>) -> &Group {
+        match weights {
+            None => &self.all,
+            Some(Weights::Open) => &self.open,
+            Some(Weights::Closed) => &self.closed,
+        }
+    }
+
+    /// Those models, most tokens first.
+    pub fn rows_in(&self, weights: Option<Weights>) -> impl Iterator<Item = &ModelRow> {
+        self.rows.iter().filter(move |r| weights.is_none() || r.weights == weights)
+    }
+}
+
+/// What some of the range's models add up to, and the race among them alone.
+/// A model nobody can place is in `all` only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Group {
     pub tokens: i64,
     /// API-equivalent estimate; `None` when nothing in the range is priced.
     pub cost_usd: Option<f64>,
     pub calls: i64,
-    /// Days in the range with any visible usage.
+    /// Days in the range any of them was used.
     pub active_days: i64,
     /// Newest first.
     pub feed: Vec<FeedItem>,
@@ -39,6 +66,8 @@ pub struct ModelRow {
     pub family: &'static str,
     /// Its maker's logo, when the name says who that is.
     pub logo: Option<Brand>,
+    /// Open or closed; `None` when nobody knows.
+    pub weights: Option<Weights>,
     pub tokens: i64,
     pub calls: i64,
     pub cost_usd: Option<f64>,
@@ -119,24 +148,14 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
         trends.entry(row.model).or_insert([0; TREND_DAYS])[TREND_DAYS - 1 - back as usize] += row.tokens;
     }
 
-    let mut page = ModelsPage {
-        range,
-        rows: Vec::with_capacity(stats.len()),
-        tokens: 0,
-        cost_usd: None,
-        calls: 0,
-        active_days: aggregate::active_days_for_range(store, days)?,
-        feed: feed(aggregate::leaderboard_events(store, days)?),
-    };
-    for s in stats {
-        page.tokens += s.tokens;
-        page.calls += s.events;
-        if let Some(c) = s.cost_usd {
-            page.cost_usd = Some(page.cost_usd.unwrap_or(0.0) + c);
-        }
-        page.rows.push(ModelRow {
+    let (pricing, aliases) = (store.pricing(), store.get_model_aliases()?);
+    let answers = Answers::new(pricing.list(), &aliases);
+    let rows: Vec<ModelRow> = stats
+        .into_iter()
+        .map(|s| ModelRow {
             family: families::family_for(&s.model),
             logo: logos::for_model(&s.model),
+            weights: answers.of(&s.model),
             harnesses: harnesses.remove(&s.model).unwrap_or_default(),
             trend: trends.remove(&s.model).unwrap_or([0; TREND_DAYS]),
             model: s.model,
@@ -144,9 +163,32 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
             calls: s.events,
             cost_usd: s.cost_usd,
             active_days: s.active_days,
-        });
-    }
-    Ok(page)
+        })
+        .collect();
+
+    // Models share days, so a group's are counted from the days themselves.
+    let used = aggregate::daily_by_model(store, days)?;
+    let placed: HashMap<&str, Option<Weights>> = rows.iter().map(|r| (r.model.as_str(), r.weights)).collect();
+    let group = |weights: Option<Weights>| -> DbResult<Group> {
+        let takes = |of: Option<Weights>| weights.is_none() || of == weights;
+        let events = match weights {
+            None => aggregate::leaderboard_events(store, days)?,
+            Some(_) => aggregate::leaderboard_events_among(store, days, |model| takes(answers.of(model)))?,
+        };
+        let dates: HashSet<&str> =
+            used.iter().filter(|d| takes(placed.get(d.model.as_str()).copied().flatten())).map(|d| d.date.as_str()).collect();
+        let mut group = Group { active_days: dates.len() as i64, feed: feed(events), ..Group::default() };
+        for r in rows.iter().filter(|r| takes(r.weights)) {
+            group.tokens += r.tokens;
+            group.calls += r.calls;
+            if let Some(c) = r.cost_usd {
+                group.cost_usd = Some(group.cost_usd.unwrap_or(0.0) + c);
+            }
+        }
+        Ok(group)
+    };
+    let (all, open, closed) = (group(None)?, group(Some(Weights::Open))?, group(Some(Weights::Closed))?);
+    Ok(ModelsPage { range, rows, all, open, closed })
 }
 
 /// The leaderboard's events as feed lines. A model's overtakes on one day
@@ -278,7 +320,7 @@ mod tests {
         assert_eq!((opus.trend[TREND_DAYS - 2], opus.trend[TREND_DAYS - 3], opus.trend[TREND_DAYS - 41]), (700, 300, 100));
         assert_eq!(opus.trend[TREND_DAYS - 1], 0, "nothing today");
         assert_eq!(page.rows[1].trend.iter().sum::<i64>(), 400);
-        assert_eq!((page.tokens, page.calls), (1550, 5));
+        assert_eq!((page.all.tokens, page.all.calls), (1550, 5));
         assert_eq!(page.rows[0].family, "Claude");
         assert_eq!((page.rows[0].logo, page.rows[1].logo), (Some(Brand::Claude), Some(Brand::Openai)));
     }
@@ -312,11 +354,56 @@ mod tests {
     fn a_range_narrows_every_figure() {
         let store = store();
         let page = models_page(&store, Range::D7).unwrap();
-        assert_eq!(page.tokens, 1400);
+        assert_eq!(page.all.tokens, 1400);
         assert_eq!(page.rows[0].harnesses.iter().map(|h| h.1).sum::<i64>(), 1000);
         for range in Range::ALL {
             models_page(&store, range).unwrap();
         }
+    }
+
+    /// Open and closed are each the page as if only those models existed.
+    #[test]
+    fn open_and_closed_models_race_among_themselves() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = aggregate::now_ms();
+        store
+            .insert_events(&[
+                event("a1", Source::ClaudeCode, "claude-opus-5-5", now - 3 * DAY, 9_000),
+                event("a2", Source::ClaudeCode, "claude-opus-5-5", now - DAY, 9_000),
+                event("b1", Source::Opencode, "glm-5.3", now - 2 * DAY, 500),
+                event("c1", Source::Opencode, "deepseek-v4.1-flash", now - 2 * DAY, 400),
+                event("c2", Source::Opencode, "deepseek-v4.1-flash", now - DAY, 300),
+                event("d1", Source::Opencode, "glm-5.4", now - DAY, 50),
+                event("e1", Source::Opencode, "stealth/union-alpha", now - 5 * DAY, 10),
+            ])
+            .unwrap();
+        let page = models_page(&store, Range::All).unwrap();
+        let names = |w| page.rows_in(w).map(|r| r.model.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(None).len(), 5);
+        assert_eq!(names(Some(Weights::Open)), ["deepseek-v4.1-flash", "glm-5.3"]);
+        assert_eq!(names(Some(Weights::Closed)), ["claude-opus-5-5", "glm-5.4"]);
+
+        let of = |g: &Group| (g.tokens, g.calls, g.active_days);
+        assert_eq!(of(&page.open), (1_200, 3, 2));
+        assert_eq!(of(&page.closed), (18_050, 3, 2));
+        assert_eq!(of(&page.all), (19_260, 7, 4), "the one nobody can place is in all only");
+        assert_eq!(page.all.active_days, aggregate::active_days_for_range(&store, 0).unwrap());
+
+        let passes = |g: &Group| -> Vec<(String, Option<i64>)> {
+            g.feed
+                .iter()
+                .filter_map(|i| match i {
+                    FeedItem::One(e) if e.kind == FeedKind::Overtake => Some((e.model.clone(), e.rank)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let pass = "deepseek-v4.1-flash".to_string();
+        assert_eq!(passes(&page.all), [(pass.clone(), Some(2))]);
+        assert_eq!(passes(&page.open), [(pass, Some(1))], "first among the open ones");
+        assert!(passes(&page.closed).is_empty());
+        let empty = models_page(&Store::open(std::path::Path::new(":memory:")).unwrap(), Range::D7).unwrap();
+        assert_eq!((&empty.all, &empty.open), (&Group::default(), &Group::default()));
     }
 
     #[test]

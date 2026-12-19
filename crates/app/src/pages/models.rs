@@ -1,11 +1,14 @@
 //! Models: who led the range and by how much, the top six, the leaderboard's
 //! moves, then every model in one table that sorts by the page's measure,
 //! filters as you type and keeps its column header pinned once it reaches the
-//! top. A row (or a bar, or a leaderboard line) opens that model's card.
+//! top. A row (or a bar, or a leaderboard line) opens that model's card. The
+//! whole page narrows to models with open or closed weights, as if only those
+//! had been used.
 
 use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, row, text, text_input};
 use tt_core::pages::models::{ModelRow, ModelsPage};
 use tt_core::pages::overview::Range;
+use tt_core::weights::Weights;
 
 use crate::format;
 use crate::pages::overview::waiting;
@@ -16,6 +19,22 @@ use crate::widgets::marks::{self, Tints};
 use crate::widgets::share_bars::{self, Bar};
 use crate::widgets::{feed, glyphs, logos, sparkline};
 
+
+/// The weights switch, in order: every model, then each kind.
+const SHOWS: [Option<Weights>; 3] = [None, Some(Weights::Open), Some(Weights::Closed)];
+
+fn show_label(show: Option<Weights>) -> &'static str {
+    match show {
+        None => "all",
+        Some(Weights::Open) => "open",
+        Some(Weights::Closed) => "closed",
+    }
+}
+
+/// "models", "open models".
+fn models_label(show: Option<Weights>) -> String {
+    if show.is_none() { "models".into() } else { format!("{} models", show_label(show)) }
+}
 
 pub fn range_text(r: Range) -> &'static str {
     match r {
@@ -48,9 +67,10 @@ pub fn show_exact(v: f64, m: Measure) -> String {
 /// The figures that count when the list arrives or its measure switches, by
 /// key: its two stats and every model under the measure (any of them can be
 /// in the top six next).
-pub fn figures(page: &ModelsPage, m: Measure) -> Vec<(String, f64)> {
-    let avg = if page.active_days > 0 { page.tokens / page.active_days } else { 0 };
-    let mut f = vec![("stat/cost".to_string(), page.cost_usd.unwrap_or(0.0)), ("stat/avg".to_string(), avg as f64)];
+pub fn figures(page: &ModelsPage, m: Measure, show: Option<Weights>) -> Vec<(String, f64)> {
+    let group = page.group(show);
+    let avg = if group.active_days > 0 { group.tokens / group.active_days } else { 0 };
+    let mut f = vec![("stat/cost".to_string(), group.cost_usd.unwrap_or(0.0)), ("stat/avg".to_string(), avg as f64)];
     f.extend(page.rows.iter().map(|r| (format!("share/{}", r.model), value(r, m))));
     f
 }
@@ -63,10 +83,10 @@ pub fn show(v: f64, m: Measure) -> String {
     }
 }
 
-/// The rows in order under the measure: biggest first, ties by tokens, then
-/// by name so the order never flickers.
-pub fn sorted(page: &ModelsPage, m: Measure) -> Vec<&ModelRow> {
-    let mut rows: Vec<&ModelRow> = page.rows.iter().collect();
+/// The rows shown, in order under the measure: biggest first, ties by tokens,
+/// then by name so the order never flickers.
+pub fn sorted(page: &ModelsPage, m: Measure, show: Option<Weights>) -> Vec<&ModelRow> {
+    let mut rows: Vec<&ModelRow> = page.rows_in(show).collect();
     rows.sort_by(|a, b| {
         value(b, m).total_cmp(&value(a, m)).then(b.tokens.cmp(&a.tokens)).then_with(|| a.model.cmp(&b.model))
     });
@@ -83,7 +103,7 @@ pub fn wash(s: &State) -> Option<Color> {
     let tints = Tints::new(page.into_iter().flat_map(|p| p.rows.iter().map(|r| r.model.as_str())));
     match s.models.card.as_ref() {
         Some(card) => Some(tints.color(&card.model)),
-        None => sorted(page?, s.models.measure).first().map(|r| tints.color(&r.model)),
+        None => sorted(page?, s.models.measure, s.models.show).first().map(|r| tints.color(&r.model)),
     }
 }
 
@@ -92,8 +112,9 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         return waiting(s);
     };
     let m = s.models.measure;
+    // Over every model, so none changes colour when the page narrows.
     let tints = Tints::new(page.rows.iter().map(|r| r.model.as_str()));
-    let rows = sorted(page, m);
+    let rows = sorted(page, m, s.models.show);
     let total: f64 = rows.iter().map(|r| value(r, m)).sum();
     col()
         .key("models")
@@ -159,15 +180,16 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                                 .child(text("leaderboard").font(theme::CAPTION).color(theme::text()))
                                 .child(text(format!("· {}", range_text(s.models.range))).font(theme::CAPTION).color(theme::dim())),
                         )
-                        .child(feed::view(&page.feed, &tints, &s.models.open)),
+                        .child(feed::view(&page.group(s.models.show).feed, &tints, &s.models.open)),
                 ),
             1,
         ))
-        .child(rise(table(s, page, &rows, &tints), 2))
+        .child(rise(table(s, &rows, &tints), 2))
 }
 
 fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints) -> El {
     let m = s.models.measure;
+    let group = page.group(s.models.show);
     let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
     let note = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(6.0);
     // The two names give way before the figures or the ranges do.
@@ -204,7 +226,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                 ))),
         );
     }
-    if let Some(dear) = page.rows.iter().filter(|r| r.cost_usd.is_some()).max_by(|a, b| {
+    if let Some(dear) = rows.iter().filter(|r| r.cost_usd.is_some()).max_by(|a, b| {
         a.cost_usd.unwrap_or(0.0).total_cmp(&b.cost_usd.unwrap_or(0.0))
     }) {
         stats = stats.child(
@@ -229,25 +251,25 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
         let shown = show(s.counted(&format!("stat/{key}"), v));
         crate::shell::figure(format!("stat/{key}/value"), shown, show(v), theme::SMALL_STAT, theme::bright()).mt(8.0)
     };
-    let avg = if page.active_days > 0 { page.tokens / page.active_days } else { 0 };
+    let avg = if group.active_days > 0 { group.tokens / group.active_days } else { 0 };
     stats = stats
         .child(
             col()
                 .key("stat/cost")
                 .child(label("est. cost"))
-                .child(if page.cost_usd.is_some() {
-                    figure("cost", page.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)))
+                .child(if group.cost_usd.is_some() {
+                    figure("cost", group.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)))
                 } else {
                     figure("cost", 0.0, |_| format::cost(None))
                 })
-                .child(note(format!("{} tokens", format::tokens(page.tokens)))),
+                .child(note(format!("{} tokens", format::tokens(group.tokens)))),
         )
         .child(
             col()
                 .key("stat/avg")
                 .child(label("avg tokens / day"))
                 .child(figure("avg", avg as f64, |v| format::tokens(v.round() as i64)))
-                .child(note(format!("{} active days", page.active_days))),
+                .child(note(format!("{} active days", group.active_days))),
         );
 
     let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
@@ -258,6 +280,11 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
     let measures = row().gap(10.0).children(Measure::ALL.map(|x| {
         nav_word(format!("models/measure/{}", x.label()), x.label(), m == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             s.set_measure(x);
+        })
+    }));
+    let shows = row().gap(10.0).children(SHOWS.map(|x| {
+        nav_word(format!("models/show/{}", show_label(x)), show_label(x), s.models.show == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
+            s.set_models_show(x);
         })
     }));
 
@@ -279,9 +306,10 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                 )
                 .child(
                     text(format!(
-                        "{} models · {} calls · {}",
-                        page.rows.len(),
-                        format::grouped(page.calls),
+                        "{} {} · {} calls · {}",
+                        rows.len(),
+                        models_label(s.models.show),
+                        format::grouped(group.calls),
                         range_text(s.models.range)
                     ))
                     .font(theme::CAPTION)
@@ -290,7 +318,7 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                 ),
         )
         .child(stats)
-        .child(col().items_end().gap(4.0).child(ranges).child(measures))
+        .child(col().items_end().gap(4.0).child(ranges).child(measures).child(shows))
 }
 
 /// The table's columns: rank, model, harnesses, tokens, 90d trend, calls,
@@ -330,7 +358,7 @@ fn cost_figure(shown: String, lead: bool) -> El {
     }
 }
 
-fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El {
+fn table(s: &State, rows: &[&ModelRow], tints: &Tints) -> El {
     let m = s.models.measure;
     let query = s.models.search.text.trim().to_lowercase();
     let shown: Vec<(usize, &ModelRow)> =
@@ -374,10 +402,16 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
         body = body.child(model_row(*rank, r, m, tints));
     }
     if shown.is_empty() {
-        body = body.child(text(format!("no model matches “{}”", s.models.search.text.trim())).font(theme::CAPTION).color(theme::dim()).px(10.0).py(14.0));
+        let none = models_label(s.models.show);
+        let why = match s.models.range {
+            _ if !query.is_empty() => format!("no {} match “{}”", none, s.models.search.text.trim()),
+            Range::All => format!("no {none} yet"),
+            range => format!("no {none} in the {}", range_text(range)),
+        };
+        body = body.child(text(why).font(theme::CAPTION).color(theme::dim()).px(10.0).py(14.0));
     }
 
-    let count = if query.is_empty() { page.rows.len().to_string() } else { format!("{} of {}", shown.len(), page.rows.len()) };
+    let count = if query.is_empty() { rows.len().to_string() } else { format!("{} of {}", shown.len(), rows.len()) };
     col()
         .key("models/table")
         .w_full()
@@ -394,7 +428,7 @@ fn table(s: &State, page: &ModelsPage, rows: &[&ModelRow], tints: &Tints) -> El 
                 .child(
                     row()
                         .gap(8.0)
-                        .child(text("all models").font(theme::CAPTION).color(theme::dim()))
+                        .child(text(format!("{} models", show_label(s.models.show))).font(theme::CAPTION).color(theme::dim()))
                         .child(text(count).font(theme::MONO_SM).color(theme::figure())),
                 )
                 .child(search_field(&s.models.search, "find a model", "models/search", |s: &mut State| &mut s.models.search)),

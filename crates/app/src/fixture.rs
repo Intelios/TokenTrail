@@ -29,10 +29,11 @@ use tt_core::pages::wackchatter::{
 };
 use tt_core::pages::wackcode::{WackCodeCall, WackCodeChat, WackCodeDay, WackCodePage, WackCodeProject, WackCodeShare};
 use tt_core::pages::{peak_day, project_names, CardDay, ProjectPaint};
-use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, ModelRow, ModelsPage, TREND_DAYS};
+use tt_core::pages::models::{models_page, FeedEvent, FeedItem, FeedKind, Group, ModelRow, ModelsPage, TREND_DAYS};
 use tt_core::pages::overview::{overview_page, Busiest, DayPoint, ModelShare, OverviewPage, Range, SourceShare};
 use tt_core::store::Store;
 use tt_core::tt1_import;
+use tt_core::weights::Weights;
 
 /// The development database's real overview, for a headless look at real data
 /// (`--scene live`), or the one `TOKENTRAIL_DB` names. Opening migrates an
@@ -381,6 +382,7 @@ pub fn models(range: Range) -> ModelsPage {
             ModelRow {
                 family: family_for(&model),
                 logo: for_model(&model),
+                weights: fixture_weights(&model),
                 harnesses: harnesses_for(i, tokens),
                 active_days: ((140.0 * scale.max(0.06)) as i64 - i as i64 / 2).max(1),
                 model,
@@ -391,9 +393,6 @@ pub fn models(range: Range) -> ModelsPage {
             }
         })
         .collect();
-    let tokens = rows.iter().map(|r| r.tokens).sum();
-    let calls = rows.iter().map(|r| r.calls).sum();
-    let cost_usd = Some(rows.iter().filter_map(|r| r.cost_usd).sum());
     let ev = |kind, model: &str, other: Option<&str>, rank, date: &str, tokens, tenure| FeedEvent {
         kind,
         model: model.to_string(),
@@ -421,7 +420,37 @@ pub fn models(range: Range) -> ModelsPage {
         FeedItem::One(ev(FeedKind::FirstSeen, "kimi-k3", None, None, "2026-12-02", 840_000, None)),
         FeedItem::One(ev(FeedKind::Record, "gpt-6.3-astra", None, None, "2026-11-28", 97_000_000, None)),
     ];
-    ModelsPage { range, rows, tokens, cost_usd, calls, active_days: (140.0 * scale.max(0.06)) as i64, feed }
+    let group = |weights: Option<Weights>, days: f64| {
+        let takes = |model: &str| weights.is_none() || fixture_weights(model) == weights;
+        let among = |e: &FeedEvent| takes(&e.model) && e.other.as_deref().is_none_or(takes);
+        let rows = || rows.iter().filter(|r| takes(&r.model));
+        Group {
+            tokens: rows().map(|r| r.tokens).sum(),
+            cost_usd: Some(rows().filter_map(|r| r.cost_usd).sum()),
+            calls: rows().map(|r| r.calls).sum(),
+            active_days: (days * scale.max(0.06)) as i64,
+            feed: feed
+                .iter()
+                .filter(|item| match item {
+                    FeedItem::One(e) => among(e),
+                    FeedItem::Group { passes, .. } => passes.iter().all(among),
+                })
+                .cloned()
+                .collect(),
+        }
+    };
+    let (all, open, closed) = (group(None, 140.0), group(Some(Weights::Open), 96.0), group(Some(Weights::Closed), 131.0));
+    ModelsPage { range, rows, all, open, closed }
+}
+
+/// Open or closed by family, near enough for a fixture, with one family nobody
+/// can place.
+fn fixture_weights(model: &str) -> Option<Weights> {
+    match family_for(model) {
+        "Claude" | "GPT" | "Gemini" | "Grok" | "SWE" | "Meta" => Some(Weights::Closed),
+        "Qwen" => None,
+        _ => Some(Weights::Open),
+    }
 }
 
 /// Deterministic families, built from the same fixture models the Models page

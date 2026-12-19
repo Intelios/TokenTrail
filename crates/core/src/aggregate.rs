@@ -3876,6 +3876,26 @@ fn compute_daily_standings(store: &Store) -> DbResult<Standings> {
 }
 
 pub fn leaderboard_events(store: &Store, days: i64) -> DbResult<Vec<LeaderboardEvent>> {
+    let standings = daily_standings(store)?;
+    replay_leaderboard(store, days, &standings.names, &standings.days)
+}
+
+/// The leaderboard as if only the models `keep` takes had ever been used:
+/// their own ranks, Big 6 seats, debuts and passes.
+pub fn leaderboard_events_among(store: &Store, days: i64, keep: impl Fn(&str) -> bool) -> DbResult<Vec<LeaderboardEvent>> {
+    let standings = daily_standings(store)?;
+    let kept: Vec<bool> = standings.names.iter().map(|name| keep(name)).collect();
+    let mut among = DailyStandings::new();
+    for (date, models) in &standings.days {
+        let models: Vec<(usize, i64)> = models.iter().copied().filter(|(id, _)| kept[*id]).collect();
+        if !models.is_empty() {
+            among.insert(date.clone(), models);
+        }
+    }
+    replay_leaderboard(store, days, &standings.names, &among)
+}
+
+fn replay_leaderboard(store: &Store, days: i64, names: &[String], days_map: &DailyStandings) -> DbResult<Vec<LeaderboardEvent>> {
     let cutoff_ts = cutoff(days);
     let cutoff_date: String = store.read_conn().query_row(
         "SELECT date(?1/1000, 'unixepoch')",
@@ -3883,9 +3903,6 @@ pub fn leaderboard_events(store: &Store, days: i64) -> DbResult<Vec<LeaderboardE
         |r| r.get(0),
     )?;
     let is_all_time = days >= 3650 || days <= 0;
-
-    let standings = daily_standings(store)?;
-    let (names, days_map) = (&standings.names, &standings.days);
     let n_models = names.len();
 
     let mut cumulative: Vec<i64> = vec![0; n_models];

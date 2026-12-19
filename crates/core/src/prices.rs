@@ -106,6 +106,10 @@ pub fn current(fetched: Option<Prices>) -> Prices {
             for (name, listed) in &bundled.names {
                 fetched.names.entry(name.clone()).or_insert_with(|| listed.clone());
             }
+            // One stored before lists said whose weights are open has none.
+            for (name, open) in &bundled.weights {
+                fetched.weights.entry(name.clone()).or_insert(*open);
+            }
             fetched
         }
         fetched => {
@@ -173,6 +177,18 @@ mod tests {
         lines.sort();
         let agent = format!("user-agent: tokentrail/{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(lines, ["accept-encoding: gzip", "accept: application/json", "if-none-match: \"a\"", &agent]);
+    }
+
+    #[test]
+    fn a_list_stored_without_weights_gets_the_built_in_ones() {
+        let bundled = prices::bundled();
+        let mut stored = (*bundled).clone();
+        stored.captured += 1;
+        stored.weights.clear();
+        stored.weights.insert("glm-5-4".into(), true);
+        let list = current(Some(stored));
+        assert_eq!((list.open_weights("glm-5.3"), list.open_weights("claude-opus-5-5")), (Some(true), Some(false)));
+        assert_eq!(list.open_weights("glm-5.4"), Some(true), "what the newer one says stands");
     }
 
     #[test]

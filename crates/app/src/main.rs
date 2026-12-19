@@ -246,7 +246,11 @@ const SCENES: &[Scene] = &[
     }),
     ("models-open", |s| {
         models_scene(s, Measure::Tokens);
-        s.models.open.insert(s.models.page.as_ref().unwrap().feed[0].key());
+        s.models.open.insert(s.models.page.as_ref().unwrap().all.feed[0].key());
+    }),
+    ("models-open-weights", |s| {
+        models_scene(s, Measure::Tokens);
+        s.models.show = Some(tt_core::weights::Weights::Open);
     }),
     ("families", |s| {
         synced(s);
@@ -867,9 +871,55 @@ mod tests {
             s.models.page = Some(Arc::new(page));
             let mut rt = Runtime::new(s, view, (width, 820.0), Env { system_dark: true, scale: 1.0 });
             rt.frame(0.0);
-            let [x, _, w, _] = rect_of(&rt, "models/range/all");
-            assert!(x + w <= width - theme::GUTTER + 1.0, "{} at {width}", x + w);
+            for word in ["models/range/all", "models/measure/calls", "models/show/closed"] {
+                let [x, _, w, _] = rect_of(&rt, word);
+                assert!(x + w <= width - theme::GUTTER + 1.0, "{word}: {} at {width}", x + w);
+            }
         }
+    }
+
+    /// Open or closed narrows everything on the page from the snapshot it
+    /// already has, and all puts it back.
+    #[test]
+    fn the_weights_switch_narrows_the_whole_page() {
+        use tt_core::weights::Weights;
+        let mut rt = models_runtime();
+        let page = fixture::models(Range::All);
+        let says = |rt: &Runtime<State>, what: &str| rt.elements().iter().any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(what)));
+        let caption = |show: Option<Weights>, label: &str| {
+            format!("{} {label} · {} calls", page.rows_in(show).count(), format::grouped(page.group(show).calls))
+        };
+        assert!(says(&rt, &caption(None, "models")));
+        assert!(rt.find("share/claude-opus-5-5").is_some() && rt.find("share/kimi-k3").is_none());
+
+        click(&mut rt, "models/show/open");
+        settle(&mut rt);
+        assert_eq!(rt.state.models.show, Some(Weights::Open));
+        assert!(says(&rt, &caption(Some(Weights::Open), "open models")));
+        assert!(rt.find("share/claude-opus-5-5").is_none() && rt.find("models/row/claude-opus-5-5").is_none());
+        assert!(rt.find("share/deepseek-v4-pro").is_some() && rt.find("share/kimi-k3").is_some());
+        assert!(rt.find("models/row/qwen-4-coder").is_none(), "nobody knows, so it is in all only");
+        // The leaderboard is the open models' own.
+        assert!(rt.find("feed/2026-12-15/group/gpt-6.3-astra/line").is_none());
+        // Nothing polls here, so the count is landed by hand.
+        assert!(rt.state.counter.is_some(), "the figures count to their new values");
+        rt.update(|s, _| s.counter = None);
+        let figures = rt.state.figures();
+        assert_eq!(figures["stat/cost"], page.open.cost_usd.unwrap());
+        assert_eq!(figures["stat/avg"], (page.open.tokens / page.open.active_days) as f64);
+
+        rt.update(|s, _| s.models.search = rune::TextEdit::new("claude"));
+        settle(&mut rt);
+        assert!(says(&rt, "no open models match “claude”"));
+        click(&mut rt, "models/show/closed");
+        settle(&mut rt);
+        assert!(rt.find("models/row/claude-opus-5-5").is_some());
+
+        rt.update(|s, _| s.models.search = rune::TextEdit::default());
+        click(&mut rt, "models/show/all");
+        settle(&mut rt);
+        assert!(says(&rt, &caption(None, "models")));
+        assert!(rt.find("share/claude-opus-5-5").is_some() && rt.find("models/row/qwen-4-coder").is_some());
     }
 
     #[test]
@@ -1234,7 +1284,7 @@ mod tests {
     fn a_share_bar_gives_its_exact_figure_on_hover() {
         let mut rt = models_runtime();
         let page = fixture::models(Range::All);
-        let top = crate::pages::models::sorted(&page, Measure::Tokens);
+        let top = crate::pages::models::sorted(&page, Measure::Tokens, None);
         for i in [0usize, 5] {
             let model = top[i].model.clone();
             let (x, y) = rt.find(&format!("share/{model}")).expect("a top-six bar");

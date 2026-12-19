@@ -21,6 +21,7 @@ pub mod store;
 pub mod tt1_import;
 mod wackcode;
 pub mod wackchatter;
+pub mod weights;
 
 /// Model logos, from WackCore: whose a model is by its name, and the SVG.
 pub use wackcore_logos as logos;
