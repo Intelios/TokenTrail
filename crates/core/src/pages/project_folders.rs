@@ -12,9 +12,10 @@ use std::path::Path;
 
 use rusqlite::OptionalExtension;
 
-use crate::aggregate::{self, DbResult, NOT_HIDDEN, PROJECT, TOKENS};
+use crate::aggregate::{self, DbResult};
 use crate::pages::{project_names, ProjectPaint};
 use crate::project_id::{self, is_within};
+use crate::rollup::RollupCache;
 use crate::store::Store;
 
 /// How long a project that followed its folder is offered for a second look.
@@ -282,23 +283,28 @@ pub fn folders_page(store: &Store) -> DbResult<FoldersPage> {
         .filter_map(|l| Some((l.from_canonical?, l.to_canonical, l.ts)))
         .filter(|(from, to, _)| from != to)
         .collect();
+    let cache = RollupCache::get(store)?;
+    let mut raw_proj_agg: HashMap<(u16, u16), (i64, i64, i64)> = HashMap::new();
+    cache.window(store, None)?.for_each_visible(|r| {
+        if r.raw_project == 0 {
+            return;
+        }
+        let raw = cache.raw_projects[r.raw_project as usize].as_str();
+        if raw.is_empty() || raw == "unknown" {
+            return;
+        }
+        let e = raw_proj_agg.entry((r.raw_project, r.project)).or_insert((0, 0, r.max_ts));
+        e.0 += r.tokens();
+        e.1 += r.n as i64;
+        e.2 = e.2.max(r.max_ts);
+    });
     {
-        let conn = store.read_conn();
-        let sql = format!(
-            "SELECT u.project, {PROJECT}, SUM({TOKENS}), SUM(u.n), MAX(u.max_ts)
-             FROM {R} u LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE u.project IS NOT NULL AND u.project <> '' AND u.project <> 'unknown' AND {NOT_HIDDEN}
-             GROUP BY 1, 2",
-            R = aggregate::usage_rows(None)
-        );
-        let rows: Vec<(String, String, i64, i64, i64)> = conn
-            .prepare(&sql)?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<Result<_, _>>()?;
         // Two spellings of one folder (a `file://` one, say) are one row.
         let mut folders: BTreeMap<(String, String), Folder> = BTreeMap::new();
-        for (raw, project, tokens, calls, last) in rows {
-            let path = project_id::normalize_project_path(&raw);
+        for ((raw_id, proj_id), (tokens, calls, last)) in raw_proj_agg {
+            let raw = &cache.raw_projects[raw_id as usize];
+            let project = cache.projects[proj_id as usize].clone();
+            let path = project_id::normalize_project_path(raw);
             let f = folders.entry((path.clone(), project.clone())).or_insert_with(|| {
                 let exists = !project_id::is_folder(&path) || Path::new(&path).is_dir();
                 let parts = || project_id::parts(&path);
@@ -325,19 +331,20 @@ pub fn folders_page(store: &Store) -> DbResult<FoldersPage> {
             .filter(|p| project_id::is_folder(p) && !Path::new(p).is_dir())
             .map(String::from)
             .collect();
+        let conn = store.read_conn();
         page.apart = conn
-            .prepare("SELECT alias FROM project_alias WHERE alias = canonical")?
+            .prepare_cached("SELECT alias FROM project_alias WHERE alias = canonical")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         page.remotes = conn
-            .prepare("SELECT canonical, value FROM project_identity WHERE kind = 'remote' ORDER BY seen_ts")?
+            .prepare_cached("SELECT canonical, value FROM project_identity WHERE kind = 'remote' ORDER BY seen_ts")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         page.rules = conn
-            .prepare("SELECT prefix FROM project_ignore ORDER BY builtin, rowid DESC")?
+            .prepare_cached("SELECT prefix FROM project_ignore ORDER BY builtin, rowid DESC")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let mut kept = conn.prepare("SELECT 1 FROM suggestion_refused WHERE kind = 'moved' AND name = ?1 AND target = ?2")?;
+        let mut kept = conn.prepare_cached("SELECT 1 FROM suggestion_refused WHERE kind = 'moved' AND name = ?1 AND target = ?2")?;
         let since = aggregate::now_ms() - MOVED_FOR_MS;
         for (from, to, at) in moves.iter().filter(|m| m.2 >= since) {
             let here = page.folders.iter().any(|f| f.project == *to && is_within(&f.path, from));

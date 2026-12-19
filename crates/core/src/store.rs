@@ -62,32 +62,42 @@ pub struct WackContext {
 pub struct Store {
     writer: Mutex<Connection>,
     path: PathBuf,
-    readers: Mutex<Vec<Connection>>,
+    readers: Mutex<Vec<PooledConn>>,
     /// Bumped whenever ingest actually changes stored data. A sync compares it
     /// before and after its pass, so a pass that only re-read what was already
     /// stored (collectors overlap their windows on purpose) doesn't make every
     /// page re-run its queries.
     generation: AtomicU64,
+    /// `Connection::total_changes()` observed after the last write through this
+    /// store's writer connection, used by `cache_key()` for O(1) cache validation.
+    writer_changes: AtomicU64,
+    /// Bumped whenever a pooled reader observes a commit from another connection
+    /// (`PRAGMA data_version`) or a write performed directly through a `PooledRead`.
+    ext_epoch: AtomicU64,
     /// `aggregate::daily_standings`: every visible model's tokens per day, which
     /// the Big-6, leaderboard, podium, champion badges and family lists all read.
     pub standings: Memo,
+    /// `rollup::RollupCache`: compact in-memory projection of `usage_rollup`.
+    pub(crate) rollup: Memo,
     /// What every name costs. Swapped whole when a newer price list comes in
     /// (`take_prices`).
     pricing: RwLock<Arc<Pricing>>,
 }
 
-/// One cached value, recomputed when its key changes. The key must name
-/// everything the value depends on; see `aggregate::standings_key`.
+/// Version key for store-level memos (`standings`, `rollup`).
+pub type CacheKey = (u64, u64);
+
+/// One cached value, recomputed when its key changes.
 ///
 /// The lock is held while computing, so a page's parallel queries that all need
 /// the value wait for one computation instead of each running it.
 #[derive(Default)]
-pub struct Memo(Mutex<Option<(String, Arc<dyn Any + Send + Sync>)>>);
+pub struct Memo(Mutex<Option<(CacheKey, Arc<dyn Any + Send + Sync>)>>);
 
 impl Memo {
     pub fn get_or_compute<T, E>(
         &self,
-        key: String,
+        key: CacheKey,
         compute: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E>
     where
@@ -777,7 +787,7 @@ const BULK_CACHE_KIB: i64 = 32 * 1024;
 /// batch, never through the `Store` (whose writer is taken).
 pub struct Batch<'s> {
     store: &'s Store,
-    conn: MutexGuard<'s, Connection>,
+    conn: WriterGuard<'s>,
     ids: Interner,
     pricing: Arc<Pricing>,
     pending: Vec<UsageEvent>,
@@ -854,6 +864,7 @@ impl<'s> Batch<'s> {
         self.changed += n + side;
         if !self.bulk {
             self.conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
+            self.store.writer_changes.store(self.conn.total_changes(), Ordering::Release);
             self.bump();
         }
         Ok(())
@@ -890,6 +901,7 @@ impl<'s> Batch<'s> {
             rebuild_rollup(&self.conn)?;
         }
         self.conn.execute_batch("COMMIT")?;
+        self.store.writer_changes.store(self.conn.total_changes(), Ordering::Release);
         self.bump();
         Ok(())
     }
@@ -1140,12 +1152,16 @@ impl Store {
         if path != Path::new(":memory:") {
             migrate::compact(&conn);
         }
+        let initial_changes = conn.total_changes();
         Ok(Self {
             writer: Mutex::new(conn),
             path: path.to_path_buf(),
             readers: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
+            writer_changes: AtomicU64::new(initial_changes),
+            ext_epoch: AtomicU64::new(0),
             standings: Memo::default(),
+            rollup: Memo::default(),
             pricing: RwLock::new(Arc::new(pricing)),
         })
     }
@@ -1251,8 +1267,45 @@ impl Store {
     /// The single write connection, for ingest state and all mutations. Poison
     /// is recovered from rather than propagated: a panicking thread must not
     /// turn the app's storage into a brick.
-    fn writer(&self) -> MutexGuard<'_, Connection> {
-        self.writer.lock().unwrap_or_else(|p| p.into_inner())
+    fn writer(&self) -> WriterGuard<'_> {
+        WriterGuard {
+            conn: self.writer.lock().unwrap_or_else(|p| p.into_inner()),
+            writer_changes: &self.writer_changes,
+        }
+    }
+
+    /// Cheap version token for cached in-memory projections (`RollupCache`,
+    /// `Standings`). Changes whenever any write lands through this store or
+    /// through another SQLite connection on the same file.
+    pub(crate) fn cache_key(&self) -> rusqlite::Result<CacheKey> {
+        let wc = self.writer_changes.load(Ordering::Acquire);
+        if self.path == Path::new(":memory:") {
+            return Ok((wc, self.ext_epoch.load(Ordering::Acquire)));
+        }
+        let mut pool = self.readers.lock().unwrap_or_else(|p| p.into_inner());
+        if pool.is_empty() {
+            drop(pool);
+            let pc = open_reader(&self.path)?;
+            let mut pool = self.readers.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < MAX_POOLED_READERS {
+                pool.push(pc);
+            }
+            return Ok((
+                self.writer_changes.load(Ordering::Acquire),
+                self.ext_epoch.load(Ordering::Acquire),
+            ));
+        }
+        let pc = pool.last_mut().expect("non-empty");
+        let dv: i64 = pc.conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        if dv != pc.data_version {
+            pc.data_version = dv;
+            self.ext_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(pool);
+        Ok((
+            self.writer_changes.load(Ordering::Acquire),
+            self.ext_epoch.load(Ordering::Acquire),
+        ))
     }
 
     /// A connection to run read-only queries against: a pooled reader when the
@@ -1264,15 +1317,25 @@ impl Store {
         }
         let pooled = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         match pooled {
-            Some(conn) => ReadConn::Pooled(PooledRead {
-                conn: Some(conn),
-                pool: &self.readers,
-            }),
-            None => match open_reader(&self.path) {
-                Ok(conn) => ReadConn::Pooled(PooledRead {
-                    conn: Some(conn),
+            Some(pc) => {
+                let initial_changes = pc.conn.total_changes();
+                ReadConn::Pooled(PooledRead {
+                    conn: Some(pc),
                     pool: &self.readers,
-                }),
+                    ext_epoch: &self.ext_epoch,
+                    initial_changes,
+                })
+            }
+            None => match open_reader(&self.path) {
+                Ok(pc) => {
+                    let initial_changes = pc.conn.total_changes();
+                    ReadConn::Pooled(PooledRead {
+                        conn: Some(pc),
+                        pool: &self.readers,
+                        ext_epoch: &self.ext_epoch,
+                        initial_changes,
+                    })
+                }
                 // Unreachable in practice (Store::open created the file), but a
                 // query should degrade to the writer rather than fail outright.
                 Err(_) => ReadConn::Writer(self.writer()),
@@ -2726,18 +2789,49 @@ fn normalize_hex(color: &str) -> Option<String> {
 #[cfg(test)]
 pub use crate::project_id::resolve_project_root;
 
+struct PooledConn {
+    conn: Connection,
+    data_version: i64,
+}
+
+/// Guard over the single write connection; publishes `total_changes()` on drop
+/// so `Store::cache_key()` detects any mutation without querying SQLite.
+pub struct WriterGuard<'a> {
+    conn: MutexGuard<'a, Connection>,
+    writer_changes: &'a AtomicU64,
+}
+
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        self.writer_changes.store(self.conn.total_changes(), Ordering::Release);
+    }
+}
+
+impl std::ops::Deref for WriterGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 /// A checked-out read connection, returned to the pool on drop.
 pub struct PooledRead<'a> {
-    conn: Option<Connection>,
-    pool: &'a Mutex<Vec<Connection>>,
+    conn: Option<PooledConn>,
+    pool: &'a Mutex<Vec<PooledConn>>,
+    ext_epoch: &'a AtomicU64,
+    initial_changes: u64,
 }
 
 impl Drop for PooledRead<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
+        if let Some(pc) = self.conn.take() {
+            if pc.conn.total_changes() != self.initial_changes {
+                self.ext_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
             if pool.len() < MAX_POOLED_READERS {
-                pool.push(conn);
+                pool.push(pc);
             }
         }
     }
@@ -2747,7 +2841,7 @@ impl std::ops::Deref for PooledRead<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        self.conn.as_ref().expect("connection present until drop")
+        &self.conn.as_ref().expect("connection present until drop").conn
     }
 }
 
@@ -2757,7 +2851,7 @@ pub enum ReadConn<'a> {
     Pooled(PooledRead<'a>),
     /// The writer connection itself: in-memory stores have no second
     /// connection to hand out, and a failed reader open degrades to this.
-    Writer(MutexGuard<'a, Connection>),
+    Writer(WriterGuard<'a>),
 }
 
 impl std::ops::Deref for ReadConn<'_> {
@@ -3025,12 +3119,13 @@ fn migrate_model_alias_segments(conn: &Connection) -> rusqlite::Result<()> {
 /// connection cannot create a WAL's shared-memory index, and the `immutable=1`
 /// fallback `open_readonly` uses for harness files would ignore the WAL and
 /// read stale data.
-fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+fn open_reader(path: &Path) -> rusqlite::Result<PooledConn> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     tune(&conn)?;
-    Ok(conn)
+    let data_version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    Ok(PooledConn { conn, data_version })
 }
 
 /// Open a harness-owned SQLite database strictly read-only.

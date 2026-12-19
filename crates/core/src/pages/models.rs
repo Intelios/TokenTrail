@@ -9,10 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::aggregate::{self, DbResult};
-use crate::families;
 use crate::logos::{self, Brand};
 use crate::pages::overview::Range;
-use crate::pages::{days_between, utc_date};
+use crate::rollup::{add_cost, RollupCache};
 use crate::store::Store;
 use crate::weights::{Answers, Weights};
 
@@ -129,55 +128,108 @@ impl FeedItem {
 
 pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
     let days = range.days();
-    let stats = aggregate::model_stats(store, days)?;
-    let mut harnesses: HashMap<String, Vec<(String, i64)>> = HashMap::new();
-    for (model, source, tokens) in aggregate::model_harnesses(store, days)? {
-        if tokens > 0 {
-            harnesses.entry(model).or_default().push((source, tokens));
-        }
-    }
-
-    // The daily trend: the last slot is today, the first 89 days back.
-    let today = utc_date(aggregate::now_ms());
-    let mut trends: HashMap<String, [i64; TREND_DAYS]> = HashMap::new();
-    for row in aggregate::daily_by_model(store, TREND_DAYS as i64 + 1)? {
-        let Some(back) = days_between(&row.date, &today) else { continue };
-        if !(0..TREND_DAYS as i64).contains(&back) {
-            continue;
-        }
-        trends.entry(row.model).or_insert([0; TREND_DAYS])[TREND_DAYS - 1 - back as usize] += row.tokens;
-    }
-
+    let cache = RollupCache::get(store)?;
     let (pricing, aliases) = (store.pricing(), store.get_model_aliases()?);
     let answers = Answers::new(pricing.list(), &aliases);
-    let rows: Vec<ModelRow> = stats
+
+    let now = aggregate::now_ms();
+    let today_day = now.div_euclid(86_400_000) as i32;
+    let since = aggregate::cutoff(days);
+    let trend_since = aggregate::cutoff(TREND_DAYS as i64 + 1);
+
+    // Pre-resolve weights once per display model index.
+    let model_weights: Vec<Option<Weights>> = cache.models.iter().map(|m| answers.of(m)).collect();
+
+    #[derive(Default)]
+    struct ModelAgg {
+        tokens: i64,
+        calls: i64,
+        cost: Option<f64>,
+        days: HashSet<i32>,
+        harnesses: HashMap<u16, i64>,
+    }
+    let mut acc: Vec<ModelAgg> = (0..cache.models.len()).map(|_| ModelAgg::default()).collect();
+    let mut all_days: HashSet<i32> = HashSet::new();
+    let mut open_days: HashSet<i32> = HashSet::new();
+    let mut closed_days: HashSet<i32> = HashSet::new();
+    let mut trends: HashMap<u16, [i64; TREND_DAYS]> = HashMap::new();
+
+    // If the range already covers the 90-day trend window (e.g. 90d, 1y, All),
+    // compute trends in the same single pass.
+    let covers_trend = since <= trend_since;
+    cache.window(store, Some(since))?.for_each_visible(|r| {
+        let tok = r.tokens();
+        let m = &mut acc[r.model as usize];
+        m.tokens += tok;
+        m.calls += r.n as i64;
+        add_cost(&mut m.cost, r);
+        m.days.insert(r.day);
+        *m.harnesses.entry(r.source).or_insert(0) += tok;
+
+        all_days.insert(r.day);
+        match model_weights[r.model as usize] {
+            Some(Weights::Open) => {
+                open_days.insert(r.day);
+            }
+            Some(Weights::Closed) => {
+                closed_days.insert(r.day);
+            }
+            None => {}
+        }
+
+        if covers_trend && r.min_ts >= trend_since {
+            let back = today_day - r.day;
+            if (0..TREND_DAYS as i32).contains(&back) {
+                trends.entry(r.model).or_insert([0; TREND_DAYS])[TREND_DAYS - 1 - back as usize] += tok;
+            }
+        }
+    });
+
+    if !covers_trend {
+        cache.window(store, Some(trend_since))?.for_each_visible(|r| {
+            let back = today_day - r.day;
+            if (0..TREND_DAYS as i32).contains(&back) {
+                trends.entry(r.model).or_insert([0; TREND_DAYS])[TREND_DAYS - 1 - back as usize] += r.tokens();
+            }
+        });
+    }
+
+    let mut rows: Vec<ModelRow> = acc
         .into_iter()
-        .map(|s| ModelRow {
-            family: families::family_for(&s.model),
-            logo: logos::for_model(&s.model),
-            weights: answers.of(&s.model),
-            harnesses: harnesses.remove(&s.model).unwrap_or_default(),
-            trend: trends.remove(&s.model).unwrap_or([0; TREND_DAYS]),
-            model: s.model,
-            tokens: s.tokens,
-            calls: s.events,
-            cost_usd: s.cost_usd,
-            active_days: s.active_days,
+        .enumerate()
+        .filter(|(_, m)| m.calls > 0)
+        .map(|(i, m)| {
+            let mut harnesses: Vec<(String, i64)> = m
+                .harnesses
+                .into_iter()
+                .filter(|&(_, tok)| tok > 0)
+                .map(|(src, tok)| (cache.sources[src as usize].clone(), tok))
+                .collect();
+            harnesses.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let model = cache.models[i].clone();
+            ModelRow {
+                family: cache.model_families[i],
+                logo: logos::for_model(&model),
+                weights: model_weights[i],
+                harnesses,
+                trend: trends.remove(&(i as u16)).unwrap_or([0; TREND_DAYS]),
+                model,
+                tokens: m.tokens,
+                calls: m.calls,
+                cost_usd: m.cost,
+                active_days: m.days.len() as i64,
+            }
         })
         .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.tokens));
 
-    // Models share days, so a group's are counted from the days themselves.
-    let used = aggregate::daily_by_model(store, days)?;
-    let placed: HashMap<&str, Option<Weights>> = rows.iter().map(|r| (r.model.as_str(), r.weights)).collect();
-    let group = |weights: Option<Weights>| -> DbResult<Group> {
+    let group = |weights: Option<Weights>, active: i64| -> DbResult<Group> {
         let takes = |of: Option<Weights>| weights.is_none() || of == weights;
         let events = match weights {
             None => aggregate::leaderboard_events(store, days)?,
             Some(_) => aggregate::leaderboard_events_among(store, days, |model| takes(answers.of(model)))?,
         };
-        let dates: HashSet<&str> =
-            used.iter().filter(|d| takes(placed.get(d.model.as_str()).copied().flatten())).map(|d| d.date.as_str()).collect();
-        let mut group = Group { active_days: dates.len() as i64, feed: feed(events), ..Group::default() };
+        let mut group = Group { active_days: active, feed: feed(events), ..Group::default() };
         for r in rows.iter().filter(|r| takes(r.weights)) {
             group.tokens += r.tokens;
             group.calls += r.calls;
@@ -187,7 +239,11 @@ pub fn models_page(store: &Store, range: Range) -> DbResult<ModelsPage> {
         }
         Ok(group)
     };
-    let (all, open, closed) = (group(None)?, group(Some(Weights::Open))?, group(Some(Weights::Closed))?);
+    let (all, open, closed) = (
+        group(None, all_days.len() as i64)?,
+        group(Some(Weights::Open), open_days.len() as i64)?,
+        group(Some(Weights::Closed), closed_days.len() as i64)?,
+    );
     Ok(ModelsPage { range, rows, all, open, closed })
 }
 

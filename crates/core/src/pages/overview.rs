@@ -1,12 +1,14 @@
 //! The overview: a range's headline numbers, daily tokens per harness, the top
 //! models, harness shares and when in the week the work happens.
 
+use std::collections::HashMap;
+
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
-use crate::aggregate::{self, cutoff, usage_rows, DbResult, NOT_HIDDEN, TOKENS};
-use crate::families;
-use crate::pages::{Column, fold_quiet, next_date, utc_date};
+use crate::aggregate::{self, cutoff, DbResult};
+use crate::pages::{Column, fold_quiet};
+use crate::rollup::{add_cost, format_day, RollupCache};
 use crate::store::Store;
 
 /// The overview's time windows. All time is the default: it is the view the
@@ -112,118 +114,118 @@ pub struct Busiest {
 }
 
 pub fn overview_page(store: &Store, range: Range) -> DbResult<OverviewPage> {
-    // Before `read_conn`: an in-memory store's only connection is the writer.
-    let current_streak = aggregate::overview(store)?.current_streak;
+    let cache = RollupCache::get(store)?;
+    let current_streak = aggregate::current_streak(store)?;
     let since = cutoff(range.days());
-    let conn = store.read_conn();
+    let win = cache.window(store, Some(since))?;
 
-    // Per harness, which also gives the range's totals.
-    let mut sources = Vec::new();
-    let (mut total, mut requests, mut cost, mut input, mut cache_read) = (0i64, 0i64, None, 0i64, 0i64);
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT source, COALESCE(SUM({TOKENS}),0), SUM(u.n), SUM(cost_usd),
-                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0)
-             FROM {R} u WHERE {NOT_HIDDEN} GROUP BY source ORDER BY 2 DESC, source",
-            R = usage_rows(Some("?1"))
-        ))?;
-        let rows = stmt.query_map([since], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<f64>>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (source, tokens, n, c, inp, cr) = row?;
-            total += tokens;
-            requests += n;
-            input += inp;
-            cache_read += cr;
-            if let Some(c) = c {
-                cost = Some(cost.unwrap_or(0.0) + c);
-            }
-            sources.push(SourceShare { source, tokens, share: 0.0 });
+    let mut total = 0i64;
+    let mut requests = 0i64;
+    let mut cost: Option<f64> = None;
+    let mut input = 0i64;
+    let mut cache_read = 0i64;
+    let mut src_tokens = vec![0i64; cache.sources.len()];
+    let mut src_seen = vec![false; cache.sources.len()];
+    let mut model_tokens = vec![0i64; cache.models.len()];
+    let mut model_seen = vec![false; cache.models.len()];
+    let mut day_src: HashMap<(i32, u16), i64> = HashMap::new();
+    let mut min_day: Option<i32> = None;
+    let mut by_hour: HashMap<i64, i64> = HashMap::new();
+
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        total += tok;
+        requests += r.n as i64;
+        input += r.input;
+        cache_read += r.cache_read;
+        add_cost(&mut cost, r);
+
+        let si = r.source as usize;
+        src_tokens[si] += tok;
+        src_seen[si] = true;
+
+        let mi = r.model as usize;
+        model_tokens[mi] += tok;
+        model_seen[mi] = true;
+
+        *day_src.entry((r.day, r.source)).or_insert(0) += tok;
+        min_day = Some(min_day.map_or(r.day, |m| m.min(r.day)));
+
+        if r.min_ts >= 0 {
+            *by_hour.entry(r.hour).or_insert(0) += tok;
         }
-    }
-    for s in &mut sources {
-        s.share = share(s.tokens, total);
-    }
+    });
+
+    // Per harness, most tokens first (ties by name).
+    let mut src_order: Vec<usize> = (0..cache.sources.len()).filter(|&i| src_seen[i]).collect();
+    src_order.sort_by(|&a, &b| {
+        src_tokens[b]
+            .cmp(&src_tokens[a])
+            .then_with(|| cache.sources[a].cmp(&cache.sources[b]))
+    });
+    let mut src_col = vec![usize::MAX; cache.sources.len()];
+    let sources: Vec<SourceShare> = src_order
+        .iter()
+        .enumerate()
+        .map(|(col, &si)| {
+            src_col[si] = col;
+            SourceShare {
+                source: cache.sources[si].clone(),
+                tokens: src_tokens[si],
+                share: share(src_tokens[si], total),
+            }
+        })
+        .collect();
 
     // Daily tokens per harness, laid on a gap-free run of days.
-    let mut days: Vec<DayPoint> = Vec::new();
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(ts/1000,'unixepoch') AS d, source, COALESCE(SUM({TOKENS}),0)
-             FROM {R} u WHERE {NOT_HIDDEN} GROUP BY d, source ORDER BY d",
-            R = usage_rows(Some("?1"))
-        ))?;
-        let rows = stmt
-            .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let today = utc_date(aggregate::now_ms());
-        let first = if range == Range::All {
-            rows.first().map(|r| r.0.clone()).unwrap_or_else(|| today.clone())
-        } else {
-            utc_date(since)
-        };
-        let mut date = first;
-        loop {
-            days.push(DayPoint { date: date.clone(), total: 0, by_source: vec![0; sources.len()] });
-            if date >= today {
-                break;
+    let today_day = aggregate::now_ms().div_euclid(86_400_000) as i32;
+    let first_day = if range == Range::All {
+        min_day.unwrap_or(today_day)
+    } else {
+        since.div_euclid(86_400_000) as i32
+    };
+    let last_day = first_day.max(today_day);
+    let n_days = (last_day - first_day + 1) as usize;
+    let mut days: Vec<DayPoint> = (0..n_days)
+        .map(|i| DayPoint {
+            date: format_day(first_day + i as i32),
+            total: 0,
+            by_source: vec![0; sources.len()],
+        })
+        .collect();
+    for ((day, src), tok) in day_src {
+        if day >= first_day && day <= last_day {
+            let col = src_col[src as usize];
+            if col != usize::MAX {
+                let d = &mut days[(day - first_day) as usize];
+                d.by_source[col] += tok;
+                d.total += tok;
             }
-            date = next_date(&date);
-        }
-        let index: std::collections::HashMap<&str, usize> =
-            days.iter().enumerate().map(|(i, d)| (d.date.as_str(), i)).collect();
-        let col: std::collections::HashMap<&str, usize> =
-            sources.iter().enumerate().map(|(i, s)| (s.source.as_str(), i)).collect();
-        let mut cells = Vec::new();
-        for (d, source, tokens) in &rows {
-            if let (Some(&i), Some(&j)) = (index.get(d.as_str()), col.get(source.as_str())) {
-                cells.push((i, j, *tokens));
-            }
-        }
-        for (i, j, tokens) in cells {
-            days[i].by_source[j] += tokens;
-            days[i].total += tokens;
         }
     }
 
     // Local weekday × hour, one rollup hour bucket at a time so daylight
     // saving lands every bucket on its own wall-clock hour.
     let mut work = [[0i64; 24]; 7];
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.ts / 3600000 AS h, COALESCE(SUM({TOKENS}),0)
-             FROM {R} u WHERE {NOT_HIDDEN} AND u.ts >= 0 GROUP BY h",
-            R = usage_rows(Some("?1"))
-        ))?;
-        let tz = TimeZone::system();
-        let rows = stmt.query_map([since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-        for row in rows {
-            let (hour, tokens) = row?;
-            if let Ok(t) = Timestamp::from_millisecond(hour * 3_600_000) {
-                let local = t.to_zoned(tz.clone());
-                let wd = local.weekday().to_monday_zero_offset() as usize;
-                work[wd][local.hour() as usize] += tokens;
-            }
+    let tz = TimeZone::system();
+    for (hour, tokens) in by_hour {
+        if let Ok(t) = Timestamp::from_millisecond(hour * 3_600_000) {
+            let local = t.to_zoned(tz.clone());
+            let wd = local.weekday().to_monday_zero_offset() as usize;
+            work[wd][local.hour() as usize] += tokens;
         }
     }
-    drop(conn);
 
-    let top_models = aggregate::by_model(store, range.days())?
+    let mut model_order: Vec<usize> = (0..cache.models.len()).filter(|&i| model_seen[i]).collect();
+    model_order.sort_by_key(|&i| std::cmp::Reverse(model_tokens[i]));
+    let top_models = model_order
         .into_iter()
         .take(5)
-        .map(|m| ModelShare {
-            family: families::family_for(&m.model),
-            share: share(m.tokens, total),
-            model: m.model,
-            tokens: m.tokens,
+        .map(|i| ModelShare {
+            family: cache.model_families[i],
+            share: share(model_tokens[i], total),
+            model: cache.models[i].clone(),
+            tokens: model_tokens[i],
         })
         .collect();
 

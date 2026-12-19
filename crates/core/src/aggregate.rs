@@ -7,6 +7,7 @@ use time::macros::format_description;
 
 use crate::families;
 use crate::project_id::{folder_name, folder_parent, is_folder, is_within};
+use crate::rollup::{self, add_cost, format_day, parse_day, ts_to_day, RollupCache};
 use crate::store::Store;
 use crate::wackcode::{PURPOSE_KEY as WC_KEY, WORK_PURPOSE as WC_WORK};
 
@@ -384,11 +385,13 @@ pub(crate) const NOT_HIDDEN: &str = "(COALESCE(u.model, 'unknown') NOT IN (SELEC
 /// with it, it walks `idx_event_model` for just those names. It tests the
 /// dictionary id, never `u.model`: a string test on the `usage_event` view
 /// cannot use the index (`schema.rs`).
+#[allow(dead_code)]
 const MODEL_IS_1: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?1
     AND (u.model_ref IN (SELECT id FROM dict_model WHERE text IN
              (SELECT ?1 UNION SELECT alias FROM model_alias WHERE canonical = ?1))
          OR u.model_ref = 0)";
 /// `MODEL_IS_1` for queries that bind the model as `?2`.
+#[cfg_attr(not(test), allow(dead_code))]
 const MODEL_IS_2: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?2
     AND (u.model_ref IN (SELECT id FROM dict_model WHERE text IN
              (SELECT ?2 UNION SELECT alias FROM model_alias WHERE canonical = ?2))
@@ -396,13 +399,16 @@ const MODEL_IS_2: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?2
 
 /// `MODEL_IS_1`'s exact test alone, for queries over `usage_rows_where(..,
 /// &model_rows(1))`, which does the narrowing inside.
+#[allow(dead_code)]
 const SHOWS_AS_1: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?1";
 /// `SHOWS_AS_1` for queries that bind the model as `?2`.
+#[cfg_attr(not(test), allow(dead_code))]
 const SHOWS_AS_2: &str = "COALESCE(a.canonical, u.model, 'unknown') = ?2";
 
 /// `MODEL_IS_n`'s narrowing as a `usage_rows_where` predicate over the row
 /// alias it is given: rows whose raw name is model `?param` or an alias with a
 /// segment shown as it, plus NULL models (shown as 'unknown').
+#[cfg_attr(not(test), allow(dead_code))]
 fn model_rows(param: u8) -> impl Fn(&str) -> String {
     move |row| {
         format!(
@@ -426,6 +432,7 @@ pub(crate) const PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown')";
 /// every event. Only a narrowing: the exact `PROJECT = ?n` test stays beside it.
 /// NULL projects show as 'unknown', so they can never match a named project.
 /// `row` is the alias of the table it filters (`u` or a `usage_rows_where` row).
+#[cfg_attr(not(test), allow(dead_code))]
 fn project_rows(row: &str, param: u8) -> String {
     format!(
         "{row}.project_ref IN (SELECT id FROM dict_folder WHERE text IN
@@ -437,6 +444,7 @@ fn project_rows(row: &str, param: u8) -> String {
 /// literal folder 'unknown', or a folder that counts as unknown (an ignored
 /// one, `project_ignore`). Its exact test is [`UNKNOWN_PROJECT`], beside it.
 /// `row` is `u` or a `usage_rows_where` row.
+#[cfg_attr(not(test), allow(dead_code))]
 fn unknown_project_rows(row: &str) -> String {
     format!(
         "({row}.project_ref = 0 OR {row}.project_ref IN (SELECT id FROM dict_folder WHERE text IN
@@ -445,6 +453,7 @@ fn unknown_project_rows(row: &str) -> String {
 }
 
 /// The exact test for the 'unknown' project; needs the `project_alias pj` join.
+#[cfg_attr(not(test), allow(dead_code))]
 const UNKNOWN_PROJECT: &str = "COALESCE(pj.canonical, u.project, 'unknown') = 'unknown'";
 
 /// Columns of a `usage_rows` row: an event's own, plus `n` (events it stands
@@ -498,6 +507,7 @@ const STRADDLES: &str = "r.model_ref <> 0
 ///
 /// Only for queries that need no other column: anything about purpose, mode,
 /// outcome, timing, provider or one event at a time stays on `usage_event`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn usage_rows(since: Option<&str>) -> String {
     usage_rows_where(since, &|_| "1".to_string())
 }
@@ -507,6 +517,7 @@ pub(crate) fn usage_rows(since: Option<&str>) -> String {
 /// and is applied inside every branch so each reads only the rows that can
 /// match (`model_rows`, `family_rows`, `project_rows`). Like `MODEL_IS_n`'s
 /// `IN`, it only narrows; the exact display-name test stays in the outer query.
+#[cfg_attr(not(test), allow(dead_code))]
 fn usage_rows_where(since: Option<&str>, narrow: &dyn Fn(&str) -> String) -> String {
     let (r, e) = (narrow("r"), narrow("e"));
     let (hours, events) = match since {
@@ -529,20 +540,6 @@ fn usage_rows_where(since: Option<&str>, narrow: &dyn Fn(&str) -> String) -> Str
            AND e.estimated = r.estimated AND e.is_subagent = r.is_subagent
            AND (e.cost_usd IS NOT NULL) = r.priced
           WHERE {hours} AND {r} AND {STRADDLES})"
-    )
-}
-
-/// Every visible token since `since`: the denominator of a detail page's share.
-fn window_tokens(conn: &rusqlite::Connection, since: i64) -> DbResult<i64> {
-    conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM({T}),0) FROM {R} u WHERE {H}",
-            T = TOKENS,
-            H = NOT_HIDDEN,
-            R = usage_rows(Some("?1"))
-        ),
-        [since],
-        |r| r.get(0),
     )
 }
 
@@ -995,102 +992,94 @@ pub struct LeaderboardEvent {
 
 pub type DbResult<T> = Result<T, rusqlite::Error>;
 
-pub fn overview(store: &Store) -> DbResult<Overview> {
-    // Before `read_conn`: an in-memory store's only connection is the writer,
-    // and taking it twice on one thread would deadlock.
+/// Current active-day streak across all visible usage, from the memoised standings.
+pub(crate) fn current_streak(store: &Store) -> DbResult<i64> {
     let standings = daily_standings(store)?;
-    let conn = store.read_conn();
-    struct Totals {
-        total: i64,
-        input: i64,
-        output: i64,
-        cr: i64,
-        cw: i64,
-        events: i64,
-        cost: Option<f64>,
-        first_ts: Option<i64>,
-        last_ts: Option<i64>,
-    }
-    let mut t = Totals {
-        total: 0,
-        input: 0,
-        output: 0,
-        cr: 0,
-        cw: 0,
-        events: 0,
-        cost: None,
-        first_ts: None,
-        last_ts: None,
-    };
+    let dates: Vec<String> = standings.days.keys().cloned().collect();
+    Ok(streaks(&dates).0)
+}
 
-    // One pass: the grand totals are the per-source rows added up (SUM skips
-    // NULL costs, so the total is NULL only when every source's is).
-    let source_sql = format!(
-        "SELECT source, COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT session_id), SUM(cost_usd),
-                COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-                COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-                MIN(u.min_ts), MAX(u.max_ts)
-         FROM {R} u WHERE {H} GROUP BY source ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(None)
-    );
-    let mut stmt = conn.prepare(&source_sql)?;
-    let by_source = stmt
-        .query_map([], |r| {
-            let row = SourceTotals {
-                source: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: r.get(4)?,
-            };
-            let (first, last): (Option<i64>, Option<i64>) = (r.get(9)?, r.get(10)?);
-            t.total += row.tokens;
-            t.events += row.events;
-            t.input += r.get::<_, i64>(5)?;
-            t.output += r.get::<_, i64>(6)?;
-            t.cr += r.get::<_, i64>(7)?;
-            t.cw += r.get::<_, i64>(8)?;
-            if let Some(cost) = row.cost_usd {
-                t.cost = Some(t.cost.unwrap_or(0.0) + cost);
-            }
-            t.first_ts = t.first_ts.into_iter().chain(first).min();
-            t.last_ts = t.last_ts.into_iter().chain(last).max();
-            Ok(row)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+pub fn overview(store: &Store) -> DbResult<Overview> {
+    let cache = RollupCache::get(store)?;
+    let standings = daily_standings(store)?;
+    let win = cache.window(store, None)?;
+
+    #[derive(Default)]
+    struct SrcAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+    }
+    let mut by_src: Vec<SrcAgg> = (0..cache.sources.len()).map(|_| SrcAgg::default()).collect();
+    let (mut total, mut input, mut output, mut cr, mut cw, mut events) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut cost: Option<f64> = None;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        let n = r.n as i64;
+        total += tok;
+        input += r.input;
+        output += r.output;
+        cr += r.cache_read;
+        cw += r.cache_write;
+        events += n;
+        add_cost(&mut cost, r);
+        first_ts = Some(first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        last_ts = Some(last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        let s = &mut by_src[r.source as usize];
+        s.tokens += tok;
+        s.events += n;
+        if r.session_ref != 0 {
+            s.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut s.cost, r);
+    });
+
+    let mut by_source: Vec<SourceTotals> = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.events > 0)
+        .map(|(i, s)| SourceTotals {
+            source: cache.sources[i].clone(),
+            tokens: s.tokens,
+            events: s.events,
+            sessions: s.sessions.len() as i64,
+            cost_usd: s.cost,
+        })
+        .collect();
+    by_source.sort_by_key(|s| Reverse(s.tokens));
 
     // Active days are exactly the memoised standings' days.
-    let mut dates: Vec<String> = standings.days.keys().cloned().collect();
-
+    let dates: Vec<String> = standings.days.keys().cloned().collect();
     let (current, longest) = streaks(&dates);
     let active_days = dates.len() as i64;
     let months_tracked = dates
         .iter()
         .map(|d| &d[..7])
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .len() as i64;
-    dates.clear();
     let avg_monthly_tokens = if months_tracked > 0 {
-        t.total as f64 / months_tracked as f64
+        total as f64 / months_tracked as f64
     } else {
         0.0
     };
 
     Ok(Overview {
-        total_tokens: t.total,
-        input_tokens: t.input,
-        output_tokens: t.output,
-        cache_read_tokens: t.cr,
-        cache_write_tokens: t.cw,
-        events: t.events,
+        total_tokens: total,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cr,
+        cache_write_tokens: cw,
+        events,
         active_days,
         avg_monthly_tokens,
         months_tracked,
-        cost_usd: t.cost,
-        first_ts: t.first_ts,
-        last_ts: t.last_ts,
+        cost_usd: cost,
+        first_ts,
+        last_ts,
         current_streak: current,
         longest_streak: longest,
         by_source,
@@ -1099,130 +1088,177 @@ pub fn overview(store: &Store) -> DbResult<Overview> {
 
 /// Count of distinct UTC dates with at least one non-hidden event in the window.
 pub fn active_days_for_range(store: &Store, days: i64) -> DbResult<i64> {
-    let sql = format!(
-        "SELECT COUNT(DISTINCT date(ts/1000, 'unixepoch'))
-         FROM {R} u WHERE {H}",
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    store.read_conn().query_row(&sql, [cutoff(days)], |r| r.get(0))
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut seen: HashSet<i32> = HashSet::new();
+    win.for_each_visible(|r| {
+        seen.insert(r.day);
+    });
+    Ok(seen.len() as i64)
 }
 
 pub fn daily(store: &Store, days: i64) -> DbResult<Vec<DailyRow>> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, source, COALESCE(SUM({T}),0), SUM(cost_usd)
-         FROM {R} u WHERE {H} GROUP BY d, source ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<DailyRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(DailyRow { date: r.get(0)?, source: r.get(1)?, tokens: r.get(2)?, cost_usd: r.get(3)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: BTreeMap<(i32, u16), (i64, Option<f64>)> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.day, r.source)).or_insert((0, None));
+        e.0 += r.tokens();
+        add_cost(&mut e.1, r);
+    });
+    let mut out = Vec::with_capacity(agg.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for ((day, src), (tokens, cost_usd)) in agg {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(DailyRow { date, source: cache.sources[src as usize].clone(), tokens, cost_usd });
+    }
+    Ok(out)
 }
 
 pub fn daily_by_model(store: &Store, days: i64) -> DbResult<Vec<DailyModelRow>> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM({T}),0)
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1, 2 ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<DailyModelRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(DailyModelRow { date: r.get(0)?, model: r.get(1)?, tokens: r.get(2)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: BTreeMap<(i32, u16), i64> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        *agg.entry((r.day, r.model)).or_insert(0) += r.tokens();
+    });
+    let mut out = Vec::with_capacity(agg.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for ((day, mid), tokens) in agg {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(DailyModelRow { date, model: cache.models[mid as usize].clone(), tokens });
+    }
+    Ok(out)
 }
 
 pub fn daily_cache(store: &Store, days: i64) -> DbResult<Vec<DailyCacheRow>> {
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT date(ts/1000,'unixepoch') AS d,
-                COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-                COALESCE(SUM(cache_read_tokens),0)
-         FROM {R} u WHERE {H} GROUP BY d ORDER BY d",
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    ))?;
-    let rows: Vec<DailyCacheRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(DailyCacheRow { date: r.get(0)?, fresh_input: r.get(1)?, cache_write: r.get(2)?, cache_read: r.get(3)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: BTreeMap<i32, (i64, i64, i64)> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry(r.day).or_insert((0, 0, 0));
+        e.0 += r.input;
+        e.1 += r.cache_write;
+        e.2 += r.cache_read;
+    });
+    Ok(agg
+        .into_iter()
+        .map(|(day, (fresh_input, cache_write, cache_read))| DailyCacheRow {
+            date: format_day(day),
+            fresh_input,
+            cache_write,
+            cache_read,
+        })
+        .collect())
 }
 
 pub fn by_model(store: &Store, days: i64) -> DbResult<Vec<ModelRow>> {
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'), COALESCE(SUM({T}),0), SUM(u.n),
-                SUM(cost_usd), MAX(u.max_ts)
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1 ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<ModelRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(ModelRow { model: r.get(0)?, tokens: r.get(1)?, events: r.get(2)?, cost_usd: r.get(3)?, last_ts: r.get(4)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    #[derive(Default)]
+    struct Agg {
+        tokens: i64,
+        events: i64,
+        cost: Option<f64>,
+        last_ts: Option<i64>,
+    }
+    let mut acc: Vec<Agg> = (0..cache.models.len()).map(|_| Agg::default()).collect();
+    win.for_each_visible(|r| {
+        let a = &mut acc[r.model as usize];
+        a.tokens += r.tokens();
+        a.events += r.n as i64;
+        add_cost(&mut a.cost, r);
+        a.last_ts = Some(a.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+    });
+    let mut rows: Vec<ModelRow> = acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, a)| a.events > 0)
+        .map(|(i, a)| ModelRow {
+            model: cache.models[i].clone(),
+            tokens: a.tokens,
+            events: a.events,
+            cost_usd: a.cost,
+            last_ts: a.last_ts,
+        })
+        .collect();
+    rows.sort_by_key(|r| Reverse(r.tokens));
     Ok(rows)
 }
 
 pub fn model_stats(store: &Store, days: i64) -> DbResult<Vec<ModelStatsRow>> {
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts), GROUP_CONCAT(DISTINCT u.source),
-                COUNT(DISTINCT date(u.ts/1000, 'unixepoch'))
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1 ORDER BY 6 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<ModelStatsRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            let src_str: Option<String> = r.get(11)?;
-            let sources = src_str
-                .map(|s| s.split(',').map(String::from).collect())
-                .unwrap_or_default();
-            Ok(ModelStatsRow {
-                model: r.get(0)?,
-                input_tokens: r.get(1)?,
-                output_tokens: r.get(2)?,
-                cache_read_tokens: r.get(3)?,
-                cache_write_tokens: r.get(4)?,
-                tokens: r.get(5)?,
-                events: r.get(6)?,
-                sessions: r.get(7)?,
-                cost_usd: r.get(8)?,
-                first_ts: r.get(9)?,
-                last_ts: r.get(10)?,
-                sources,
-                active_days: r.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    #[derive(Default)]
+    struct Agg {
+        input: i64,
+        output: i64,
+        cr: i64,
+        cw: i64,
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+        sources: Vec<u16>,
+        days: HashSet<i32>,
+    }
+    let mut acc: Vec<Agg> = (0..cache.models.len()).map(|_| Agg::default()).collect();
+    win.for_each_visible(|r| {
+        let a = &mut acc[r.model as usize];
+        a.input += r.input;
+        a.output += r.output;
+        a.cr += r.cache_read;
+        a.cw += r.cache_write;
+        a.tokens += r.tokens();
+        a.events += r.n as i64;
+        if r.session_ref != 0 {
+            a.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut a.cost, r);
+        a.first_ts = Some(a.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        a.last_ts = Some(a.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        if !a.sources.contains(&r.source) {
+            a.sources.push(r.source);
+        }
+        a.days.insert(r.day);
+    });
+    let mut rows: Vec<ModelStatsRow> = acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, a)| a.events > 0)
+        .map(|(i, a)| ModelStatsRow {
+            model: cache.models[i].clone(),
+            tokens: a.tokens,
+            input_tokens: a.input,
+            output_tokens: a.output,
+            cache_read_tokens: a.cr,
+            cache_write_tokens: a.cw,
+            events: a.events,
+            sessions: a.sessions.len() as i64,
+            cost_usd: a.cost,
+            first_ts: a.first_ts,
+            last_ts: a.last_ts,
+            sources: a.sources.into_iter().map(|s| cache.sources[s as usize].clone()).collect(),
+            active_days: a.days.len() as i64,
+        })
+        .collect();
+    rows.sort_by_key(|r| Reverse(r.tokens));
     Ok(rows)
 }
 
@@ -1240,23 +1276,29 @@ pub struct ModelMeasureDay {
 
 /// Daily measures per display model since `days` ago (all time for 0).
 pub fn model_measure_days(store: &Store, days: i64) -> DbResult<Vec<ModelMeasureDay>> {
-    let sql = format!(
-        "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 2",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(ModelMeasureDay { date: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, events: r.get(3)?, cost_usd: r.get(4)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: BTreeMap<(i32, u16), (i64, i64, Option<f64>)> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.day, r.model)).or_insert((0, 0, None));
+        e.0 += r.tokens();
+        e.1 += r.n as i64;
+        add_cost(&mut e.2, r);
+    });
+    let mut out = Vec::with_capacity(agg.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for ((day, mid), (tokens, events, cost_usd)) in agg {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(ModelMeasureDay { date, model: cache.models[mid as usize].clone(), tokens, events, cost_usd });
+    }
+    Ok(out)
 }
 
 /// Measures per (display model, harness) since `days` ago.
@@ -1270,22 +1312,26 @@ pub struct ModelSourceMeasure {
 }
 
 pub fn model_source_measures(store: &Store, days: i64) -> DbResult<Vec<ModelSourceMeasure>> {
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'), u.source,
-                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(ModelSourceMeasure { model: r.get(0)?, source: r.get(1)?, tokens: r.get(2)?, events: r.get(3)?, cost_usd: r.get(4)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(u16, u16), (i64, i64, Option<f64>)> = HashMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.model, r.source)).or_insert((0, 0, None));
+        e.0 += r.tokens();
+        e.1 += r.n as i64;
+        add_cost(&mut e.2, r);
+    });
+    let mut rows: Vec<ModelSourceMeasure> = agg
+        .into_iter()
+        .map(|((mid, src), (tokens, events, cost_usd))| ModelSourceMeasure {
+            model: cache.models[mid as usize].clone(),
+            source: cache.sources[src as usize].clone(),
+            tokens,
+            events,
+            cost_usd,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.model.cmp(&b.model).then(b.tokens.cmp(&a.tokens)).then(a.source.cmp(&b.source)));
     Ok(rows)
 }
 
@@ -1303,203 +1349,214 @@ pub struct ProjectModelMeasure {
 }
 
 pub fn project_model_measures(store: &Store, days: i64) -> DbResult<Vec<ProjectModelMeasure>> {
-    let sql = format!(
-        "SELECT {P}, COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd), MAX(u.max_ts)
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
-        P = PROJECT,
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(ProjectModelMeasure {
-                project: r.get(0)?,
-                model: r.get(1)?,
-                tokens: r.get(2)?,
-                events: r.get(3)?,
-                cost_usd: r.get(4)?,
-                last_ts: r.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    struct Agg {
+        tokens: i64,
+        events: i64,
+        cost: Option<f64>,
+        last_ts: i64,
+    }
+    let mut agg: HashMap<(u16, u16), Agg> = HashMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.project, r.model)).or_insert(Agg {
+            tokens: 0,
+            events: 0,
+            cost: None,
+            last_ts: r.max_ts,
+        });
+        e.tokens += r.tokens();
+        e.events += r.n as i64;
+        add_cost(&mut e.cost, r);
+        e.last_ts = e.last_ts.max(r.max_ts);
+    });
+    let mut rows: Vec<ProjectModelMeasure> = agg
+        .into_iter()
+        .map(|((pid, mid), e)| ProjectModelMeasure {
+            project: cache.projects[pid as usize].clone(),
+            model: cache.models[mid as usize].clone(),
+            tokens: e.tokens,
+            events: e.events,
+            cost_usd: e.cost,
+            last_ts: e.last_ts,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.project.cmp(&b.project).then(b.tokens.cmp(&a.tokens)).then(a.model.cmp(&b.model)));
     Ok(rows)
 }
 
 /// Tokens per (display model, harness) since `days` ago, most first within each
 /// model: the Models table's harness shares. Hidden models are left out.
 pub fn model_harnesses(store: &Store, days: i64) -> DbResult<Vec<(String, String, i64)>> {
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'), u.source, COALESCE(SUM({T}),0)
-         FROM {R} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(u16, u16), i64> = HashMap::new();
+    win.for_each_visible(|r| {
+        *agg.entry((r.model, r.source)).or_insert(0) += r.tokens();
+    });
+    let mut rows: Vec<(String, String, i64)> = agg
+        .into_iter()
+        .map(|((mid, src), tokens)| (cache.models[mid as usize].clone(), cache.sources[src as usize].clone(), tokens))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.1.cmp(&b.1)));
     Ok(rows)
 }
 
 /// A display model's first and last visible call, all time (epoch ms): the
 /// card's "since" and "last used", whatever range it shows.
 pub fn model_span(store: &Store, model: &str) -> DbResult<(Option<i64>, Option<i64>)> {
-    let sql = format!(
-        "SELECT MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_1} AND {H}",
-        rows = usage_rows_where(None, &model_rows(1)),
-        H = NOT_HIDDEN
-    );
-    store.read_conn().query_row(&sql, [model], |r| Ok((r.get(0)?, r.get(1)?)))
+    let cache = RollupCache::get(store)?;
+    let Some(mid) = cache.model_id(model) else {
+        return Ok((None, None));
+    };
+    let win = cache.window(store, None)?;
+    let (mut first, mut last): (Option<i64>, Option<i64>) = (None, None);
+    win.for_each_visible(|r| {
+        if r.model == mid {
+            first = Some(first.map_or(r.min_ts, |v| v.min(r.min_ts)));
+            last = Some(last.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        }
+    });
+    Ok((first, last))
 }
 
 /// Full detail card for a single model, keyed by display name, filtered by range in days.
 /// Returns `None` when the model has no visible usage events.
 pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<ModelDetail>> {
-    let exists_sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown')
-         FROM usage_event u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {MODEL_IS_1} AND {H}
-         LIMIT 1",
-        H = NOT_HIDDEN
-    );
-    let conn = store.read_conn();
-    let mut exists_stmt = conn.prepare(&exists_sql)?;
-    let canonical_name = match exists_stmt.query_row(rusqlite::params![model], |r| r.get::<_, String>(0)) {
-        Ok(name) => name,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(e) => return Err(e),
+    let cache = RollupCache::get(store)?;
+    let Some(mid) = cache.model_id(model) else {
+        return Ok(None);
     };
+    let all = cache.window(store, None)?;
+    let mut exists = false;
+    all.for_each_visible(|r| {
+        if r.model == mid {
+            exists = true;
+        }
+    });
+    if !exists {
+        return Ok(None);
+    }
 
     let cutoff_ts = cutoff(days);
-    let rows = usage_rows_where(Some("?1"), &model_rows(2));
+    let win = cache.window(store, Some(cutoff_ts))?;
 
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM(u.reasoning_tokens),0),
-                COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}
-         GROUP BY 1",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let row = stmt.query_row(rusqlite::params![cutoff_ts, model], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, Option<f64>>(9)?,
-            r.get::<_, Option<i64>>(10)?,
-            r.get::<_, Option<i64>>(11)?,
-        ))
+    #[derive(Default)]
+    struct SrcAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+    }
+    #[derive(Default)]
+    struct ProjAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+    }
+
+    let mut total_window_tokens = 0i64;
+    let (mut inp, mut out, mut cr, mut cw, mut reasoning, mut total, mut events) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut sessions: HashSet<u32> = HashSet::new();
+    let mut cost: Option<f64> = None;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut by_src: Vec<SrcAgg> = (0..cache.sources.len()).map(|_| SrcAgg::default()).collect();
+    let mut by_proj: HashMap<u16, ProjAgg> = HashMap::new();
+    let mut daily_map: BTreeMap<i32, (i64, i64, Option<f64>)> = BTreeMap::new();
+
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        total_window_tokens += tok;
+        if r.model != mid {
+            return;
+        }
+        let n = r.n as i64;
+        inp += r.input;
+        out += r.output;
+        cr += r.cache_read;
+        cw += r.cache_write;
+        reasoning += r.reasoning;
+        total += tok;
+        events += n;
+        if r.session_ref != 0 {
+            sessions.insert(r.session_ref);
+        }
+        add_cost(&mut cost, r);
+        first_ts = Some(first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        last_ts = Some(last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        let s = &mut by_src[r.source as usize];
+        s.tokens += tok;
+        s.events += n;
+        if r.session_ref != 0 {
+            s.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut s.cost, r);
+
+        let p = by_proj.entry(r.project).or_default();
+        p.tokens += tok;
+        p.events += n;
+        if r.session_ref != 0 {
+            p.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut p.cost, r);
+        p.first_ts = Some(p.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        p.last_ts = Some(p.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        let d = daily_map.entry(r.day).or_insert((0, 0, None));
+        d.0 += tok;
+        d.1 += n;
+        add_cost(&mut d.2, r);
     });
 
-    let (name, inp, out, cr, cw, reasoning, total, events, sessions, cost, first_ts, last_ts) = match row {
-        Ok(r) => r,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            (canonical_name, 0, 0, 0, 0, 0, 0, 0, 0, None, None, None)
-        }
-        Err(e) => return Err(e),
-    };
+    let mut by_source: Vec<SourceTotals> = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.events > 0)
+        .map(|(i, s)| SourceTotals {
+            source: cache.sources[i].clone(),
+            tokens: s.tokens,
+            events: s.events,
+            sessions: s.sessions.len() as i64,
+            cost_usd: s.cost,
+        })
+        .collect();
+    by_source.sort_by_key(|s| Reverse(s.tokens));
 
-    // by source
-    let sql_src = format!(
-        "SELECT u.source, COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id), SUM(u.cost_usd)
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}
-         GROUP BY u.source ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_src = conn.prepare(&sql_src)?;
-    let by_source: Vec<SourceTotals> = stmt_src
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(SourceTotals {
-                source: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: r.get(4)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut by_project: Vec<ProjectRow> = by_proj
+        .into_iter()
+        .map(|(pid, p)| ProjectRow {
+            project: cache.projects[pid as usize].clone(),
+            tokens: p.tokens,
+            events: p.events,
+            sessions: p.sessions.len() as i64,
+            cost_usd: p.cost,
+            first_ts: p.first_ts,
+            last_ts: p.last_ts,
+        })
+        .collect();
+    by_project.sort_by_key(|p| Reverse(p.tokens));
 
-    // by project
-    let sql_proj = format!(
-        "SELECT {P}, COALESCE(SUM({T}),0), SUM(u.n),
-                COUNT(DISTINCT u.session_id), SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {SHOWS_AS_2} AND {H}
-         GROUP BY 1 ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT
-    );
-    let mut stmt_proj = conn.prepare(&sql_proj)?;
-    let by_project: Vec<ProjectRow> = stmt_proj
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(ProjectRow {
-                project: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: r.get(4)?,
-                first_ts: r.get(5)?,
-                last_ts: r.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // daily series → active days, streaks, peak day, and the card's chart
-    let sql_daily = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0), SUM(u.n), SUM(u.cost_usd)
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}
-         GROUP BY d ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_daily = conn.prepare(&sql_daily)?;
-    let daily: Vec<ModelDay> = stmt_daily
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(ModelDay { date: r.get(0)?, tokens: r.get(1)?, events: r.get(2)?, cost_usd: r.get(3)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let dates: Vec<String> = daily.iter().map(|d| d.date.clone()).collect();
-    let active_days = dates.len() as i64;
-    let (current_streak, longest_streak) = streaks(&dates);
+    let day_nums: Vec<i32> = daily_map.keys().copied().collect();
+    let active_days = day_nums.len() as i64;
+    let (current_streak, longest_streak) = streaks_days(&day_nums);
+    let daily: Vec<ModelDay> = daily_map
+        .into_iter()
+        .map(|(day, (tokens, events, cost_usd))| ModelDay {
+            date: format_day(day),
+            tokens,
+            events,
+            cost_usd,
+        })
+        .collect();
     let peak = daily.iter().max_by_key(|d| d.tokens);
 
-    let total_window_tokens = window_tokens(&conn, cutoff_ts)?;
-
     Ok(Some(ModelDetail {
-        model: name,
+        model: cache.models[mid as usize].clone(),
         tokens: total,
         input_tokens: inp,
         output_tokens: out,
@@ -1507,7 +1564,7 @@ pub fn model_detail(store: &Store, model: &str, days: i64) -> DbResult<Option<Mo
         cache_read_tokens: cr,
         cache_write_tokens: cw,
         events,
-        sessions,
+        sessions: sessions.len() as i64,
         cost_usd: cost,
         first_ts,
         last_ts,
@@ -1534,218 +1591,241 @@ fn blended_rate(priced_tokens: i64, priced_cost_usd: Option<f64>) -> Option<f64>
     finite(priced_cost_usd.map(|cost| cost / priced_tokens as f64))
 }
 
+fn format_in_ids(ids: &[i64]) -> String {
+    let mut s = String::with_capacity(ids.len() * 4);
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(s, "{id}");
+    }
+    s
+}
+
 fn comparison_timing(
     conn: &rusqlite::Connection,
-    model: &str,
+    cache: &RollupCache,
+    mid: u16,
     cutoff_ts: i64,
+    excluded_outcomes: &[i64],
 ) -> DbResult<TimingStats> {
-    let eligible = "u.estimated = 0 AND u.duration_ms > 0
-                    AND (u.outcome IS NULL OR u.outcome NOT IN ('failed','cancelled'))";
-    // output_tokens includes output-billable reasoning at every source, so
-    // generated output is the same column everywhere.
-    let generated = "u.output_tokens";
+    let refs = cache.model_refs(mid);
+    if refs.is_empty() {
+        return Ok(TimingStats::default());
+    }
     let sql = format!(
-        "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN u.ttft_ms > 0 THEN 1 ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.ttft_ms > 0 AND u.duration_ms > u.ttft_ms THEN 1 ELSE 0 END),0),
-                AVG(u.duration_ms),
-                AVG(CASE WHEN u.ttft_ms > 0 THEN u.ttft_ms END),
-                COALESCE(SUM({G}),0), COALESCE(SUM(u.duration_ms),0),
-                COALESCE(SUM(CASE WHEN u.ttft_ms > 0 AND u.duration_ms > u.ttft_ms THEN {G} ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.ttft_ms > 0 AND u.duration_ms > u.ttft_ms THEN u.duration_ms - u.ttft_ms ELSE 0 END),0)
-         FROM usage_event u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.ts >= ?1 AND {MODEL_IS_2}
-           AND {H} AND {E}",
-        G = generated,
-        H = NOT_HIDDEN,
-        E = eligible
+        "SELECT source_ref, model_ref, ts, output_tokens, duration_ms, ttft_ms, outcome_ref
+         FROM event
+         WHERE model_ref IN ({}) AND ts >= ?1 AND estimated = 0 AND duration_ms > 0",
+        format_in_ids(refs)
     );
-    let mut stats = conn.query_row(&sql, rusqlite::params![cutoff_ts, model], |r| {
-        let timed_calls = r.get::<_, i64>(0)?;
-        let generation_calls = r.get::<_, i64>(2)?;
-        let generated_output = r.get::<_, i64>(5)?;
-        let duration_ms = r.get::<_, i64>(6)?;
-        let generation_output = r.get::<_, i64>(7)?;
-        let generation_ms = r.get::<_, i64>(8)?;
-        let end_to_end_output_tps = (timed_calls > 0 && duration_ms > 0)
-            .then(|| generated_output as f64 * 1000.0 / duration_ms as f64);
-        let generation_output_tps = (generation_calls > 0 && generation_ms > 0)
-            .then(|| generation_output as f64 * 1000.0 / generation_ms as f64);
-        Ok(TimingStats {
-            timed_calls,
-            ttft_calls: r.get(1)?,
-            generation_calls,
-            avg_duration_ms: finite(r.get(3)?),
-            avg_ttft_ms: finite(r.get(4)?),
-            end_to_end_output_tps: finite(end_to_end_output_tps),
-            generation_output_tps: finite(generation_output_tps),
-            sources: Vec::new(),
-        })
-    })?;
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([cutoff_ts])?;
 
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.source, COUNT(*)
-         FROM usage_event u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.ts >= ?1 AND {MODEL_IS_2}
-           AND {H} AND {E}
-         GROUP BY u.source ORDER BY 2 DESC, 1",
-        H = NOT_HIDDEN,
-        E = eligible
-    ))?;
-    stats.sources = stmt
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(TimingSource { source: r.get(0)?, timed_calls: r.get(1)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(stats)
+    let mut timed_calls = 0i64;
+    let mut ttft_calls = 0i64;
+    let mut generation_calls = 0i64;
+    let mut sum_duration = 0i64;
+    let mut sum_ttft = 0i64;
+    let mut generated_output = 0i64;
+    let mut generation_output = 0i64;
+    let mut generation_ms = 0i64;
+    let mut by_source = vec![0i64; cache.sources.len()];
+
+    while let Some(r) = rows.next()? {
+        let outcome_ref: i64 = r.get(6)?;
+        if outcome_ref != 0 && excluded_outcomes.contains(&outcome_ref) {
+            continue;
+        }
+        let model_ref: i64 = r.get(1)?;
+        let ts: i64 = r.get(2)?;
+        if cache.resolve_raw_model_ref(model_ref, ts) != Some((mid, false)) {
+            continue;
+        }
+        let source_ref: i64 = r.get(0)?;
+        let output: i64 = r.get(3)?;
+        let dur: i64 = r.get(4)?;
+        let ttft: Option<i64> = r.get(5)?;
+
+        timed_calls += 1;
+        sum_duration += dur;
+        generated_output += output;
+        if let Some(t) = ttft {
+            if t > 0 {
+                ttft_calls += 1;
+                sum_ttft += t;
+                if dur > t {
+                    generation_calls += 1;
+                    generation_output += output;
+                    generation_ms += dur - t;
+                }
+            }
+        }
+        if let Some(src) = cache.resolve_source_ref(source_ref) {
+            by_source[src as usize] += 1;
+        }
+    }
+
+    let avg_duration_ms = (timed_calls > 0).then(|| sum_duration as f64 / timed_calls as f64);
+    let avg_ttft_ms = (ttft_calls > 0).then(|| sum_ttft as f64 / ttft_calls as f64);
+    let end_to_end_output_tps = (timed_calls > 0 && sum_duration > 0)
+        .then(|| generated_output as f64 * 1000.0 / sum_duration as f64);
+    let generation_output_tps = (generation_calls > 0 && generation_ms > 0)
+        .then(|| generation_output as f64 * 1000.0 / generation_ms as f64);
+    let mut sources: Vec<TimingSource> = by_source
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| *c > 0)
+        .map(|(i, c)| TimingSource { source: cache.sources[i].clone(), timed_calls: c })
+        .collect();
+    sources.sort_by(|a, b| b.timed_calls.cmp(&a.timed_calls).then_with(|| a.source.cmp(&b.source)));
+
+    Ok(TimingStats {
+        timed_calls,
+        ttft_calls,
+        generation_calls,
+        avg_duration_ms: finite(avg_duration_ms),
+        avg_ttft_ms: finite(avg_ttft_ms),
+        end_to_end_output_tps: finite(end_to_end_output_tps),
+        generation_output_tps: finite(generation_output_tps),
+        sources,
+    })
 }
 
 fn comparison_side(
-    conn: &rusqlite::Connection,
-    model: &str,
-    cutoff_ts: i64,
+    win: &rollup::RollupWindow<'_>,
+    mid: u16,
     measured: bool,
-) -> DbResult<(CompareModel, Vec<HeatmapCell>)> {
-    let rows = usage_rows_where(Some("?1"), &model_rows(2));
-    // The page compares measured usage only. The original lift keeps its
-    // estimated rows for callers that want TT1's combined totals.
-    let estimated_filter = if measured { " AND u.estimated = 0" } else { "" };
-    let totals_sql = format!(
-        "SELECT COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.reasoning_tokens),0), COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0),
-                COUNT(DISTINCT u.source || char(31) || u.session_id),
-                COALESCE(SUM(CASE WHEN u.is_subagent = 1 THEN {T} ELSE 0 END),0),
-                MIN(u.min_ts), MAX(u.max_ts),
-                COALESCE(SUM(CASE WHEN u.estimated = 0 THEN {T} ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.estimated = 1 THEN {T} ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN {T} ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.n ELSE 0 END),0),
-                SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.cost_usd END)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}{M}",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        M = estimated_filter
-    );
-    let mut side = conn.query_row(&totals_sql, rusqlite::params![cutoff_ts, model], |r| {
-        let priced_tokens = r.get::<_, i64>(14)?;
-        let priced_cost_usd = finite(r.get::<_, Option<f64>>(16)?);
-        let cost_per_mtok = blended_rate(priced_tokens, priced_cost_usd)
-            .and_then(|rate| finite(Some(rate * 1e6)));
-        Ok(CompareModel {
-            model: model.to_string(),
-            input_tokens: r.get(0)?,
-            output_tokens: r.get(1)?,
-            cache_read_tokens: r.get(2)?,
-            cache_write_tokens: r.get(3)?,
-            generated_output: r.get(4)?,
-            reasoning_tokens: r.get(5)?,
-            tokens: r.get(6)?,
-            events: r.get(7)?,
-            sessions: r.get(8)?,
-            subagent_tokens: r.get(9)?,
-            first_ts: r.get(10)?,
-            last_ts: r.get(11)?,
-            measured_tokens: r.get(12)?,
-            estimated_tokens: r.get(13)?,
-            priced_tokens,
-            priced_events: r.get(15)?,
-            priced_cost_usd,
-            cost_per_mtok,
-            ..Default::default()
-        })
-    })?;
-
-    if measured {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT COALESCE(SUM({T}),0)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {SHOWS_AS_2} AND {H} AND u.estimated = 1",
-            T = TOKENS,
-            H = NOT_HIDDEN
-        ))?;
-        side.estimated_tokens = stmt.query_row(rusqlite::params![cutoff_ts, model], |r| r.get(0))?;
+) -> (CompareModel, Vec<HeatmapCell>) {
+    let cache = win.cache;
+    #[derive(Default)]
+    struct SrcAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+    }
+    #[derive(Default)]
+    struct ProjAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<(u16, u32)>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
     }
 
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.source, COALESCE(SUM({T}),0), SUM(u.n),
-                COUNT(DISTINCT u.session_id),
-                SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.cost_usd END)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H}{M}
-         GROUP BY u.source ORDER BY 2 DESC, 1",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        M = estimated_filter
-    ))?;
-    side.by_source = stmt
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(SourceTotals {
-                source: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: finite(r.get(4)?),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut side = CompareModel { model: cache.models[mid as usize].clone(), ..Default::default() };
+    let mut sessions: HashSet<(u16, u32)> = HashSet::new();
+    let mut by_src: Vec<SrcAgg> = (0..cache.sources.len()).map(|_| SrcAgg::default()).collect();
+    let mut by_proj: HashMap<u16, ProjAgg> = HashMap::new();
+    let mut daily_map: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut hourly = [0i64; 24];
 
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {P}, COALESCE(SUM({T}),0), SUM(u.n),
-                COUNT(DISTINCT u.source || char(31) || u.session_id),
-                SUM(CASE WHEN u.estimated = 0 AND u.cost_usd IS NOT NULL THEN u.cost_usd END),
-                MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {SHOWS_AS_2} AND {H}{M}
-         GROUP BY 1 ORDER BY 2 DESC, 1",
-        P = PROJECT,
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        M = estimated_filter
-    ))?;
-    side.by_project = stmt
-        .query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(ProjectRow {
-                project: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: finite(r.get(4)?),
-                first_ts: r.get(5)?,
-                last_ts: r.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    win.for_each_visible(|r| {
+        if r.model != mid {
+            return;
+        }
+        let tok = r.tokens();
+        let est = r.is_estimated();
+        if est {
+            side.estimated_tokens += tok;
+            if measured {
+                return;
+            }
+        } else {
+            side.measured_tokens += tok;
+        }
+        let n = r.n as i64;
+        side.input_tokens += r.input;
+        side.output_tokens += r.output;
+        side.cache_read_tokens += r.cache_read;
+        side.cache_write_tokens += r.cache_write;
+        side.generated_output += r.output;
+        side.reasoning_tokens += r.reasoning;
+        side.tokens += tok;
+        side.events += n;
+        if r.session_ref != 0 {
+            sessions.insert((r.source, r.session_ref));
+        }
+        if r.is_subagent() {
+            side.subagent_tokens += tok;
+        }
+        side.first_ts = Some(side.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        side.last_ts = Some(side.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        if !est && r.is_priced() {
+            side.priced_tokens += tok;
+            side.priced_events += n;
+            add_cost(&mut side.priced_cost_usd, r);
+        }
 
-    let daily: Vec<HeatmapCell> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {SHOWS_AS_2} AND {H}{M}
-             GROUP BY d ORDER BY d",
-            T = TOKENS,
-            H = NOT_HIDDEN,
-            M = estimated_filter
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    let dates: Vec<String> = daily.iter().map(|d| d.date.clone()).collect();
-    side.active_days = dates.len() as i64;
-    (side.current_streak, side.longest_streak) = streaks(&dates);
+        let s = &mut by_src[r.source as usize];
+        s.tokens += tok;
+        s.events += n;
+        if r.session_ref != 0 {
+            s.sessions.insert(r.session_ref);
+        }
+        if !est && r.is_priced() {
+            add_cost(&mut s.cost, r);
+        }
+
+        let p = by_proj.entry(r.project).or_default();
+        p.tokens += tok;
+        p.events += n;
+        if r.session_ref != 0 {
+            p.sessions.insert((r.source, r.session_ref));
+        }
+        if !est && r.is_priced() {
+            add_cost(&mut p.cost, r);
+        }
+        p.first_ts = Some(p.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        p.last_ts = Some(p.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        *daily_map.entry(r.day).or_insert(0) += tok;
+        hourly[r.utc_hour()] += tok;
+    });
+
+    side.sessions = sessions.len() as i64;
+    side.priced_cost_usd = finite(side.priced_cost_usd);
+    side.cost_per_mtok = blended_rate(side.priced_tokens, side.priced_cost_usd)
+        .and_then(|rate| finite(Some(rate * 1e6)));
+
+    side.by_source = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.events > 0)
+        .map(|(i, s)| SourceTotals {
+            source: cache.sources[i].clone(),
+            tokens: s.tokens,
+            events: s.events,
+            sessions: s.sessions.len() as i64,
+            cost_usd: finite(s.cost),
+        })
+        .collect();
+    side.by_source.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.source.cmp(&b.source)));
+
+    side.by_project = by_proj
+        .into_iter()
+        .map(|(pid, p)| ProjectRow {
+            project: cache.projects[pid as usize].clone(),
+            tokens: p.tokens,
+            events: p.events,
+            sessions: p.sessions.len() as i64,
+            cost_usd: finite(p.cost),
+            first_ts: p.first_ts,
+            last_ts: p.last_ts,
+        })
+        .collect();
+    side.by_project.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.project.cmp(&b.project)));
+
+    let day_nums: Vec<i32> = daily_map.keys().copied().collect();
+    side.active_days = day_nums.len() as i64;
+    (side.current_streak, side.longest_streak) = streaks_days(&day_nums);
+    let daily: Vec<HeatmapCell> = daily_map
+        .into_iter()
+        .map(|(day, tokens)| HeatmapCell { date: format_day(day), tokens })
+        .collect();
     let mut peak: Option<&HeatmapCell> = None;
     for day in &daily {
         if peak.is_none_or(|p| day.tokens > p.tokens) {
@@ -1755,29 +1835,7 @@ fn comparison_side(
     side.peak_day = peak.map(|p| p.date.clone());
     side.peak_day_tokens = peak.map(|p| p.tokens).unwrap_or(0);
 
-    let sparse_hours: Vec<HourRow> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT CAST(strftime('%H', u.ts/1000, 'unixepoch') AS INTEGER), COALESCE(SUM({T}),0)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {SHOWS_AS_2} AND {H}{M}
-             GROUP BY 1 ORDER BY 1",
-            T = TOKENS,
-            H = NOT_HIDDEN,
-            M = estimated_filter
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![cutoff_ts, model], |r| {
-            Ok(HourRow { hour: r.get(0)?, tokens: r.get(1)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    side.hourly = (0..24)
-        .map(|hour| HourRow {
-            hour,
-            tokens: sparse_hours.iter().find(|h| h.hour == hour).map(|h| h.tokens).unwrap_or(0),
-        })
-        .collect();
+    side.hourly = (0..24).map(|h| HourRow { hour: h as i64, tokens: hourly[h] }).collect();
     let mut busiest: Option<&HourRow> = None;
     for hour in &side.hourly {
         if hour.tokens > 0 && busiest.is_none_or(|b| hour.tokens > b.tokens) {
@@ -1796,8 +1854,7 @@ fn comparison_side(
     } else {
         0.0
     };
-    side.timing = comparison_timing(conn, model, cutoff_ts)?;
-    Ok((side, daily))
+    (side, daily)
 }
 
 fn comparison_rivalry(daily: &[ComparisonDailyRow]) -> Rivalry {
@@ -1858,34 +1915,45 @@ pub struct MeasuredModel {
 /// Compare builder and its family-colour order read this rather than the
 /// Models list, so estimated tokens never rank a matchup.
 pub fn measured_model_catalog(store: &Store) -> DbResult<Vec<MeasuredModel>> {
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown') AS model,
-                COALESCE(SUM({T}),0) AS tokens,
-                COALESCE(SUM(u.n),0),
-                COUNT(DISTINCT date(u.ts/1000, 'unixepoch')),
-                COUNT(DISTINCT u.source),
-                SUM(CASE WHEN u.cost_usd IS NOT NULL THEN u.cost_usd END)
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H} AND u.estimated = 0 AND COALESCE(a.canonical, u.model, 'unknown') <> 'unknown'
-         GROUP BY 1 HAVING tokens > 0 ORDER BY tokens DESC, model",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(None)
-    ))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(MeasuredModel {
-                model: r.get(0)?,
-                tokens: r.get(1)?,
-                calls: r.get(2)?,
-                active_days: r.get(3)?,
-                harnesses: r.get(4)?,
-                cost_usd: finite(r.get(5)?),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    #[derive(Default)]
+    struct Agg {
+        tokens: i64,
+        calls: i64,
+        days: HashSet<i32>,
+        sources: Vec<u16>,
+        cost: Option<f64>,
+    }
+    let unknown_mid = cache.model_id("unknown");
+    let mut acc: Vec<Agg> = (0..cache.models.len()).map(|_| Agg::default()).collect();
+    win.for_each_visible(|r| {
+        if r.is_estimated() || Some(r.model) == unknown_mid {
+            return;
+        }
+        let a = &mut acc[r.model as usize];
+        a.tokens += r.tokens();
+        a.calls += r.n as i64;
+        a.days.insert(r.day);
+        if !a.sources.contains(&r.source) {
+            a.sources.push(r.source);
+        }
+        add_cost(&mut a.cost, r);
+    });
+    let mut rows: Vec<MeasuredModel> = acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, a)| a.tokens > 0)
+        .map(|(i, a)| MeasuredModel {
+            model: cache.models[i].clone(),
+            tokens: a.tokens,
+            calls: a.calls,
+            active_days: a.days.len() as i64,
+            harnesses: a.sources.len() as i64,
+            cost_usd: finite(a.cost),
+        })
+        .collect();
+    rows.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.model.cmp(&b.model)));
     Ok(rows)
 }
 
@@ -1896,22 +1964,18 @@ pub fn measured_model_hour_buckets(
     model: &str,
     days: i64,
 ) -> DbResult<Vec<(i64, i64)>> {
-    let conn = store.read_conn();
-    let cutoff_ts = cutoff(days);
-    let rows = usage_rows_where(Some("?1"), &model_rows(2));
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.ts / 3600000 AS h, COALESCE(SUM({T}),0)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_2} AND {H} AND u.estimated = 0
-         GROUP BY h ORDER BY h",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    ))?;
-    let rows = stmt
-        .query_map(rusqlite::params![cutoff_ts, model], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let Some(mid) = cache.model_id(model) else {
+        return Ok(Vec::new());
+    };
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut by_hour: BTreeMap<i64, i64> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        if r.model == mid && !r.is_estimated() {
+            *by_hour.entry(r.min_ts / 3_600_000).or_insert(0) += r.tokens();
+        }
+    });
+    Ok(by_hour.into_iter().collect())
 }
 
 /// Compare two canonical display names in one trailing window. `None` means
@@ -1951,30 +2015,40 @@ fn model_comparison_impl(
     if model_a.is_empty() || model_b.is_empty() || model_a == model_b || anchor_tokens <= 0 {
         return Ok(None);
     }
-    let conn = store.read_conn();
-    let known: HashSet<String> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT DISTINCT COALESCE(a.canonical, u.model, 'unknown')
-             FROM {R} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE COALESCE(a.canonical, u.model, 'unknown') IN (?1, ?2) AND {H}",
-            H = NOT_HIDDEN,
-            R = usage_rows_where(None, &|row| {
-                let (one, two) = (model_rows(1)(row), model_rows(2)(row));
-                format!("({one} OR {two})")
-            })
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![model_a, model_b], |r| r.get(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        rows
+    let cache = RollupCache::get(store)?;
+    let (Some(mid_a), Some(mid_b)) = (cache.model_id(model_a), cache.model_id(model_b)) else {
+        return Ok(None);
     };
-    if known.len() != 2 || !known.contains(model_a) || !known.contains(model_b) {
+    let (mut has_a, mut has_b) = (false, false);
+    cache.window(store, None)?.for_each_visible(|r| {
+        if r.model == mid_a {
+            has_a = true;
+        } else if r.model == mid_b {
+            has_b = true;
+        }
+    });
+    if !has_a || !has_b {
         return Ok(None);
     }
 
     let cutoff_ts = cutoff(days);
-    let (a, daily_a) = comparison_side(&conn, model_a, cutoff_ts, measured)?;
-    let (b, daily_b) = comparison_side(&conn, model_b, cutoff_ts, measured)?;
+    let win = cache.window(store, Some(cutoff_ts))?;
+    let (mut a, daily_a) = comparison_side(&win, mid_a, measured);
+    let (mut b, daily_b) = comparison_side(&win, mid_b, measured);
+    let mut total_window_tokens = 0i64;
+    win.for_each_visible(|r| total_window_tokens += r.tokens());
+    drop(win);
+
+    {
+        let conn = store.read_conn();
+        let excluded_outcomes: Vec<i64> = conn
+            .prepare_cached("SELECT id FROM dict_label WHERE text IN ('failed','cancelled')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        a.timing = comparison_timing(&conn, &cache, mid_a, cutoff_ts, &excluded_outcomes)?;
+        b.timing = comparison_timing(&conn, &cache, mid_b, cutoff_ts, &excluded_outcomes)?;
+    }
+
     let mut by_date: BTreeMap<String, [i64; 2]> = BTreeMap::new();
     for day in daily_a {
         by_date.entry(day.date).or_default()[0] = day.tokens;
@@ -1992,7 +2066,6 @@ fn model_comparison_impl(
         })
         .collect();
     let rivalry = comparison_rivalry(&daily);
-    let total_window_tokens = window_tokens(&conn, cutoff_ts)?;
 
     let rate_a = blended_rate(a.priced_tokens, a.priced_cost_usd);
     let rate_b = blended_rate(b.priced_tokens, b.priced_cost_usd);
@@ -2052,18 +2125,14 @@ fn format_tokens(n: i64) -> String {
     }
 }
 
-/// Token Milestones and Big Spender tiers for the rows `shows_as` picks out
-/// (`narrow` is its `usage_rows_where` narrowing; `params` bind both), each
-/// stamped with the call that crossed it — what a walk over every event in
-/// time order would find, without walking every event. Hourly running totals
-/// come from the rollup; only an hour in which a tier is crossed is read event
-/// by event, in order, to find the crossing call. Tokens and costs never go
-/// down, so a tier crossed inside an hour is crossed by that hour's total too.
-fn milestone_achievements(
-    conn: &rusqlite::Connection,
-    shows_as: &str,
-    narrow: &dyn Fn(&str) -> String,
-    params: &[rusqlite::types::Value],
+/// Token Milestones and Big Spender tiers from pre-computed hourly totals,
+/// querying `event` directly only for the <= 6 hours where a tier is crossed.
+fn milestone_achievements_from_hours(
+    store: &Store,
+    cache: &RollupCache,
+    hours: &BTreeMap<i64, (i64, f64)>,
+    model_refs: &[i64],
+    matches_model: impl Fn(u16) -> bool,
 ) -> DbResult<Vec<Achievement>> {
     const TOKEN_TIERS: [(i64, &str, &str, &str); 3] = [
         (100_000_000, "100m", "100M Tokens", "100M tokens"),
@@ -2075,46 +2144,26 @@ fn milestone_achievements(
         (500.0, "500", "$500 Spent", "$500 spent"),
         (1000.0, "1k", "$1K Spent", "$1,000 spent"),
     ];
-    use rusqlite::types::Value;
-
-    // `ts / 3600000` truncates, like the rollup's hour, and orders the same way
-    // `ts` does — including the odd row before 1970, which reads as events.
-    let hours: Vec<(i64, i64, f64)> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.ts / 3600000 AS h, COALESCE(SUM({T}),0), TOTAL(u.cost_usd)
-             FROM {R} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {shows_as} AND {H}
-             GROUP BY h ORDER BY h",
-            T = TOKENS,
-            H = NOT_HIDDEN,
-            R = usage_rows_where(None, narrow)
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    let k = params.len();
-    let mut hour_events = conn.prepare(&format!(
-        "SELECT u.ts, {T}, COALESCE(u.cost_usd, 0.0)
-         FROM usage_event u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.ts > ?{lo} AND u.ts < ?{hi} AND u.ts / 3600000 = ?{h}
-           AND {shows_as} AND {N} AND {H}
-         ORDER BY u.ts ASC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        N = narrow("u"),
-        lo = k + 1,
-        hi = k + 2,
-        h = k + 3
-    ))?;
+    if model_refs.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let (mut tokens, mut cost) = (0i64, 0.0f64);
     let (mut next_token, mut next_cost) = (0, 0);
     let (mut earned_tokens, mut earned_cost) = (Vec::new(), Vec::new());
-    for (h, hour_tokens, hour_cost) in hours {
+
+    // Open a read connection lazily only if a tier is actually crossed.
+    let mut conn_opt: Option<crate::store::ReadConn<'_>> = None;
+    let sql = format!(
+        "SELECT model_ref, ts, input_tokens + output_tokens + cache_read_tokens + cache_write_tokens,
+                COALESCE(cost_usd, 0.0)
+         FROM event
+         WHERE model_ref IN ({}) AND ts > ?1 AND ts < ?2 AND ts / 3600000 = ?3
+         ORDER BY ts ASC",
+        format_in_ids(model_refs)
+    );
+
+    for (&h, &(hour_tokens, hour_cost)) in hours {
         if next_token >= TOKEN_TIERS.len() && next_cost >= COST_TIERS.len() {
             break;
         }
@@ -2125,17 +2174,20 @@ fn milestone_achievements(
             cost += hour_cost;
             continue;
         }
-        let mut bind = params.to_vec();
-        bind.extend([
-            Value::Integer((h - 1) * 3_600_000),
-            Value::Integer((h + 1) * 3_600_000),
-            Value::Integer(h),
-        ]);
-        let mut rows = hour_events.query(rusqlite::params_from_iter(bind.iter()))?;
+        let conn = conn_opt.get_or_insert_with(|| store.read_conn());
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![(h - 1) * 3_600_000, (h + 1) * 3_600_000, h])?;
         while let Some(row) = rows.next()? {
-            let ts: i64 = row.get(0)?;
-            tokens += row.get::<_, i64>(1)?;
-            cost += row.get::<_, f64>(2)?;
+            let model_ref: i64 = row.get(0)?;
+            let ts: i64 = row.get(1)?;
+            let Some((mid, hidden)) = cache.resolve_raw_model_ref(model_ref, ts) else {
+                continue;
+            };
+            if hidden || !matches_model(mid) {
+                continue;
+            }
+            tokens += row.get::<_, i64>(2)?;
+            cost += row.get::<_, f64>(3)?;
             while let Some(&(_, tier, title, value)) = TOKEN_TIERS.get(next_token).filter(|t| tokens >= t.0) {
                 earned_tokens.push(Achievement {
                     kind: "token_milestone".to_string(),
@@ -2162,67 +2214,34 @@ fn milestone_achievements(
     Ok(earned_tokens)
 }
 
-pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievement>> {
-    let exists_sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown')
-         FROM usage_event u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {MODEL_IS_1} AND {H}
-         LIMIT 1",
-        H = NOT_HIDDEN
-    );
-    // Before `read_conn`: see `overview`.
-    let standings = daily_standings(store)?;
-    let conn = store.read_conn();
-    let mut exists_stmt = conn.prepare(&exists_sql)?;
-    let canonical_name = match exists_stmt.query_row(rusqlite::params![model], |r| r.get::<_, String>(0)) {
-        Ok(name) => name,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-
-    let mut achievements = Vec::new();
-    let rows = usage_rows_where(None, &model_rows(1));
-
-    // 1. Daily usage for Peak Day and Longest Streak
-    let sql_daily = format!(
-        "SELECT date(ts/1000, 'unixepoch') AS d, COALESCE(SUM({T}), 0), MIN(u.min_ts)
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_1} AND {H}
-         GROUP BY d ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_daily = conn.prepare(&sql_daily)?;
-    let daily_rows: Vec<(String, i64, i64)> = stmt_daily
-        .query_map(rusqlite::params![&canonical_name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Peak Day
-    if let Some((_d, tokens, min_ts)) = daily_rows.iter().max_by_key(|r| r.1) {
-        if *tokens > 0 {
+fn push_common_achievements(
+    achievements: &mut Vec<Achievement>,
+    daily: &BTreeMap<i32, (i64, i64)>,
+    sources: HashMap<u16, i64>,
+    projects: HashMap<u16, i64>,
+    cache: &RollupCache,
+) {
+    // Peak Day (max_by_key keeps the last/latest day on tie, matching original Vec::iter().max_by_key).
+    if let Some((_, &(tokens, min_ts))) = daily.iter().max_by_key(|(_, (tok, _))| *tok) {
+        if tokens > 0 {
             achievements.push(Achievement {
                 kind: "peak_day".to_string(),
                 tier: None,
                 title: "Peak Day".to_string(),
-                value: format!("{} tokens", format_tokens(*tokens)),
-                earned_ts: Some(*min_ts),
+                value: format!("{} tokens", format_tokens(tokens)),
+                earned_ts: Some(min_ts),
             });
         }
     }
 
-    // Longest Streak
-    let day_fmt = format_description!("[year]-[month]-[day]");
+    // Longest Streak (strict `run > longest` keeps the earliest tie).
     let mut longest = 0i64;
     let mut longest_end_ts: Option<i64> = None;
     let mut run = 0i64;
-    let mut prev: Option<time::Date> = None;
-
-    for (d_str, _tokens, min_ts) in &daily_rows {
-        let Ok(parsed) = time::Date::parse(d_str, &day_fmt) else { continue };
+    let mut prev: Option<i32> = None;
+    for (&day, &(_tok, min_ts)) in daily {
         if let Some(p) = prev {
-            if next_day(p) == parsed {
+            if p + 1 == day {
                 run += 1;
             } else {
                 run = 1;
@@ -2232,11 +2251,10 @@ pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievemen
         }
         if run > longest {
             longest = run;
-            longest_end_ts = Some(*min_ts);
+            longest_end_ts = Some(min_ts);
         }
-        prev = Some(parsed);
+        prev = Some(day);
     }
-
     if longest >= 2 {
         achievements.push(Achievement {
             kind: "longest_streak".to_string(),
@@ -2247,38 +2265,108 @@ pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievemen
         });
     }
 
-    // 2. Multi-Harness
-    let sql_sources = format!(
-        "SELECT u.source, MIN(u.min_ts) as first_ts
-         FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {SHOWS_AS_1} AND {H}
-         GROUP BY u.source
-         ORDER BY first_ts ASC",
-        H = NOT_HIDDEN
-    );
-    let mut stmt_sources = conn.prepare(&sql_sources)?;
-    let sources: Vec<(String, i64)> = stmt_sources
-        .query_map(rusqlite::params![&canonical_name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
+    // Multi-Harness
     if sources.len() >= 2 {
+        let mut src_list: Vec<i64> = sources.into_values().collect();
+        src_list.sort_unstable();
         achievements.push(Achievement {
             kind: "multi_harness".to_string(),
             tier: None,
             title: "Multi-Harness".to_string(),
-            value: format!("Used in {} harnesses", sources.len()),
-            earned_ts: Some(sources[1].1),
+            value: format!("Used in {} harnesses", src_list.len()),
+            earned_ts: Some(src_list[1]),
         });
     }
 
-    // 3. Family Champion. All-time totals per model come from the memoised
-    // standings rather than another pass over every event.
-    let fam = families::family_for(&canonical_name);
+    // First Project & Project Explorer — collected after caller pushes champion & milestones.
+    let _ = (projects, cache);
+}
+
+fn push_project_achievements(
+    achievements: &mut Vec<Achievement>,
+    projects: HashMap<u16, i64>,
+    cache: &RollupCache,
+) {
+    let mut proj_list: Vec<(&str, i64)> = projects
+        .into_iter()
+        .map(|(pid, first_ts)| (cache.projects[pid as usize].as_str(), first_ts))
+        .collect();
+    proj_list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+    if let Some(&(first_proj, first_ts)) = proj_list.first() {
+        achievements.push(Achievement {
+            kind: "first_project".to_string(),
+            tier: None,
+            title: "First Project".to_string(),
+            value: first_proj.to_string(),
+            earned_ts: Some(first_ts),
+        });
+    }
+
+    if proj_list.len() >= 3 {
+        achievements.push(Achievement {
+            kind: "project_explorer".to_string(),
+            tier: None,
+            title: "Project Explorer".to_string(),
+            value: format!("Used in {} projects", proj_list.len()),
+            earned_ts: Some(proj_list[2].1),
+        });
+    }
+}
+
+pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievement>> {
+    let cache = RollupCache::get(store)?;
+    let standings = daily_standings(store)?;
+    let Some(mid) = cache.model_id(model) else {
+        return Ok(Vec::new());
+    };
+    let win = cache.window(store, None)?;
+
+    let mut exists = false;
+    let mut daily: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
+    let mut sources: HashMap<u16, i64> = HashMap::new();
+    let mut projects: HashMap<u16, i64> = HashMap::new();
+    let mut hours: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+
+    win.for_each_visible(|r| {
+        if r.model != mid {
+            return;
+        }
+        exists = true;
+        let tok = r.tokens();
+        let d = daily.entry(r.day).or_insert((0, r.min_ts));
+        d.0 += tok;
+        d.1 = d.1.min(r.min_ts);
+
+        sources
+            .entry(r.source)
+            .and_modify(|ts| *ts = (*ts).min(r.min_ts))
+            .or_insert(r.min_ts);
+
+        if cache.raw_project_is_named[r.raw_project as usize] {
+            projects
+                .entry(r.project)
+                .and_modify(|ts| *ts = (*ts).min(r.min_ts))
+                .or_insert(r.min_ts);
+        }
+
+        let h = hours.entry(r.min_ts / 3_600_000).or_insert((0, 0.0));
+        h.0 += tok;
+        if r.is_priced() {
+            h.1 += r.cost;
+        }
+    });
+
+    if !exists {
+        return Ok(Vec::new());
+    }
+
+    let mut achievements = Vec::new();
+    push_common_achievements(&mut achievements, &daily, sources, HashMap::new(), &cache);
+
+    let canonical_name = &cache.models[mid as usize];
+    let fam = cache.model_families[mid as usize];
     if fam != "Other" {
-        // The family's highest total; a tie goes to the first name, matching the
-        // standings' own (tokens desc, name asc) order.
         let top_in_fam = standings
             .names
             .iter()
@@ -2287,7 +2375,7 @@ pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievemen
             .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
         if let Some((top_model, top_tokens)) = top_in_fam {
-            if *top_model == canonical_name && top_tokens > 0 {
+            if top_model == canonical_name && top_tokens > 0 {
                 achievements.push(Achievement {
                     kind: "family_champion".to_string(),
                     tier: None,
@@ -2299,55 +2387,15 @@ pub fn model_achievements(store: &Store, model: &str) -> DbResult<Vec<Achievemen
         }
     }
 
-    // 4. Token Milestones & Big Spender
-    achievements.extend(milestone_achievements(
-        &conn,
-        SHOWS_AS_1,
-        &model_rows(1),
-        &[rusqlite::types::Value::Text(canonical_name.clone())],
+    achievements.extend(milestone_achievements_from_hours(
+        store,
+        &cache,
+        &hours,
+        cache.model_refs(mid),
+        |m| m == mid,
     )?);
 
-    // 5. First Project & Project Explorer
-    let sql_projects = format!(
-        "SELECT {P} as p, MIN(u.min_ts) as first_ts
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {SHOWS_AS_1} AND {H}
-           AND u.project IS NOT NULL AND u.project != '' AND u.project != 'unknown'
-           AND {P} != 'unknown'
-         GROUP BY p
-         ORDER BY first_ts ASC, p ASC",
-        H = NOT_HIDDEN,
-        P = PROJECT
-    );
-    let mut stmt_projects = conn.prepare(&sql_projects)?;
-    let projects: Vec<(String, i64)> = stmt_projects
-        .query_map(rusqlite::params![&canonical_name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if let Some((first_proj, first_ts)) = projects.first() {
-        achievements.push(Achievement {
-            kind: "first_project".to_string(),
-            tier: None,
-            title: "First Project".to_string(),
-            value: first_proj.clone(),
-            earned_ts: Some(*first_ts),
-        });
-    }
-
-    if projects.len() >= 3 {
-        achievements.push(Achievement {
-            kind: "project_explorer".to_string(),
-            tier: None,
-            title: "Project Explorer".to_string(),
-            value: format!("Used in {} projects", projects.len()),
-            earned_ts: Some(projects[2].1),
-        });
-    }
-
+    push_project_achievements(&mut achievements, projects, &cache);
     Ok(achievements)
 }
 
@@ -2433,6 +2481,7 @@ pub fn family_stats(store: &Store, days: i64) -> DbResult<Vec<FamilyStatsRow>> {
 ///
 /// The visible display names are exactly the standings' model list, which is
 /// memoised, so a family page no longer scans every event twice to find them.
+#[allow(dead_code)]
 fn family_model_names(store: &Store, family: &str) -> DbResult<Vec<String>> {
     Ok(daily_standings(store)?
         .names
@@ -2445,6 +2494,7 @@ fn family_model_names(store: &Store, family: &str) -> DbResult<Vec<String>> {
 /// Raw model names that can show as one of `names`: each name itself plus every
 /// alias with a segment shown as one of them. Read from `model_alias` alone, so
 /// it costs nothing next to the event queries it narrows.
+#[cfg_attr(not(test), allow(dead_code))]
 fn family_raw_names(conn: &rusqlite::Connection, names: &[String]) -> DbResult<Vec<String>> {
     let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut raw: BTreeSet<String> = names.iter().cloned().collect();
@@ -2461,6 +2511,7 @@ fn family_raw_names(conn: &rusqlite::Connection, names: &[String]) -> DbResult<V
 
 /// `?first, ?first+1, …`: `n` numbered holes. Numbered rather than bare `?`,
 /// which bind by position in the text and so cannot appear twice.
+#[cfg_attr(not(test), allow(dead_code))]
 fn holes(first: usize, n: usize) -> String {
     (first..first + n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",")
 }
@@ -2468,6 +2519,7 @@ fn holes(first: usize, n: usize) -> String {
 /// "This row displays as a family member", for the member names bound from
 /// `?first` on (`family_name_params`' order). Needs the `a` alias join. The
 /// exact test; `family_rows` is its narrowing.
+#[cfg_attr(not(test), allow(dead_code))]
 fn family_shows_as(names: &[String], first: usize) -> String {
     format!("COALESCE(a.canonical, u.model, 'unknown') IN ({})", holes(first, names.len()))
 }
@@ -2476,6 +2528,7 @@ fn family_shows_as(names: &[String], first: usize) -> String {
 /// is one of `family_raw_names` (bound right after the member names), plus
 /// NULL models, which show as 'unknown'. As with `MODEL_IS_1`, it only lets
 /// SQLite skip rows that cannot match.
+#[cfg_attr(not(test), allow(dead_code))]
 fn family_rows(names: &[String], raw: &[String], first: usize) -> impl Fn(&str) -> String {
     let raw_holes = holes(first + names.len(), raw.len());
     move |row| {
@@ -2484,6 +2537,7 @@ fn family_rows(names: &[String], raw: &[String], first: usize) -> impl Fn(&str) 
 }
 
 /// Values for the family holes: member names, then raw names.
+#[cfg_attr(not(test), allow(dead_code))]
 fn family_name_params(names: &[String], raw: &[String]) -> Vec<rusqlite::types::Value> {
     names
         .iter()
@@ -2500,174 +2554,179 @@ pub fn family_detail(store: &Store, family: &str, days: i64) -> DbResult<Option<
     let Some(fam) = families::canonical_family_name(family) else {
         return Ok(None);
     };
-    // Before `read_conn`: see `overview`.
-    let names = family_model_names(store, fam)?;
-    let conn = store.read_conn();
-    if names.is_empty() {
+    let cache = RollupCache::get(store)?;
+    let mut exists = false;
+    cache.window(store, None)?.for_each_visible(|r| {
+        if cache.model_families[r.model as usize] == fam {
+            exists = true;
+        }
+    });
+    if !exists {
         return Ok(None);
     }
 
     let cutoff_ts = cutoff(days);
-    let raw = family_raw_names(&conn, &names)?;
-    // ?1 is the window start; the names follow it.
-    let filter = family_shows_as(&names, 2);
-    let rows = usage_rows_where(Some("?1"), &family_rows(&names, &raw, 2));
-    let mut params = vec![rusqlite::types::Value::Integer(cutoff_ts)];
-    params.extend(family_name_params(&names, &raw));
+    let win = cache.window(store, Some(cutoff_ts))?;
 
-    let totals_sql = format!(
-        "SELECT COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM(u.reasoning_tokens),0),
-                COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0), COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {F} AND {H}",
-        T = TOKENS,
-        F = filter,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&totals_sql)?;
-    let (inp, out, cr, cw, reasoning, total, events, sessions, cost, first_ts, last_ts) =
-        stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, Option<f64>>(8)?,
-                r.get::<_, Option<i64>>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-            ))
-        })?;
+    #[derive(Default)]
+    struct ModelAgg {
+        input: i64,
+        output: i64,
+        cr: i64,
+        cw: i64,
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+        sources: Vec<u16>,
+        days: HashSet<i32>,
+    }
+    #[derive(Default)]
+    struct SrcAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+    }
+    #[derive(Default)]
+    struct ProjAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+    }
 
-    // Same shape as `model_stats`, restricted to the family's display names.
-    let models_sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM(u.input_tokens),0), COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts), GROUP_CONCAT(DISTINCT u.source),
-                COUNT(DISTINCT date(u.ts/1000, 'unixepoch'))
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {F} AND {H}
-         GROUP BY 1 ORDER BY 6 DESC",
-        T = TOKENS,
-        F = filter,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&models_sql)?;
-    let models: Vec<ModelStatsRow> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            let src_str: Option<String> = r.get(11)?;
-            let sources = src_str
-                .map(|s| s.split(',').map(String::from).collect())
-                .unwrap_or_default();
-            Ok(ModelStatsRow {
-                model: r.get(0)?,
-                input_tokens: r.get(1)?,
-                output_tokens: r.get(2)?,
-                cache_read_tokens: r.get(3)?,
-                cache_write_tokens: r.get(4)?,
-                tokens: r.get(5)?,
-                events: r.get(6)?,
-                sessions: r.get(7)?,
-                cost_usd: r.get(8)?,
-                first_ts: r.get(9)?,
-                last_ts: r.get(10)?,
-                sources,
-                active_days: r.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut total_window_tokens = 0i64;
+    let (mut inp, mut out, mut cr, mut cw, mut reasoning, mut total, mut events) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut sessions: HashSet<u32> = HashSet::new();
+    let mut cost: Option<f64> = None;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut by_model: HashMap<u16, ModelAgg> = HashMap::new();
+    let mut by_src: Vec<SrcAgg> = (0..cache.sources.len()).map(|_| SrcAgg::default()).collect();
+    let mut by_proj: HashMap<u16, ProjAgg> = HashMap::new();
+    let mut daily_map: BTreeMap<i32, i64> = BTreeMap::new();
 
-    let by_source = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.source, COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id), SUM(u.cost_usd)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {F} AND {H}
-             GROUP BY u.source ORDER BY 2 DESC",
-            T = TOKENS,
-            F = filter,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                Ok(SourceTotals {
-                    source: r.get(0)?,
-                    tokens: r.get(1)?,
-                    events: r.get(2)?,
-                    sessions: r.get(3)?,
-                    cost_usd: r.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        total_window_tokens += tok;
+        if cache.model_families[r.model as usize] != fam {
+            return;
+        }
+        let n = r.n as i64;
+        inp += r.input;
+        out += r.output;
+        cr += r.cache_read;
+        cw += r.cache_write;
+        reasoning += r.reasoning;
+        total += tok;
+        events += n;
+        if r.session_ref != 0 {
+            sessions.insert(r.session_ref);
+        }
+        add_cost(&mut cost, r);
+        first_ts = Some(first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        last_ts = Some(last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
 
-    let by_project = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {P}, COALESCE(SUM({T}),0), SUM(u.n),
-                    COUNT(DISTINCT u.session_id), SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE {F} AND {H}
-             GROUP BY 1 ORDER BY 2 DESC",
-            P = PROJECT,
-            T = TOKENS,
-            F = filter,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                Ok(ProjectRow {
-                    project: r.get(0)?,
-                    tokens: r.get(1)?,
-                    events: r.get(2)?,
-                    sessions: r.get(3)?,
-                    cost_usd: r.get(4)?,
-                    first_ts: r.get(5)?,
-                    last_ts: r.get(6)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+        let m = by_model.entry(r.model).or_default();
+        m.input += r.input;
+        m.output += r.output;
+        m.cr += r.cache_read;
+        m.cw += r.cache_write;
+        m.tokens += tok;
+        m.events += n;
+        if r.session_ref != 0 {
+            m.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut m.cost, r);
+        m.first_ts = Some(m.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        m.last_ts = Some(m.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        if !m.sources.contains(&r.source) {
+            m.sources.push(r.source);
+        }
+        m.days.insert(r.day);
 
-    let daily: Vec<HeatmapCell> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {F} AND {H}
-             GROUP BY d ORDER BY d",
-            T = TOKENS,
-            F = filter,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+        let s = &mut by_src[r.source as usize];
+        s.tokens += tok;
+        s.events += n;
+        if r.session_ref != 0 {
+            s.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut s.cost, r);
 
-    let dates: Vec<String> = daily.iter().map(|d| d.date.clone()).collect();
-    let active_days = dates.len() as i64;
-    let (current_streak, longest_streak) = streaks(&dates);
+        let p = by_proj.entry(r.project).or_default();
+        p.tokens += tok;
+        p.events += n;
+        if r.session_ref != 0 {
+            p.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut p.cost, r);
+        p.first_ts = Some(p.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        p.last_ts = Some(p.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        *daily_map.entry(r.day).or_insert(0) += tok;
+    });
+
+    let mut models: Vec<ModelStatsRow> = by_model
+        .into_iter()
+        .map(|(mid, m)| ModelStatsRow {
+            model: cache.models[mid as usize].clone(),
+            tokens: m.tokens,
+            input_tokens: m.input,
+            output_tokens: m.output,
+            cache_read_tokens: m.cr,
+            cache_write_tokens: m.cw,
+            events: m.events,
+            sessions: m.sessions.len() as i64,
+            cost_usd: m.cost,
+            first_ts: m.first_ts,
+            last_ts: m.last_ts,
+            sources: m.sources.into_iter().map(|s| cache.sources[s as usize].clone()).collect(),
+            active_days: m.days.len() as i64,
+        })
+        .collect();
+    models.sort_by_key(|m| Reverse(m.tokens));
+
+    let mut by_source: Vec<SourceTotals> = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.events > 0)
+        .map(|(i, s)| SourceTotals {
+            source: cache.sources[i].clone(),
+            tokens: s.tokens,
+            events: s.events,
+            sessions: s.sessions.len() as i64,
+            cost_usd: s.cost,
+        })
+        .collect();
+    by_source.sort_by_key(|s| Reverse(s.tokens));
+
+    let mut by_project: Vec<ProjectRow> = by_proj
+        .into_iter()
+        .map(|(pid, p)| ProjectRow {
+            project: cache.projects[pid as usize].clone(),
+            tokens: p.tokens,
+            events: p.events,
+            sessions: p.sessions.len() as i64,
+            cost_usd: p.cost,
+            first_ts: p.first_ts,
+            last_ts: p.last_ts,
+        })
+        .collect();
+    by_project.sort_by_key(|p| Reverse(p.tokens));
+
+    let day_nums: Vec<i32> = daily_map.keys().copied().collect();
+    let active_days = day_nums.len() as i64;
+    let (current_streak, longest_streak) = streaks_days(&day_nums);
+    let daily: Vec<HeatmapCell> = daily_map
+        .into_iter()
+        .map(|(day, tokens)| HeatmapCell { date: format_day(day), tokens })
+        .collect();
     let peak = daily.iter().max_by_key(|d| d.tokens);
-
-    let total_window_tokens = window_tokens(&conn, cutoff_ts)?;
 
     Ok(Some(FamilyDetail {
         family: fam.to_string(),
@@ -2678,7 +2737,7 @@ pub fn family_detail(store: &Store, family: &str, days: i64) -> DbResult<Option<
         cache_read_tokens: cr,
         cache_write_tokens: cw,
         events,
-        sessions,
+        sessions: sessions.len() as i64,
         cost_usd: cost,
         first_ts,
         last_ts,
@@ -2702,129 +2761,57 @@ pub fn family_achievements(store: &Store, family: &str) -> DbResult<Vec<Achievem
     let Some(fam) = families::canonical_family_name(family) else {
         return Ok(Vec::new());
     };
-    // Before `read_conn`: see `overview`.
+    let cache = RollupCache::get(store)?;
     let standings = daily_standings(store)?;
-    let names = family_model_names(store, fam)?;
-    let conn = store.read_conn();
-    if names.is_empty() {
+    let win = cache.window(store, None)?;
+
+    let mut exists = false;
+    let mut daily: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
+    let mut sources: HashMap<u16, i64> = HashMap::new();
+    let mut projects: HashMap<u16, i64> = HashMap::new();
+    let mut hours: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+
+    win.for_each_visible(|r| {
+        if cache.model_families[r.model as usize] != fam {
+            return;
+        }
+        exists = true;
+        let tok = r.tokens();
+        let d = daily.entry(r.day).or_insert((0, r.min_ts));
+        d.0 += tok;
+        d.1 = d.1.min(r.min_ts);
+
+        sources
+            .entry(r.source)
+            .and_modify(|ts| *ts = (*ts).min(r.min_ts))
+            .or_insert(r.min_ts);
+
+        if cache.raw_project_is_named[r.raw_project as usize] {
+            projects
+                .entry(r.project)
+                .and_modify(|ts| *ts = (*ts).min(r.min_ts))
+                .or_insert(r.min_ts);
+        }
+
+        let h = hours.entry(r.min_ts / 3_600_000).or_insert((0, 0.0));
+        h.0 += tok;
+        if r.is_priced() {
+            h.1 += r.cost;
+        }
+    });
+
+    if !exists {
         return Ok(Vec::new());
     }
-    let raw = family_raw_names(&conn, &names)?;
-    let filter = family_shows_as(&names, 1);
-    let narrow = family_rows(&names, &raw, 1);
-    let rows = usage_rows_where(None, &narrow);
-    let name_values = family_name_params(&names, &raw);
 
     let mut achievements = Vec::new();
+    push_common_achievements(&mut achievements, &daily, sources, HashMap::new(), &cache);
 
-    // 1. Daily usage for Peak Day and Longest Streak
-    let daily_rows: Vec<(String, i64, i64)> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(ts/1000, 'unixepoch') AS d, COALESCE(SUM({T}), 0), MIN(u.min_ts)
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {F} AND {H}
-             GROUP BY d ORDER BY d",
-            T = TOKENS,
-            F = filter,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(name_values.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    if let Some((_d, tokens, min_ts)) = daily_rows.iter().max_by_key(|r| r.1) {
-        if *tokens > 0 {
-            achievements.push(Achievement {
-                kind: "peak_day".to_string(),
-                tier: None,
-                title: "Peak Day".to_string(),
-                value: format!("{} tokens", format_tokens(*tokens)),
-                earned_ts: Some(*min_ts),
-            });
-        }
-    }
-
-    let day_fmt = format_description!("[year]-[month]-[day]");
-    let mut longest = 0i64;
-    let mut longest_end_ts: Option<i64> = None;
-    let mut run = 0i64;
-    let mut prev: Option<time::Date> = None;
-
-    for (d_str, _tokens, min_ts) in &daily_rows {
-        let Ok(parsed) = time::Date::parse(d_str, &day_fmt) else {
-            continue;
-        };
-        if let Some(p) = prev {
-            if next_day(p) == parsed {
-                run += 1;
-            } else {
-                run = 1;
-            }
-        } else {
-            run = 1;
-        }
-        if run > longest {
-            longest = run;
-            longest_end_ts = Some(*min_ts);
-        }
-        prev = Some(parsed);
-    }
-
-    if longest >= 2 {
-        achievements.push(Achievement {
-            kind: "longest_streak".to_string(),
-            tier: None,
-            title: "Longest Streak".to_string(),
-            value: format!("{} days in a row", longest),
-            earned_ts: longest_end_ts,
-        });
-    }
-
-    // 2. Multi-Harness
-    let sources: Vec<(String, i64)> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.source, MIN(u.min_ts) AS first_ts
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {F} AND {H}
-             GROUP BY u.source ORDER BY first_ts ASC",
-            F = filter,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(name_values.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    if sources.len() >= 2 {
-        achievements.push(Achievement {
-            kind: "multi_harness".to_string(),
-            tier: None,
-            title: "Multi-Harness".to_string(),
-            value: format!("Used in {} harnesses", sources.len()),
-            earned_ts: Some(sources[1].1),
-        });
-    }
-
-    // 3. Family Champion — the family that owns the most tokens overall
-    // carries the crown. "Other" is a bucket, not a family, so it never does.
     if fam != "Other" {
-        // All-time totals per model come from the memoised standings.
-        let family_totals: HashMap<&'static str, i64> = {
-            let mut totals: HashMap<&'static str, i64> = HashMap::new();
-            for (model, tokens) in standings.names.iter().zip(standings.totals()) {
-                *totals.entry(families::family_for(model)).or_insert(0) += tokens;
-            }
-            totals
-        };
+        let mut family_totals: HashMap<&'static str, i64> = HashMap::new();
+        for (model, tokens) in standings.names.iter().zip(standings.totals()) {
+            *family_totals.entry(families::family_for(model)).or_insert(0) += tokens;
+        }
         let top = family_totals.iter().max_by_key(|(_, tokens)| **tokens);
         if let Some((top_family, top_tokens)) = top {
             if *top_family == fam && *top_tokens > 0 {
@@ -2839,83 +2826,58 @@ pub fn family_achievements(store: &Store, family: &str) -> DbResult<Vec<Achievem
         }
     }
 
-    // 4. Token Milestones & Big Spender
-    achievements.extend(milestone_achievements(&conn, &filter, &narrow, &name_values)?);
+    let fam_refs = cache.family_model_refs(fam);
+    achievements.extend(milestone_achievements_from_hours(
+        store,
+        &cache,
+        &hours,
+        &fam_refs,
+        |mid| cache.model_families[mid as usize] == fam,
+    )?);
 
-    // 5. First Project & Project Explorer
-    let projects: Vec<(String, i64)> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {P} AS p, MIN(u.min_ts) AS first_ts
-             FROM {rows} u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE {F} AND {H}
-               AND u.project IS NOT NULL AND u.project != '' AND u.project != 'unknown'
-               AND {P} != 'unknown'
-             GROUP BY p
-             ORDER BY first_ts ASC, p ASC",
-            F = filter,
-            H = NOT_HIDDEN,
-            P = PROJECT
-        ))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(name_values.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    if let Some((first_proj, first_ts)) = projects.first() {
-        achievements.push(Achievement {
-            kind: "first_project".to_string(),
-            tier: None,
-            title: "First Project".to_string(),
-            value: first_proj.clone(),
-            earned_ts: Some(*first_ts),
-        });
-    }
-
-    if projects.len() >= 3 {
-        achievements.push(Achievement {
-            kind: "project_explorer".to_string(),
-            tier: None,
-            title: "Project Explorer".to_string(),
-            value: format!("Used in {} projects", projects.len()),
-            earned_ts: Some(projects[2].1),
-        });
-    }
-
+    push_project_achievements(&mut achievements, projects, &cache);
     Ok(achievements)
 }
 
 pub fn by_project(store: &Store, days: i64) -> DbResult<Vec<ProjectRow>> {
-    let sql = format!(
-        "SELECT {P}, COALESCE(SUM({T}),0), SUM(u.n),
-                COUNT(DISTINCT session_id), SUM(cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-         FROM {R} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H} GROUP BY 1 ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<ProjectRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(ProjectRow {
-                project: r.get(0)?,
-                tokens: r.get(1)?,
-                events: r.get(2)?,
-                sessions: r.get(3)?,
-                cost_usd: r.get(4)?,
-                first_ts: r.get(5)?,
-                last_ts: r.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    #[derive(Default)]
+    struct Agg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+    }
+    let mut acc: Vec<Agg> = (0..cache.projects.len()).map(|_| Agg::default()).collect();
+    win.for_each_visible(|r| {
+        let a = &mut acc[r.project as usize];
+        a.tokens += r.tokens();
+        a.events += r.n as i64;
+        if r.session_ref != 0 {
+            a.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut a.cost, r);
+        a.first_ts = Some(a.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        a.last_ts = Some(a.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+    });
+    let mut rows: Vec<ProjectRow> = acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, a)| a.events > 0)
+        .map(|(i, a)| ProjectRow {
+            project: cache.projects[i].clone(),
+            tokens: a.tokens,
+            events: a.events,
+            sessions: a.sessions.len() as i64,
+            cost_usd: a.cost,
+            first_ts: a.first_ts,
+            last_ts: a.last_ts,
+        })
+        .collect();
+    rows.sort_by_key(|r| Reverse(r.tokens));
     Ok(rows)
 }
 
@@ -2929,25 +2891,28 @@ pub fn by_project(store: &Store, days: i64) -> DbResult<Vec<ProjectRow>> {
 /// does not nag forever, and the list is capped so a big cleanup cannot flood it.
 pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
     const MAX_SUGGESTIONS: usize = 20;
-    let conn = store.read_conn();
-    let sql = format!(
-        "SELECT {P}, COALESCE(SUM({T}),0), MAX(u.max_ts)
-         FROM {R} u LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {P} != 'unknown' GROUP BY 1",
-        T = TOKENS,
-        P = PROJECT,
-        R = usage_rows(None)
-    );
-    let rows: Vec<(String, i64, Option<i64>)> = {
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut proj_agg: Vec<(i64, Option<i64>, bool)> = vec![(0, None, false); cache.projects.len()];
+    win.for_each_all(|r| {
+        if Some(r.project) == cache.unknown_project {
+            return;
+        }
+        let e = &mut proj_agg[r.project as usize];
+        e.0 += r.tokens();
+        e.1 = Some(e.1.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        e.2 = true;
+    });
+    let rows: Vec<(String, i64, Option<i64>)> = proj_agg
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, _, seen))| *seen)
+        .map(|(i, (tok, last, _))| (cache.projects[i].clone(), tok, last))
+        .collect();
     // A self-mapping is a decision, not a guess: the folder was kept on purpose.
-    let pinned: std::collections::HashSet<String> = {
-        let mut stmt = conn.prepare("SELECT alias FROM project_alias WHERE alias = canonical")?;
+    let pinned: HashSet<String> = {
+        let conn = store.read_conn();
+        let mut stmt = conn.prepare_cached("SELECT alias FROM project_alias WHERE alias = canonical")?;
         let pinned = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         pinned
     };
@@ -3067,35 +3032,36 @@ pub fn project_suggestions(store: &Store) -> DbResult<Vec<ProjectSuggestion>> {
 }
 
 pub fn daily_by_project(store: &Store, days: i64) -> DbResult<Vec<DailyProjectRow>> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d,
-                {P},
-                COALESCE(SUM({T}),0),
-                SUM(cost_usd)
-         FROM {R} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H}
-           AND {P} != '' AND {P} != 'unknown'
-         GROUP BY d, {P}
-         ORDER BY d, {P}",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<DailyProjectRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(DailyProjectRow {
-                date: r.get(0)?,
-                project: r.get(1)?,
-                tokens: r.get(2)?,
-                cost_usd: r.get(3)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(i32, u16), (i64, Option<f64>)> = HashMap::new();
+    win.for_each_visible(|r| {
+        if Some(r.project) == cache.unknown_project || cache.projects[r.project as usize].is_empty() {
+            return;
+        }
+        let e = agg.entry((r.day, r.project)).or_insert((0, None));
+        e.0 += r.tokens();
+        add_cost(&mut e.1, r);
+    });
+    let mut items: Vec<(i32, &str, i64, Option<f64>)> = agg
+        .into_iter()
+        .map(|((day, pid), (tokens, cost))| (day, cache.projects[pid as usize].as_str(), tokens, cost))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::with_capacity(items.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for (day, project, tokens, cost_usd) in items {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(DailyProjectRow { date, project: project.to_string(), tokens, cost_usd });
+    }
+    Ok(out)
 }
 
 /// Full detail card for a single project, keyed by project path (or 'unknown'),
@@ -3105,227 +3071,195 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
     // root or merged by hand); resolve first so the whole card answers for the
     // project the folder belongs to.
     let project = store.project_canonical(project);
-    let is_unknown = project == "unknown";
-    let exists_sql = if is_unknown {
-        format!(
-            "SELECT 1 FROM usage_event u
-             LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE {U} AND {UNKNOWN_PROJECT} AND {H} LIMIT 1",
-            U = unknown_project_rows("u"),
-            H = NOT_HIDDEN
-        )
-    } else {
-        format!(
-            "SELECT 1 FROM usage_event u
-             LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE {P} = ?1 AND {N} AND {H} LIMIT 1",
-            H = NOT_HIDDEN,
-            P = PROJECT,
-            N = project_rows("u", 1)
-        )
+    let cache = RollupCache::get(store)?;
+    let Some(pid) = cache.project_id(&project) else {
+        return Ok(None);
     };
-    let conn = store.read_conn();
-    let mut exists_stmt = conn.prepare(&exists_sql)?;
-    let exists_res = if is_unknown {
-        exists_stmt.query_row([], |_| Ok(()))
-    } else {
-        exists_stmt.query_row(rusqlite::params![project], |_| Ok(()))
-    };
-    match exists_res {
-        Ok(_) => {}
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(e) => return Err(e),
+    let mut exists = false;
+    cache.window(store, None)?.for_each_visible(|r| {
+        if r.project == pid {
+            exists = true;
+        }
+    });
+    if !exists {
+        return Ok(None);
     }
 
     let cutoff_ts = cutoff(days);
-    // 'unknown' is matched on the raw folder, so its filter is its own narrowing.
-    let unknown_rows = |row: &str| unknown_project_rows(row);
-    let named_rows = |row: &str| project_rows(row, 2);
-    let (proj_filter, rows) = if is_unknown {
-        (UNKNOWN_PROJECT.to_string(), usage_rows_where(Some("?1"), &unknown_rows))
-    } else {
-        (format!("{PROJECT} = ?2"), usage_rows_where(Some("?1"), &named_rows))
-    };
+    let win = cache.window(store, Some(cutoff_ts))?;
+    let session_names = cache.sessions(store)?;
 
-    let sql = format!(
-        "SELECT COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(u.output_tokens),0),
-                COALESCE(SUM(u.cache_read_tokens),0), COALESCE(SUM(u.cache_write_tokens),0),
-                COALESCE(SUM(u.reasoning_tokens),0),
-                COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0), COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd), MIN(u.min_ts), MAX(u.max_ts)
-         FROM {rows} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {proj_filter} AND {H}",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let map_row = |r: &rusqlite::Row| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, Option<f64>>(8)?,
-            r.get::<_, Option<i64>>(9)?,
-            r.get::<_, Option<i64>>(10)?,
-        ))
-    };
-    let (inp, out, cr, cw, reasoning, total, events, sessions, cost, first_ts, last_ts) = if is_unknown {
-        stmt.query_row(rusqlite::params![cutoff_ts], map_row)?
-    } else {
-        stmt.query_row(rusqlite::params![cutoff_ts, project], map_row)?
-    };
+    #[derive(Default)]
+    struct ModelAgg {
+        tokens: i64,
+        input: i64,
+        output: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+    }
+    #[derive(Default)]
+    struct SrcAgg {
+        tokens: i64,
+        events: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+    }
+    struct SessAgg {
+        events: i64,
+        tokens: i64,
+        cost: Option<f64>,
+        first_ts: i64,
+        last_ts: i64,
+        models: Vec<u16>,
+    }
 
-    let (inp, out, cr, cw, reasoning, total, events, sessions, cost, first_ts, last_ts) = if events == 0 {
-        (0, 0, 0, 0, 0, 0, 0, 0, None, None, None)
-    } else {
-        (inp, out, cr, cw, reasoning, total, events, sessions, cost, first_ts, last_ts)
-    };
+    let mut total_window_tokens = 0i64;
+    let (mut inp, mut out, mut cr, mut cw, mut reasoning, mut total, mut events) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut sessions: HashSet<u32> = HashSet::new();
+    let mut cost: Option<f64> = None;
+    let mut first_ts: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut by_model_map: HashMap<u16, ModelAgg> = HashMap::new();
+    let mut by_src: Vec<SrcAgg> = (0..cache.sources.len()).map(|_| SrcAgg::default()).collect();
+    let mut daily_map: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut sess_map: HashMap<(&str, u16), SessAgg> = HashMap::new();
 
-    // by_model
-    let sql_model = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(SUM({T}),0),
-                COALESCE(SUM(u.input_tokens),0),
-                COALESCE(SUM(u.output_tokens),0),
-                SUM(u.n),
-                COUNT(DISTINCT u.session_id),
-                SUM(u.cost_usd),
-                MIN(u.min_ts),
-                MAX(u.max_ts)
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {proj_filter} AND {H}
-         GROUP BY 1 ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_model = conn.prepare(&sql_model)?;
-    let map_model = |r: &rusqlite::Row| {
-        Ok(ProjectModelRow {
-            model: r.get(0)?,
-            tokens: r.get(1)?,
-            input_tokens: r.get(2)?,
-            output_tokens: r.get(3)?,
-            events: r.get(4)?,
-            sessions: r.get(5)?,
-            cost_usd: r.get(6)?,
-            first_ts: r.get(7)?,
-            last_ts: r.get(8)?,
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        total_window_tokens += tok;
+        if r.project != pid {
+            return;
+        }
+        let n = r.n as i64;
+        inp += r.input;
+        out += r.output;
+        cr += r.cache_read;
+        cw += r.cache_write;
+        reasoning += r.reasoning;
+        total += tok;
+        events += n;
+        if r.session_ref != 0 {
+            sessions.insert(r.session_ref);
+        }
+        add_cost(&mut cost, r);
+        first_ts = Some(first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        last_ts = Some(last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        let m = by_model_map.entry(r.model).or_default();
+        m.tokens += tok;
+        m.input += r.input;
+        m.output += r.output;
+        m.events += n;
+        if r.session_ref != 0 {
+            m.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut m.cost, r);
+        m.first_ts = Some(m.first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        m.last_ts = Some(m.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+
+        let s = &mut by_src[r.source as usize];
+        s.tokens += tok;
+        s.events += n;
+        if r.session_ref != 0 {
+            s.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut s.cost, r);
+
+        *daily_map.entry(r.day).or_insert(0) += tok;
+
+        let sid = if r.session_ref == 0 {
+            "unknown"
+        } else {
+            session_names.get(&r.session_ref).map(String::as_str).unwrap_or("unknown")
+        };
+        let ss = sess_map.entry((sid, r.source)).or_insert_with(|| SessAgg {
+            events: 0,
+            tokens: 0,
+            cost: None,
+            first_ts: r.min_ts,
+            last_ts: r.max_ts,
+            models: Vec::new(),
+        });
+        ss.events += n;
+        ss.tokens += tok;
+        add_cost(&mut ss.cost, r);
+        ss.first_ts = ss.first_ts.min(r.min_ts);
+        ss.last_ts = ss.last_ts.max(r.max_ts);
+        if !ss.models.contains(&r.model) {
+            ss.models.push(r.model);
+        }
+    });
+
+    let mut by_model: Vec<ProjectModelRow> = by_model_map
+        .into_iter()
+        .map(|(mid, m)| ProjectModelRow {
+            model: cache.models[mid as usize].clone(),
+            tokens: m.tokens,
+            input_tokens: m.input,
+            output_tokens: m.output,
+            events: m.events,
+            sessions: m.sessions.len() as i64,
+            cost_usd: m.cost,
+            first_ts: m.first_ts,
+            last_ts: m.last_ts,
         })
-    };
-    let by_model: Vec<ProjectModelRow> = if is_unknown {
-        stmt_model.query_map(rusqlite::params![cutoff_ts], map_model)?.collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt_model.query_map(rusqlite::params![cutoff_ts, project], map_model)?.collect::<Result<Vec<_>, _>>()?
-    };
+        .collect();
+    by_model.sort_by_key(|m| Reverse(m.tokens));
 
-    // by_source
-    let sql_src = format!(
-        "SELECT u.source, COALESCE(SUM({T}),0), SUM(u.n), COUNT(DISTINCT u.session_id), SUM(u.cost_usd)
-         FROM {rows} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {proj_filter} AND {H}
-         GROUP BY u.source ORDER BY 2 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_src = conn.prepare(&sql_src)?;
-    let map_src = |r: &rusqlite::Row| {
-        Ok(SourceTotals {
-            source: r.get(0)?,
-            tokens: r.get(1)?,
-            events: r.get(2)?,
-            sessions: r.get(3)?,
-            cost_usd: r.get(4)?,
+    let mut by_source: Vec<SourceTotals> = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.events > 0)
+        .map(|(i, s)| SourceTotals {
+            source: cache.sources[i].clone(),
+            tokens: s.tokens,
+            events: s.events,
+            sessions: s.sessions.len() as i64,
+            cost_usd: s.cost,
         })
-    };
-    let by_source: Vec<SourceTotals> = if is_unknown {
-        stmt_src.query_map(rusqlite::params![cutoff_ts], map_src)?.collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt_src.query_map(rusqlite::params![cutoff_ts, project], map_src)?.collect::<Result<Vec<_>, _>>()?
-    };
+        .collect();
+    by_source.sort_by_key(|s| Reverse(s.tokens));
 
-    // daily series
-    let sql_daily = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
-         FROM {rows} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {proj_filter} AND {H}
-         GROUP BY d ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_daily = conn.prepare(&sql_daily)?;
-    let map_daily = |r: &rusqlite::Row| {
-        Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
-    };
-    let daily: Vec<HeatmapCell> = if is_unknown {
-        stmt_daily.query_map(rusqlite::params![cutoff_ts], map_daily)?.collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt_daily.query_map(rusqlite::params![cutoff_ts, project], map_daily)?.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let dates: Vec<String> = daily.iter().map(|d| d.date.clone()).collect();
-    let active_days = dates.len() as i64;
-    let (current_streak, longest_streak) = streaks(&dates);
+    let day_nums: Vec<i32> = daily_map.keys().copied().collect();
+    let active_days = day_nums.len() as i64;
+    let (current_streak, longest_streak) = streaks_days(&day_nums);
+    let daily: Vec<HeatmapCell> = daily_map
+        .into_iter()
+        .map(|(day, tokens)| HeatmapCell { date: format_day(day), tokens })
+        .collect();
     let peak = daily.iter().max_by_key(|d| d.tokens);
 
-    // sessions_list
-    let sql_sessions = format!(
-        "SELECT COALESCE(u.session_id, 'unknown'),
-                u.source,
-                SUM(u.n),
-                COALESCE(SUM({T}),0),
-                SUM(u.cost_usd),
-                MIN(u.min_ts),
-                MAX(u.max_ts),
-                GROUP_CONCAT(DISTINCT COALESCE(a.canonical, u.model, 'unknown'))
-         FROM {rows} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {proj_filter} AND {H}
-         GROUP BY COALESCE(u.session_id, 'unknown'), u.source
-         ORDER BY MAX(u.max_ts) DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let mut stmt_sessions = conn.prepare(&sql_sessions)?;
-    let map_session = |r: &rusqlite::Row| {
-        let models_str: Option<String> = r.get(7)?;
-        let mut models: Vec<String> = models_str
-            .map(|s| s.split(',').filter(|m| !m.is_empty()).map(String::from).collect())
-            .unwrap_or_default();
-        models.sort();
-        Ok(SessionRow {
-            session_id: r.get(0)?,
-            source: r.get(1)?,
-            events: r.get(2)?,
-            tokens: r.get(3)?,
-            cost_usd: r.get(4)?,
-            first_ts: r.get(5)?,
-            last_ts: r.get(6)?,
-            models,
+    let mut sessions_list: Vec<SessionRow> = sess_map
+        .into_iter()
+        .map(|((sid, src), mut ss)| {
+            ss.models.sort_unstable();
+            let models = ss
+                .models
+                .into_iter()
+                .filter_map(|mid| {
+                    let name = &cache.models[mid as usize];
+                    (!name.is_empty()).then(|| name.clone())
+                })
+                .collect();
+            SessionRow {
+                session_id: sid.to_string(),
+                source: cache.sources[src as usize].clone(),
+                events: ss.events,
+                tokens: ss.tokens,
+                cost_usd: ss.cost,
+                first_ts: ss.first_ts,
+                last_ts: ss.last_ts,
+                models,
+            }
         })
-    };
-    let sessions_list: Vec<SessionRow> = if is_unknown {
-        stmt_sessions.query_map(rusqlite::params![cutoff_ts], map_session)?.collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt_sessions.query_map(rusqlite::params![cutoff_ts, project], map_session)?.collect::<Result<Vec<_>, _>>()?
-    };
-
-    // total window tokens across all projects
-    let total_window_tokens = window_tokens(&conn, cutoff_ts)?;
+        .collect();
+    sessions_list.sort_by_key(|s| Reverse(s.last_ts));
 
     Ok(Some(ProjectDetail {
-        project: project.to_string(),
+        project,
         tokens: total,
         input_tokens: inp,
         output_tokens: out,
@@ -3333,7 +3267,7 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
         cache_read_tokens: cr,
         cache_write_tokens: cw,
         events,
-        sessions,
+        sessions: sessions.len() as i64,
         cost_usd: cost,
         first_ts,
         last_ts,
@@ -3354,91 +3288,89 @@ pub fn project_detail(store: &Store, project: &str, days: i64) -> DbResult<Optio
 /// model capsules: one row per (project, display model), most tokens first
 /// within a project. 'unknown' is a project here like any other.
 pub fn project_models(store: &Store, days: i64) -> DbResult<Vec<(String, String, i64)>> {
-    let sql = format!(
-        "SELECT {P}, COALESCE(a.canonical, u.model, 'unknown'), COALESCE(SUM({T}),0)
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H}
-         GROUP BY 1, 2 HAVING SUM({T}) > 0
-         ORDER BY 1, 3 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(u16, u16), i64> = HashMap::new();
+    win.for_each_visible(|r| {
+        *agg.entry((r.project, r.model)).or_insert(0) += r.tokens();
+    });
+    let mut rows: Vec<(String, String, i64)> = agg
+        .into_iter()
+        .filter(|&(_, tok)| tok > 0)
+        .map(|((pid, mid), tok)| (cache.projects[pid as usize].clone(), cache.models[mid as usize].clone(), tok))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
     Ok(rows)
 }
 
 /// Tokens per project per UTC day over the window, 'unknown' included (the
 /// Projects chart stacks it on top in grey). `daily_by_project` leaves it out.
 pub fn project_days(store: &Store, days: i64) -> DbResult<Vec<DailyProjectRow>> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, {P}, COALESCE(SUM({T}),0), SUM(cost_usd)
-         FROM {R} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H}
-         GROUP BY d, {P} HAVING SUM({T}) > 0
-         ORDER BY d, {P}",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(DailyProjectRow { date: r.get(0)?, project: r.get(1)?, tokens: r.get(2)?, cost_usd: r.get(3)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(i32, u16), (i64, Option<f64>)> = HashMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.day, r.project)).or_insert((0, None));
+        e.0 += r.tokens();
+        add_cost(&mut e.1, r);
+    });
+    let mut items: Vec<(i32, &str, i64, Option<f64>)> = agg
+        .into_iter()
+        .filter(|&(_, (tok, _))| tok > 0)
+        .map(|((day, pid), (tok, cost))| (day, cache.projects[pid as usize].as_str(), tok, cost))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::with_capacity(items.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for (day, project, tokens, cost_usd) in items {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(DailyProjectRow { date, project: project.to_string(), tokens, cost_usd });
+    }
+    Ok(out)
 }
 
 /// Every project's tokens over the window, most first: the ranking that
 /// colours projects alike on every page (`pages::project_palette`).
 pub fn project_tokens(store: &Store, days: i64) -> DbResult<Vec<(String, i64)>> {
-    let sql = format!(
-        "SELECT {P}, COALESCE(SUM({T}),0)
-         FROM {R} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H}
-         GROUP BY 1 ORDER BY 2 DESC, 1",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([cutoff(days)], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut acc: Vec<(i64, bool)> = vec![(0, false); cache.projects.len()];
+    win.for_each_visible(|r| {
+        let e = &mut acc[r.project as usize];
+        e.0 += r.tokens();
+        e.1 = true;
+    });
+    let mut rows: Vec<(String, i64)> = acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, seen))| *seen)
+        .map(|(i, (tok, _))| (cache.projects[i].clone(), tok))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(rows)
 }
 
 /// Every project's first visible call, all time (epoch ms): "first seen"
 /// stays the same whatever range the page shows.
 pub fn project_first_seen(store: &Store) -> DbResult<HashMap<String, i64>> {
-    let sql = format!(
-        "SELECT {P}, MIN(u.min_ts)
-         FROM {R} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {H}
-         GROUP BY 1",
-        H = NOT_HIDDEN,
-        P = PROJECT,
-        R = usage_rows(None)
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut first: Vec<Option<i64>> = vec![None; cache.projects.len()];
+    win.for_each_visible(|r| {
+        let f = &mut first[r.project as usize];
+        *f = Some(f.map_or(r.min_ts, |v| v.min(r.min_ts)));
+    });
     let mut out = HashMap::new();
-    for row in rows {
-        let (project, first) = row?;
-        if let Some(first) = first {
-            out.insert(project, first);
+    for (i, ts) in first.into_iter().enumerate() {
+        if let Some(ts) = ts {
+            out.insert(cache.projects[i].clone(), ts);
         }
     }
     Ok(out)
@@ -3456,6 +3388,7 @@ pub struct ProjectDayModel {
     pub cost_usd: Option<f64>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn project_daily_models_sql(is_unknown: bool) -> String {
     let (filter, rows) = if is_unknown {
         (UNKNOWN_PROJECT.to_string(), usage_rows_where(Some("?1"), &unknown_project_rows))
@@ -3476,106 +3409,115 @@ fn project_daily_models_sql(is_unknown: bool) -> String {
 }
 
 pub fn project_daily_models(store: &Store, project: &str, days: i64) -> DbResult<Vec<ProjectDayModel>> {
-    let is_unknown = project == "unknown";
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&project_daily_models_sql(is_unknown))?;
-    let map = |r: &rusqlite::Row| {
-        Ok(ProjectDayModel { date: r.get(0)?, model: r.get(1)?, tokens: r.get(2)?, calls: r.get(3)?, cost_usd: r.get(4)? })
+    let cache = RollupCache::get(store)?;
+    let Some(pid) = cache.project_id(project) else {
+        return Ok(Vec::new());
     };
-    let rows = if is_unknown {
-        stmt.query_map(rusqlite::params![cutoff(days)], map)?.collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt.query_map(rusqlite::params![cutoff(days), project], map)?.collect::<Result<Vec<_>, _>>()?
-    };
-    Ok(rows)
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(i32, u16), (i64, i64, Option<f64>)> = HashMap::new();
+    win.for_each_visible(|r| {
+        if r.project != pid {
+            return;
+        }
+        let e = agg.entry((r.day, r.model)).or_insert((0, 0, None));
+        e.0 += r.tokens();
+        e.1 += r.n as i64;
+        add_cost(&mut e.2, r);
+    });
+    let mut items: Vec<(i32, u16, i64, i64, Option<f64>)> = agg
+        .into_iter()
+        .map(|((day, mid), (tok, calls, cost))| (day, mid, tok, calls, cost))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
+    let mut out = Vec::with_capacity(items.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for (day, mid, tokens, calls, cost_usd) in items {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        out.push(ProjectDayModel { date, model: cache.models[mid as usize].clone(), tokens, calls, cost_usd });
+    }
+    Ok(out)
 }
 
 /// A project's first and last visible call, all time (epoch ms).
 pub fn project_span(store: &Store, project: &str) -> DbResult<(Option<i64>, Option<i64>)> {
-    let is_unknown = project == "unknown";
-    let (filter, rows) = if is_unknown {
-        (UNKNOWN_PROJECT.to_string(), usage_rows_where(None, &unknown_project_rows))
-    } else {
-        (format!("{PROJECT} = ?1"), usage_rows_where(None, &|r: &str| project_rows(r, 1)))
+    let cache = RollupCache::get(store)?;
+    let Some(pid) = cache.project_id(project) else {
+        return Ok((None, None));
     };
-    let sql = format!(
-        "SELECT MIN(u.min_ts), MAX(u.max_ts) FROM {rows} u
-         LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE {filter} AND {H}",
-        H = NOT_HIDDEN
-    );
-    let conn = store.read_conn();
-    if is_unknown {
-        conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-    } else {
-        conn.query_row(&sql, [project], |r| Ok((r.get(0)?, r.get(1)?)))
-    }
+    let win = cache.window(store, None)?;
+    let (mut first, mut last): (Option<i64>, Option<i64>) = (None, None);
+    win.for_each_visible(|r| {
+        if r.project == pid {
+            first = Some(first.map_or(r.min_ts, |v| v.min(r.min_ts)));
+            last = Some(last.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        }
+    });
+    Ok((first, last))
 }
 
 pub fn heatmap(store: &Store, days: i64) -> DbResult<Vec<HeatmapCell>> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
-         FROM {R} u WHERE {H} GROUP BY d ORDER BY d",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<HeatmapCell> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: BTreeMap<i32, i64> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        *agg.entry(r.day).or_insert(0) += r.tokens();
+    });
+    Ok(agg
+        .into_iter()
+        .map(|(day, tokens)| HeatmapCell { date: format_day(day), tokens })
+        .collect())
 }
 
 pub fn hourly(store: &Store) -> DbResult<Vec<HourRow>> {
-    let sql = format!(
-        "SELECT CAST(strftime('%H', ts/1000, 'unixepoch') AS INTEGER), COALESCE(SUM({T}),0)
-         FROM {R} u WHERE {H} GROUP BY 1 ORDER BY 1",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(None)
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<HourRow> = stmt
-        .query_map([], |r| Ok(HourRow { hour: r.get(0)?, tokens: r.get(1)? }))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut sums = [0i64; 24];
+    let mut seen = [false; 24];
+    win.for_each_visible(|r| {
+        let h = r.utc_hour();
+        sums[h] += r.tokens();
+        seen[h] = true;
+    });
+    Ok((0..24)
+        .filter(|&h| seen[h])
+        .map(|h| HourRow { hour: h as i64, tokens: sums[h] })
+        .collect())
 }
 
 pub fn peak_days(store: &Store, days: i64) -> DbResult<Vec<PeakDayRow>> {
-    let sql = format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown') AS model,
-                date(u.ts/1000, 'unixepoch') AS d,
-                COALESCE(SUM({T}), 0) AS tokens,
-                COALESCE(SUM(u.cost_usd), 0.0) AS cost
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H}
-         GROUP BY 1, 2
-         HAVING SUM({T}) > 0
-         ORDER BY tokens DESC, d DESC
-         LIMIT 5",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(Some("?1"))
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<PeakDayRow> = stmt
-        .query_map([cutoff(days)], |r| {
-            Ok(PeakDayRow {
-                model: r.get(0)?,
-                date: r.get(1)?,
-                tokens: r.get(2)?,
-                cost_usd: r.get(3)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
+    let mut agg: HashMap<(u16, i32), (i64, f64)> = HashMap::new();
+    win.for_each_visible(|r| {
+        let e = agg.entry((r.model, r.day)).or_insert((0, 0.0));
+        e.0 += r.tokens();
+        if r.is_priced() {
+            e.1 += r.cost;
+        }
+    });
+    let mut items: Vec<(u16, i32, i64, f64)> = agg
+        .into_iter()
+        .filter(|&(_, (tok, _))| tok > 0)
+        .map(|((mid, day), (tok, cost))| (mid, day, tok, cost))
+        .collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    items.truncate(5);
+    Ok(items
+        .into_iter()
+        .map(|(mid, day, tokens, cost_usd)| PeakDayRow {
+            model: cache.models[mid as usize].clone(),
+            date: format_day(day),
+            tokens,
+            cost_usd,
+        })
+        .collect())
 }
 
 /// The whole Wrapped card in one read: totals, top models, harness mix, daily
@@ -3583,101 +3525,93 @@ pub fn peak_days(store: &Store, days: i64) -> DbResult<Vec<PeakDayRow>> {
 /// hour-of-day buckets, top project and the estimated share — all through the
 /// same alias-resolving, hidden-model-excluding lens as every other aggregate.
 pub fn wrapped_summary(store: &Store, days: i64) -> DbResult<WrappedSummary> {
-    let cut = cutoff(days);
-    let w = NOT_HIDDEN;
-    let rows = usage_rows(Some("?1"));
-    let conn = store.read_conn();
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, Some(cutoff(days)))?;
 
-    // One row of totals, always present (aggregates without GROUP BY never skip).
-    let (total_tokens, events, sessions, first_ts, last_ts, estimated_tokens) = conn
-        .query_row(
-            &format!(
-                "SELECT COALESCE(SUM({T}),0), COALESCE(SUM(u.n),0), COUNT(DISTINCT u.session_id),
-                        MIN(u.min_ts), MAX(u.max_ts),
-                        COALESCE(SUM(CASE WHEN u.estimated = 1 THEN {T} ELSE 0 END),0)
-                 FROM {rows} u WHERE {w}",
-                T = TOKENS
-            ),
-            [cut],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
-        )?;
+    let (mut total_tokens, mut events, mut estimated_tokens) = (0i64, 0i64, 0i64);
+    let mut sessions: HashSet<u32> = HashSet::new();
+    let (mut first_ts, mut last_ts): (Option<i64>, Option<i64>) = (None, None);
+    let mut by_model: Vec<(i64, i64)> = vec![(0, 0); cache.models.len()];
+    let mut by_src: Vec<(i64, bool)> = vec![(0, false); cache.sources.len()];
+    let mut daily_map: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut hours = [0i64; 24];
+    let mut hours_seen = [false; 24];
+    let mut by_proj: Vec<(i64, bool)> = vec![(0, false); cache.projects.len()];
 
-    let top_models = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT COALESCE(a.canonical, u.model, 'unknown'), COALESCE(SUM({T}),0), SUM(u.n)
-             FROM {rows} u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 6",
-            T = TOKENS
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(WrappedModelRow { model: r.get(0)?, tokens: r.get(1)?, events: r.get(2)? })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        let n = r.n as i64;
+        total_tokens += tok;
+        events += n;
+        if r.session_ref != 0 {
+            sessions.insert(r.session_ref);
+        }
+        first_ts = Some(first_ts.map_or(r.min_ts, |v| v.min(r.min_ts)));
+        last_ts = Some(last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        if r.is_estimated() {
+            estimated_tokens += tok;
+        }
+        let m = &mut by_model[r.model as usize];
+        m.0 += tok;
+        m.1 += n;
+        let s = &mut by_src[r.source as usize];
+        s.0 += tok;
+        s.1 = true;
+        *daily_map.entry(r.day).or_insert(0) += tok;
+        let h = r.utc_hour();
+        hours[h] += tok;
+        hours_seen[h] = true;
+        if Some(r.project) != cache.unknown_project {
+            let p = &mut by_proj[r.project as usize];
+            p.0 += tok;
+            p.1 = true;
+        }
+    });
 
-    let by_source = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.source, COALESCE(SUM({T}),0)
-             FROM {rows} u WHERE {w} GROUP BY 1 ORDER BY 2 DESC",
-            T = TOKENS
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(WrappedSourceRow { source: r.get(0)?, tokens: r.get(1)? })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    let mut top_models: Vec<WrappedModelRow> = by_model
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, ev))| *ev > 0)
+        .map(|(i, (tokens, events))| WrappedModelRow {
+            model: cache.models[i].clone(),
+            tokens,
+            events,
+        })
+        .collect();
+    top_models.sort_by_key(|m| Reverse(m.tokens));
+    top_models.truncate(6);
 
-    // Daily totals double as the waveform and the streak/active-day input.
-    let daily: Vec<HeatmapCell> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(u.ts/1000,'unixepoch') AS d, COALESCE(SUM({T}),0)
-             FROM {rows} u WHERE {w} GROUP BY d ORDER BY d",
-            T = TOKENS
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| Ok(HeatmapCell { date: r.get(0)?, tokens: r.get(1)? }))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    let (current_streak, longest_streak) = streaks(&daily.iter().map(|c| c.date.clone()).collect::<Vec<_>>());
-    let active_days = daily.len() as i64;
+    let mut by_source: Vec<WrappedSourceRow> = by_src
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, seen))| *seen)
+        .map(|(i, (tokens, _))| WrappedSourceRow {
+            source: cache.sources[i].clone(),
+            tokens,
+        })
+        .collect();
+    by_source.sort_by_key(|s| Reverse(s.tokens));
 
+    let day_nums: Vec<i32> = daily_map.keys().copied().collect();
+    let (current_streak, longest_streak) = streaks_days(&day_nums);
+    let active_days = day_nums.len() as i64;
+    let daily: Vec<HeatmapCell> = daily_map
+        .into_iter()
+        .map(|(day, tokens)| HeatmapCell { date: format_day(day), tokens })
+        .collect();
     let (peak_day, peak_day_tokens) = daily
         .iter()
         .max_by_key(|c| c.tokens)
         .map(|c| (Some(c.date.clone()), c.tokens))
         .unwrap_or((None, 0));
 
-    // Hour-of-day buckets feed both the "power hour" and the night share.
-    let hours: Vec<HourRow> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT CAST(strftime('%H', u.ts/1000, 'unixepoch') AS INTEGER), COALESCE(SUM({T}),0)
-             FROM {rows} u WHERE {w} GROUP BY 1 ORDER BY 1",
-            T = TOKENS
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| Ok(HourRow { hour: r.get(0)?, tokens: r.get(1)? }))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    let busiest_hour = hours.iter().max_by_key(|h| h.tokens).map(|h| h.hour);
-    let night_tokens: i64 = hours
-        .iter()
-        .filter(|h| h.hour >= 22 || h.hour < 6)
-        .map(|h| h.tokens)
+    let busiest_hour = (0..24)
+        .filter(|&h| hours_seen[h])
+        .max_by_key(|&h| hours[h])
+        .map(|h| h as i64);
+    let night_tokens: i64 = (0..24)
+        .filter(|&h| !(6..22).contains(&h))
+        .map(|h| hours[h])
         .sum();
     let night_share = if total_tokens > 0 {
         night_tokens as f64 / total_tokens as f64
@@ -3685,21 +3619,14 @@ pub fn wrapped_summary(store: &Store, days: i64) -> DbResult<WrappedSummary> {
         0.0
     };
 
-    let (top_project, top_project_tokens) = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PROJECT}, COALESCE(SUM({T}),0)
-             FROM {rows} u LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE {w} AND {PROJECT} != 'unknown' GROUP BY 1 ORDER BY 2 DESC LIMIT 1",
-            T = TOKENS
-        ))?;
-        let mut rows = stmt
-            .query_map([cut], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.pop().map(|(p, t)| (if p == "unknown" { None } else { Some(p) }, t)).unwrap_or((None, 0))
-    };
+    let (top_project, top_project_tokens) = by_proj
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, seen))| *seen)
+        .max_by_key(|(_, (tok, _))| *tok)
+        .map(|(i, (tok, _))| (Some(cache.projects[i].clone()), tok))
+        .unwrap_or((None, 0));
 
-    // For week/month the card compares against the requested window; all-time
-    // compares against first-event-to-today, so "X of Y days" reads honestly.
     let window_days = if days > 0 {
         days
     } else {
@@ -3710,7 +3637,7 @@ pub fn wrapped_summary(store: &Store, days: i64) -> DbResult<WrappedSummary> {
         period_days: days,
         total_tokens,
         events,
-        sessions,
+        sessions: sessions.len() as i64,
         active_days,
         window_days,
         current_streak,
@@ -3743,20 +3670,28 @@ pub struct EstimatedShare {
 }
 
 pub fn estimated_share(store: &Store) -> DbResult<Vec<EstimatedShare>> {
-    let sql = format!(
-        "SELECT source, SUM(u.n), COALESCE(SUM(estimated * u.n),0)
-         FROM {R} u WHERE {H} GROUP BY source HAVING SUM(estimated) > 0",
-        H = NOT_HIDDEN,
-        R = usage_rows(None)
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<EstimatedShare> = stmt
-        .query_map([], |r| {
-            Ok(EstimatedShare { source: r.get(0)?, events: r.get(1)?, estimated: r.get(2)? })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut acc: Vec<(i64, i64, bool)> = vec![(0, 0, false); cache.sources.len()];
+    win.for_each_visible(|r| {
+        let e = &mut acc[r.source as usize];
+        let n = r.n as i64;
+        e.0 += n;
+        if r.is_estimated() {
+            e.1 += n;
+            e.2 = true;
+        }
+    });
+    Ok(acc
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, _, has_est))| *has_est)
+        .map(|(i, (events, estimated, _))| EstimatedShare {
+            source: cache.sources[i].clone(),
+            events,
+            estimated,
+        })
+        .collect())
 }
 
 /// Date -> that day's (model id, tokens) rows.
@@ -3783,38 +3718,6 @@ impl Standings {
     }
 }
 
-/// Everything `daily_standings` depends on. The ingest generation catches
-/// upserts that change counts in place; row count and newest id catch writes
-/// that bypass ingest; the alias segments and hidden names decide which display
-/// name a token counts under and whether it counts at all. `now` plays no part:
-/// the standings are all-time.
-fn standings_key(store: &Store, conn: &rusqlite::Connection) -> DbResult<String> {
-    // Two subqueries, not one SELECT: alone, each takes SQLite's O(1)-ish fast
-    // path; together they would walk a whole index on every call.
-    let (rows, newest): (i64, Option<i64>) = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM event), (SELECT MAX(id) FROM event)",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let aliases: String = conn.query_row(
-        "SELECT COALESCE(group_concat(alias || char(31) || canonical || char(31) || from_ts
-                                      || char(31) || until_ts, char(30)), '')
-         FROM (SELECT * FROM model_alias ORDER BY alias, from_ts)",
-        [],
-        |r| r.get(0),
-    )?;
-    let hidden: String = conn.query_row(
-        "SELECT COALESCE(group_concat(name, char(30)), '') FROM (SELECT name FROM hidden_model ORDER BY name)",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(format!(
-        "{}|{rows}|{}|{aliases}\u{1d}{hidden}",
-        store.generation(),
-        newest.unwrap_or(0)
-    ))
-}
-
 /// Every day's per-model token totals, the input both standings replays
 /// (leaderboard events and Big-6 tenure) walk through in date order, and the
 /// source of all-time model totals and the visible model list.
@@ -3824,60 +3727,46 @@ fn standings_key(store: &Store, conn: &rusqlite::Connection) -> DbResult<String>
 /// replay is a Vec indexed by id rather than a HashMap keyed by name. Same-day
 /// rows are sorted by id, so same-day events come out deterministically.
 ///
-/// A full pass over every event, so it is memoised on the store and recomputed
-/// only when `standings_key` changes — a sync that stores something, or a
-/// merge, rename or hide.
+/// Memoised on the store and invalidated in O(1) whenever the database changes.
 fn daily_standings(store: &Store) -> DbResult<Arc<Standings>> {
-    let key = standings_key(store, &store.read_conn())?;
+    let key = store.cache_key()?;
     store.standings.get_or_compute(key, || compute_daily_standings(store))
 }
 
 fn compute_daily_standings(store: &Store) -> DbResult<Standings> {
-    let sql = format!(
-        "SELECT date(ts/1000,'unixepoch') AS d,
-                COALESCE(a.canonical, u.model, 'unknown') AS model,
-                COALESCE(SUM({T}),0) AS tokens
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE {H}
-         GROUP BY 1, 2
-         ORDER BY d ASC",
-        T = TOKENS,
-        H = NOT_HIDDEN,
-        R = usage_rows(None)
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, String, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut used = vec![false; cache.models.len()];
+    let mut by_day: BTreeMap<i32, HashMap<u16, i64>> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        used[r.model as usize] = true;
+        *by_day.entry(r.day).or_default().entry(r.model).or_insert(0) += r.tokens();
+    });
 
-    let mut names: Vec<String> = Vec::new();
-    {
-        let mut seen: HashSet<&str> = HashSet::new();
-        for (_, model, _) in &rows {
-            if seen.insert(model.as_str()) {
-                names.push(model.clone());
-            }
+    // `cache.models` is already sorted lexicographically, so filtering `used`
+    // yields sorted `names` and monotonic dense ids in O(models).
+    let mut names = Vec::new();
+    let mut dense = vec![0usize; cache.models.len()];
+    for (mid, &is_used) in used.iter().enumerate() {
+        if is_used {
+            dense[mid] = names.len();
+            names.push(cache.models[mid].clone());
         }
     }
-    names.sort();
-    let id_of: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
 
     let mut days_map: DailyStandings = BTreeMap::new();
-    for (d, model, tokens) in rows {
-        let id = id_of[model.as_str()];
-        days_map.entry(d).or_default().push((id, tokens));
-    }
-    for day_models in days_map.values_mut() {
-        day_models.sort_by_key(|(id, _)| *id);
+    for (day, models) in by_day {
+        let mut list: Vec<(usize, i64)> =
+            models.into_iter().map(|(mid, tok)| (dense[mid as usize], tok)).collect();
+        list.sort_by_key(|(id, _)| *id);
+        days_map.insert(format_day(day), list);
     }
     Ok(Standings { names, days: days_map })
 }
 
 pub fn leaderboard_events(store: &Store, days: i64) -> DbResult<Vec<LeaderboardEvent>> {
     let standings = daily_standings(store)?;
-    replay_leaderboard(store, days, &standings.names, &standings.days)
+    replay_leaderboard(days, &standings.names, &standings.days)
 }
 
 /// The leaderboard as if only the models `keep` takes had ever been used:
@@ -3892,16 +3781,12 @@ pub fn leaderboard_events_among(store: &Store, days: i64, keep: impl Fn(&str) ->
             among.insert(date.clone(), models);
         }
     }
-    replay_leaderboard(store, days, &standings.names, &among)
+    replay_leaderboard(days, &standings.names, &among)
 }
 
-fn replay_leaderboard(store: &Store, days: i64, names: &[String], days_map: &DailyStandings) -> DbResult<Vec<LeaderboardEvent>> {
+fn replay_leaderboard(days: i64, names: &[String], days_map: &DailyStandings) -> DbResult<Vec<LeaderboardEvent>> {
     let cutoff_ts = cutoff(days);
-    let cutoff_date: String = store.read_conn().query_row(
-        "SELECT date(?1/1000, 'unixepoch')",
-        [cutoff_ts],
-        |r| r.get(0),
-    )?;
+    let cutoff_date = format_day(ts_to_day(cutoff_ts));
     let is_all_time = days >= 3650 || days <= 0;
     let n_models = names.len();
 
@@ -4406,67 +4291,52 @@ pub fn big6_seats(names: &[String], days_map: &DailyStandings, today: &str) -> B
     }
 }
 
-/// (current, longest) consecutive-day streaks over a sorted list of ISO dates.
-/// Days are UTC; the current streak tolerates "today hasn't happened yet".
-fn streaks(dates: &[String]) -> (i64, i64) {
-    let day = format_description!("[year]-[month]-[day]");
-    let today = time::OffsetDateTime::now_utc().date().format(&day).unwrap_or_default();
-    let set: std::collections::HashSet<&String> = dates.iter().collect();
-
+/// (current, longest) consecutive-day streaks over a sorted, deduplicated slice of UTC day numbers.
+fn streaks_days(days: &[i32]) -> (i64, i64) {
+    if days.is_empty() {
+        return (0, 0);
+    }
     let mut longest = 0i64;
     let mut run = 0i64;
-    let mut prev: Option<time::Date> = None;
-    for d in dates {
-        let Ok(parsed) = time::Date::parse(d, &day) else { continue };
+    let mut prev: Option<i32> = None;
+    for &d in days {
         run = match prev {
-            Some(p) if next_day(p) == parsed => run + 1,
+            Some(p) if p + 1 == d => run + 1,
             _ => 1,
         };
         longest = longest.max(run);
-        prev = Some(parsed);
+        prev = Some(d);
     }
 
-    if dates.is_empty() {
+    let today = ts_to_day(now_ms());
+    let start = days.binary_search(&today).ok().or_else(|| days.binary_search(&(today - 1)).ok());
+    let Some(mut idx) = start else {
         return (0, longest);
-    }
-    let mut cursor = today.clone();
-    if !set.contains(&cursor) {
-        match shift_day(&today, -1) {
-            Some(y) => cursor = y,
-            None => return (0, longest),
-        }
-    }
-    let mut current = 0i64;
-    while set.contains(&cursor) {
+    };
+    let mut current = 1i64;
+    while idx > 0 && days[idx - 1] + 1 == days[idx] {
         current += 1;
-        match shift_day(&cursor, -1) {
-            Some(y) => cursor = y,
-            None => break,
-        }
+        idx -= 1;
     }
-
     (current, longest)
 }
 
-fn next_day(d: time::Date) -> time::Date {
-    d.next_day().unwrap_or(d)
+/// (current, longest) consecutive-day streaks over a sorted list of ISO dates.
+/// Days are UTC; the current streak tolerates "today hasn't happened yet".
+fn streaks(dates: &[String]) -> (i64, i64) {
+    let mut days: Vec<i32> = dates.iter().filter_map(|d| parse_day(d)).collect();
+    days.sort_unstable();
+    days.dedup();
+    streaks_days(&days)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn shift_day(s: &str, delta: i64) -> Option<String> {
-    let day = format_description!("[year]-[month]-[day]");
-    let mut d = time::Date::parse(s, &day).ok()?;
-    let steps = delta.unsigned_abs();
-    for _ in 0..steps {
-        d = if delta < 0 { d.previous_day()? } else { d.next_day()? };
-    }
-    d.format(&day).ok()
+    Some(format_day(parse_day(s)? + delta as i32))
 }
 
 fn days_between(from_str: &str, to_str: &str) -> Option<i64> {
-    let day = format_description!("[year]-[month]-[day]");
-    let d1 = time::Date::parse(from_str, &day).ok()?;
-    let d2 = time::Date::parse(to_str, &day).ok()?;
-    Some((d2 - d1).whole_days())
+    Some((parse_day(to_str)? - parse_day(from_str)?) as i64)
 }
 
 /// RFC3339 -> epoch ms, shared by the collectors.

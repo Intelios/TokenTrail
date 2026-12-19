@@ -2,11 +2,12 @@
 //! and how each is coloured, tagged and named. Sorting, the stack filter,
 //! search and hover are the view's: none of them asks for a new snapshot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::aggregate::{self, DbResult};
 use crate::pages::overview::Range;
-use crate::pages::{Column, ProjectPaint, day_run, fold_quiet, project_names, project_palette};
+use crate::pages::{Column, ProjectPaint, fold_quiet, project_names, project_palette};
+use crate::rollup::{add_cost, format_day, RollupCache};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,50 +69,109 @@ impl ProjectsPage {
 }
 
 pub fn projects_page(store: &Store, range: Range) -> DbResult<ProjectsPage> {
+    let cache = RollupCache::get(store)?;
     let days_back = range.days();
-    let totals = aggregate::by_project(store, days_back)?;
-    let ranked: Vec<String> = totals.iter().map(|p| p.project.clone()).collect();
+
+    // All-time first_seen per project.
+    let mut first_seen: Vec<Option<i64>> = vec![None; cache.projects.len()];
+    cache.window(store, None)?.for_each_visible(|r| {
+        let f = &mut first_seen[r.project as usize];
+        *f = Some(f.map_or(r.min_ts, |v| v.min(r.min_ts)));
+    });
+
+    #[derive(Default)]
+    struct ProjAgg {
+        tokens: i64,
+        calls: i64,
+        sessions: HashSet<u32>,
+        cost: Option<f64>,
+        last_ts: Option<i64>,
+        models: HashMap<u16, i64>,
+    }
+    let mut acc: Vec<ProjAgg> = (0..cache.projects.len()).map(|_| ProjAgg::default()).collect();
+    let mut day_proj: HashMap<(i32, u16), i64> = HashMap::new();
+    let mut min_day: Option<i32> = None;
+
+    let since = aggregate::cutoff(days_back);
+    cache.window(store, Some(since))?.for_each_visible(|r| {
+        let tok = r.tokens();
+        let p = &mut acc[r.project as usize];
+        p.tokens += tok;
+        p.calls += r.n as i64;
+        if r.session_ref != 0 {
+            p.sessions.insert(r.session_ref);
+        }
+        add_cost(&mut p.cost, r);
+        p.last_ts = Some(p.last_ts.map_or(r.max_ts, |v| v.max(r.max_ts)));
+        *p.models.entry(r.model).or_insert(0) += tok;
+
+        *day_proj.entry((r.day, r.project)).or_insert(0) += tok;
+    });
+
+    let mut proj_order: Vec<usize> = (0..cache.projects.len()).filter(|&i| acc[i].calls > 0).collect();
+    proj_order.sort_by_key(|&i| std::cmp::Reverse(acc[i].tokens));
+
+    let ranked: Vec<String> = proj_order.iter().map(|&i| cache.projects[i].clone()).collect();
     let (paints, pins) = project_palette(store, &ranked)?;
-    let first_seen = aggregate::project_first_seen(store)?;
     let stacks: HashMap<String, Vec<String>> =
         store.get_project_stacks()?.into_iter().map(|p| (p.project, p.stack)).collect();
-    let mut models: HashMap<String, Vec<(String, i64)>> = HashMap::new();
-    for (project, model, tokens) in aggregate::project_models(store, days_back)? {
-        models.entry(project).or_default().push((model, tokens));
-    }
     let names = project_names(&ranked);
-    let index: HashMap<&str, u32> = ranked.iter().enumerate().map(|(i, p)| (p.as_str(), i as u32)).collect();
 
-    let mut by_day: HashMap<String, Vec<(u32, i64)>> = HashMap::new();
-    for d in aggregate::project_days(store, days_back)? {
-        if let Some(&row) = index.get(d.project.as_str()) {
-            by_day.entry(d.date).or_default().push((row, d.tokens));
+    let mut row_of = vec![u32::MAX; cache.projects.len()];
+    for (row_idx, &pid) in proj_order.iter().enumerate() {
+        row_of[pid] = row_idx as u32;
+    }
+
+    let mut by_day: HashMap<i32, Vec<(u32, i64)>> = HashMap::new();
+    for ((day, pid), tok) in day_proj {
+        if tok > 0 {
+            let row = row_of[pid as usize];
+            if row != u32::MAX {
+                min_day = Some(min_day.map_or(day, |m| m.min(day)));
+                by_day.entry(day).or_default().push((row, tok));
+            }
         }
     }
-    let days = day_run(range, by_day.keys().min().map(String::as_str))
-        .into_iter()
-        .map(|date| {
-            let mut parts = by_day.remove(&date).unwrap_or_default();
-            parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            ProjectDay { total: parts.iter().map(|p| p.1).sum(), parts, date }
-        })
-        .collect();
+    let today_day = aggregate::now_ms().div_euclid(86_400_000) as i32;
+    let first_day = match range {
+        Range::All => min_day.unwrap_or(today_day),
+        _ => since.div_euclid(86_400_000) as i32,
+    };
+    let last_day = first_day.max(today_day);
+    let mut days = Vec::with_capacity((last_day - first_day + 1) as usize);
+    for day in first_day..=last_day {
+        let mut parts = by_day.remove(&day).unwrap_or_default();
+        parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let total = parts.iter().map(|p| p.1).sum();
+        days.push(ProjectDay { date: format_day(day), total, parts });
+    }
 
-    let rows = totals
+    let rows = proj_order
         .into_iter()
         .zip(names)
-        .map(|(p, name)| ProjectRow {
-            name,
-            tokens: p.tokens,
-            calls: p.events,
-            sessions: p.sessions,
-            cost_usd: p.cost_usd,
-            first_seen: first_seen.get(&p.project).copied(),
-            last_ts: p.last_ts,
-            paint: paints.get(&p.project).cloned().unwrap_or_default(),
-            stack: stacks.get(&p.project).cloned().unwrap_or_default(),
-            models: models.remove(&p.project).unwrap_or_default(),
-            project: p.project,
+        .map(|(pid, name)| {
+            let p = std::mem::take(&mut acc[pid]);
+            let mut models: Vec<(String, i64)> = p
+                .models
+                .into_iter()
+                .filter(|&(_, tok)| tok > 0)
+                .map(|(mid, tok)| (cache.models[mid as usize].clone(), tok))
+                .collect();
+            models.sort_by_key(|m| std::cmp::Reverse(m.1));
+            let project = cache.projects[pid].clone();
+            ProjectRow {
+                name,
+                tokens: p.tokens,
+                calls: p.calls,
+                sessions: p.sessions.len() as i64,
+                cost_usd: p.cost,
+                first_seen: first_seen[pid],
+                last_ts: p.last_ts,
+                paint: paints.get(&project).cloned().unwrap_or_default(),
+                stack: stacks.get(&project).cloned().unwrap_or_default(),
+                models,
+                project,
+            }
         })
         .collect();
     Ok(ProjectsPage { range, rows, days, pins })

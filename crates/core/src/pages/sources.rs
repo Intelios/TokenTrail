@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::aggregate::{self, DbResult, TOKENS};
+use crate::aggregate::{self, DbResult};
 use crate::collectors;
+use crate::rollup::RollupCache;
 use crate::store::Store;
 
 /// Days in a harness's trend: the last 90, today included, oldest first.
@@ -95,31 +96,35 @@ pub fn sources_page(store: &Store, home: &Path, tt1: bool) -> DbResult<SourcesPa
 
 fn kept(store: &Store) -> DbResult<HashMap<String, Kept>> {
     let today = aggregate::now_ms().div_euclid(DAY_MS);
-    let sql = format!(
-        "SELECT u.source, u.ts / {DAY_MS}, SUM(u.n), MIN(u.min_ts), MAX(u.max_ts), SUM({TOKENS}), SUM(u.estimated * u.n)
-         FROM {R} u GROUP BY u.source_ref, 2",
-        R = aggregate::usage_rows(None)
-    );
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    let mut out: HashMap<String, Kept> = HashMap::new();
-    while let Some(r) = rows.next()? {
-        let (first, last): (i64, i64) = (r.get(3)?, r.get(4)?);
-        let k = out
-            .entry(r.get(0)?)
-            .or_insert(Kept { calls: 0, first, last, trend: [0; TREND_DAYS], estimated: 0.0 });
-        k.calls += r.get::<_, i64>(2)?;
-        k.first = k.first.min(first);
-        k.last = k.last.max(last);
-        k.estimated += r.get::<_, f64>(6)?;
-        let back = today - r.get::<_, i64>(1)?;
-        if (0..TREND_DAYS as i64).contains(&back) {
-            k.trend[TREND_DAYS - 1 - back as usize] += r.get::<_, i64>(5)?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let mut by_src: Vec<Option<Kept>> = vec![None; cache.sources.len()];
+    win.for_each_all(|r| {
+        let k = by_src[r.source as usize].get_or_insert(Kept {
+            calls: 0,
+            first: r.min_ts,
+            last: r.max_ts,
+            trend: [0; TREND_DAYS],
+            estimated: 0.0,
+        });
+        let n = r.n as i64;
+        k.calls += n;
+        k.first = k.first.min(r.min_ts);
+        k.last = k.last.max(r.max_ts);
+        if r.is_estimated() {
+            k.estimated += n as f64;
         }
-    }
-    for k in out.values_mut() {
-        k.estimated /= k.calls.max(1) as f64;
+        let back = today - r.min_ts / DAY_MS;
+        if (0..TREND_DAYS as i64).contains(&back) {
+            k.trend[TREND_DAYS - 1 - back as usize] += r.tokens();
+        }
+    });
+    let mut out = HashMap::new();
+    for (i, slot) in by_src.into_iter().enumerate() {
+        if let Some(mut k) = slot {
+            k.estimated /= k.calls.max(1) as f64;
+            out.insert(cache.sources[i].clone(), k);
+        }
     }
     Ok(out)
 }

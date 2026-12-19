@@ -8,6 +8,7 @@ use crate::aggregate::{self, DbResult, ModelMeasureDay, ModelSourceMeasure};
 use crate::families;
 use crate::pages::overview::Range;
 use crate::pages::{day_run, utc_date};
+use crate::rollup::{add_cost as add_rollup_cost, format_day, RollupCache};
 use crate::store::Store;
 
 /// One day's normalized measures; cost stays absent when nothing was priced.
@@ -19,6 +20,7 @@ pub struct DayMeasure {
 }
 
 impl DayMeasure {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn add(&mut self, tokens: i64, calls: i64, cost_usd: Option<f64>) {
         self.tokens += tokens;
         self.calls += calls;
@@ -60,10 +62,29 @@ pub(crate) struct History {
 
 impl History {
     pub fn load(store: &Store) -> DbResult<Self> {
-        let rows = aggregate::model_measure_days(store, 0)?;
-        Ok(Self::from_rows(rows))
+        let cache = RollupCache::get(store)?;
+        let win = cache.window(store, Some(0))?;
+        let mut by_mid: HashMap<u16, BTreeMap<i32, DayMeasure>> = HashMap::new();
+        let mut min_day: Option<i32> = None;
+        win.for_each_visible(|r| {
+            let entry = by_mid.entry(r.model).or_default().entry(r.day).or_default();
+            entry.tokens += r.tokens();
+            entry.calls += r.n as i64;
+            add_rollup_cost(&mut entry.cost_usd, r);
+            min_day = Some(min_day.map_or(r.day, |m| m.min(r.day)));
+        });
+        let mut by_model: BTreeMap<String, BTreeMap<String, DayMeasure>> = BTreeMap::new();
+        for (mid, days) in by_mid {
+            let mut str_days = BTreeMap::new();
+            for (day, m) in days {
+                str_days.insert(format_day(day), m);
+            }
+            by_model.insert(cache.models[mid as usize].clone(), str_days);
+        }
+        Ok(Self { by_model, earliest: min_day.map(format_day) })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_rows(rows: Vec<ModelMeasureDay>) -> Self {
         let mut by_model: BTreeMap<String, BTreeMap<String, DayMeasure>> = BTreeMap::new();
         let mut earliest: Option<String> = None;
@@ -232,11 +253,17 @@ pub(crate) fn family_series(
         })
         .collect();
 
+    let mut sources_by_model: HashMap<&str, Vec<&ModelSourceMeasure>> = HashMap::new();
+    for s in source_measures {
+        sources_by_model.entry(s.model.as_str()).or_default().push(s);
+    }
+
     let mut rows = Vec::with_capacity(models.len());
     for (model, tokens, calls, cost_usd, active_days, span) in stats {
+        let m_days = history.by_model.get(model.as_str());
         let mut model_days = Vec::with_capacity(dates.len());
         for (i, date) in dates.iter().enumerate() {
-            let d = history.day(model, date);
+            let d = m_days.and_then(|dm| dm.get(date.as_str())).copied().unwrap_or_default();
             if d.tokens > 0 || d.calls > 0 {
                 days[i].tokens += d.tokens;
                 days[i].calls += d.calls;
@@ -255,16 +282,19 @@ pub(crate) fn family_series(
                 cost_usd: d.cost_usd,
             });
         }
-        let mut harnesses: Vec<FamilyHarness> = source_measures
-            .iter()
-            .filter(|s| &s.model == model)
-            .map(|s| FamilyHarness {
-                source: s.source.clone(),
-                tokens: s.tokens,
-                calls: s.events,
-                cost_usd: s.cost_usd,
+        let mut harnesses: Vec<FamilyHarness> = sources_by_model
+            .get(model.as_str())
+            .map(|list| {
+                list.iter()
+                    .map(|s| FamilyHarness {
+                        source: s.source.clone(),
+                        tokens: s.tokens,
+                        calls: s.events,
+                        cost_usd: s.cost_usd,
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         harnesses.sort_by(|a, b| {
             b.tokens
                 .cmp(&a.tokens)

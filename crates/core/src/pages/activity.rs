@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
-use crate::aggregate::{self, usage_rows, DbResult, NOT_HIDDEN, TOKENS};
+use crate::aggregate::{self, DbResult};
 use crate::pages::overview::Range;
 use crate::pages::{days_between, project_names, utc_date};
-use crate::store::{Store, MODEL_ALIAS_JOIN};
+use crate::rollup::{add_cost as add_rollup_cost, format_day, parse_day, RollupCache};
+use crate::store::Store;
 
 /// The windows Peak days offers, in the UI's order.
 pub const PEAK_WINDOWS: [Range; 4] = [Range::D30, Range::D90, Range::Y1, Range::All];
@@ -496,87 +497,95 @@ fn nights(hours: &[HourBucket], tz: &TimeZone) -> (Option<f64>, Option<NightReco
 }
 
 fn shift_date(date: &str, days: i64) -> Option<String> {
-    date.parse::<jiff::civil::Date>()
-        .ok()
-        .and_then(|d| d.checked_add(jiff::Span::new().days(days)).ok())
-        .map(|d| d.to_string())
+    Some(format_day(parse_day(date)? + days as i32))
 }
 
-/// Gather the Activity snapshot from the store. All three reads go through
-/// the hourly rollup, resolve aliases at the event time, and exclude hidden
-/// models.
+/// Gather the Activity snapshot from the store. Reads from the memoised
+/// rollup cache, resolving aliases at the event time and excluding hidden models.
 pub fn activity_page(store: &Store) -> DbResult<ActivityPage> {
-    let conn = store.read_conn();
-    let rows = usage_rows(None);
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let session_names = cache.sessions(store)?;
 
-    let days_sql = format!(
-        "SELECT date(u.ts / 1000, 'unixepoch'), COALESCE(a.canonical, u.model, 'unknown'), u.source,
-                COALESCE(SUM({T}), 0), COALESCE(SUM(u.n), 0), SUM(u.cost_usd)
-         FROM {R} u {J}
-         WHERE {H}
-         GROUP BY 1, 2, 3
-         ORDER BY 1",
-        T = TOKENS,
-        R = rows,
-        J = MODEL_ALIAS_JOIN,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&days_sql)?;
-    let days = stmt
-        .query_map([], |r| {
-            Ok(DayCell {
-                date: r.get(0)?,
-                model: r.get(1)?,
-                source: r.get(2)?,
-                tokens: r.get(3)?,
-                calls: r.get(4)?,
-                cost_usd: r.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<DayCell>, _>>()?;
+    struct DayCellAgg {
+        tokens: i64,
+        calls: i64,
+        cost: Option<f64>,
+    }
+    let mut day_agg: BTreeMap<(i32, u16, u16), DayCellAgg> = BTreeMap::new();
+    let mut sessions: Vec<SessionInterval> = Vec::new();
+    let mut hour_agg: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
 
-    let sessions_sql = format!(
-        "SELECT u.source, u.session_id, u.project, u.min_ts, u.max_ts, u.n
-         FROM {R} u
-         WHERE {H} AND u.session_id IS NOT NULL AND u.session_id <> ''
-         ORDER BY u.source, u.session_id, u.min_ts, u.max_ts",
-        R = rows,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&sessions_sql)?;
-    let sessions = stmt
-        .query_map([], |r| {
-            Ok(SessionInterval {
-                source: r.get(0)?,
-                session_id: r.get(1)?,
-                project: r.get(2)?,
-                start_ms: r.get(3)?,
-                end_ms: r.get(4)?,
-                calls: r.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<SessionInterval>, _>>()?;
+    win.for_each_visible(|r| {
+        let tok = r.tokens();
+        let n = r.n as i64;
+        let d = day_agg
+            .entry((r.day, r.model, r.source))
+            .or_insert(DayCellAgg { tokens: 0, calls: 0, cost: None });
+        d.tokens += tok;
+        d.calls += n;
+        add_rollup_cost(&mut d.cost, r);
 
-    let hours_sql = format!(
-        "SELECT u.ts / 3600000 * 3600000, COALESCE(SUM({T}), 0), MAX(u.max_ts)
-         FROM {R} u
-         WHERE {H}
-         GROUP BY u.ts / 3600000
-         ORDER BY 1",
-        T = TOKENS,
-        R = rows,
-        H = NOT_HIDDEN
-    );
-    let mut stmt = conn.prepare(&hours_sql)?;
-    let hours = stmt
-        .query_map([], |r| {
-            Ok(HourBucket {
-                hour_ms: r.get(0)?,
-                tokens: r.get(1)?,
-                latest_ms: r.get(2)?,
-            })
-        })?
-        .collect::<Result<Vec<HourBucket>, _>>()?;
+        if r.session_ref != 0 {
+            if let Some(sid) = session_names.get(&r.session_ref) {
+                if !sid.is_empty() {
+                    let project = (r.raw_project != 0)
+                        .then(|| cache.raw_projects[r.raw_project as usize].clone());
+                    sessions.push(SessionInterval {
+                        source: cache.sources[r.source as usize].clone(),
+                        session_id: sid.clone(),
+                        project,
+                        start_ms: r.min_ts,
+                        end_ms: r.max_ts,
+                        calls: n,
+                    });
+                }
+            }
+        }
+
+        let hour_key = r.min_ts / 3_600_000;
+        let h = hour_agg.entry(hour_key).or_insert((0, r.max_ts));
+        h.0 += tok;
+        h.1 = h.1.max(r.max_ts);
+    });
+
+    let mut days = Vec::with_capacity(day_agg.len());
+    let mut last_day: Option<(i32, String)> = None;
+    for ((day, mid, src), cell) in day_agg {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        days.push(DayCell {
+            date,
+            model: cache.models[mid as usize].clone(),
+            source: cache.sources[src as usize].clone(),
+            tokens: cell.tokens,
+            calls: cell.calls,
+            cost_usd: cell.cost,
+        });
+    }
+
+    sessions.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then(a.start_ms.cmp(&b.start_ms))
+            .then(a.end_ms.cmp(&b.end_ms))
+    });
+
+    let hours: Vec<HourBucket> = hour_agg
+        .into_iter()
+        .map(|(h, (tokens, latest_ms))| HourBucket {
+            hour_ms: h * 3_600_000,
+            tokens,
+            latest_ms,
+        })
+        .collect();
 
     let mut paths: Vec<String> = sessions.iter().filter_map(|s| s.project.clone()).filter(|p| !p.is_empty()).collect();
     paths.sort();

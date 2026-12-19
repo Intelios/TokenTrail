@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use crate::aggregate::{self, Big6SeatRun, DbResult};
 use crate::pages::overview::Range;
-use crate::pages::{days_between, utc_date};
+use crate::pages::utc_date;
+use crate::rollup::{format_day, parse_day, RollupCache};
 use crate::store::Store;
 
 /// Rows a ridgeline names before the rest fold into "N more".
@@ -128,9 +129,27 @@ pub struct TrendsPage {
 
 pub fn trends_page(store: &Store, range: Range) -> DbResult<TrendsPage> {
     let (names, models) = aggregate::model_history(store)?;
+    let cache = RollupCache::get(store)?;
+    let mut agg: BTreeMap<(i32, u16), (i64, f64)> = BTreeMap::new();
+    cache.window(store, Some(0))?.for_each_visible(|r| {
+        let e = agg.entry((r.day, r.source)).or_insert((0, 0.0));
+        e.0 += r.tokens();
+        if r.is_priced() {
+            e.1 += r.cost;
+        }
+    });
     let mut harnesses: BTreeMap<String, Vec<(String, i64, f64)>> = BTreeMap::new();
-    for row in aggregate::daily(store, 0)? {
-        harnesses.entry(row.date).or_default().push((row.source, row.tokens, row.cost_usd.unwrap_or(0.0)));
+    let mut last_day: Option<(i32, String)> = None;
+    for ((day, src), (tokens, cost)) in agg {
+        let date = match &last_day {
+            Some((d, s)) if *d == day => s.clone(),
+            _ => {
+                let s = format_day(day);
+                last_day = Some((day, s.clone()));
+                s
+            }
+        };
+        harnesses.entry(date).or_default().push((cache.sources[src as usize].clone(), tokens, cost));
     }
     let today = utc_date(aggregate::now_ms());
     Ok(TrendsPage::build(&History { names, models, harnesses }, &today, range))
@@ -138,12 +157,11 @@ pub fn trends_page(store: &Store, range: Range) -> DbResult<TrendsPage> {
 
 /// Days since 1970-01-01 of a `YYYY-MM-DD` date.
 fn day_no(date: &str) -> i64 {
-    days_between("1970-01-01", date).unwrap_or(0)
+    parse_day(date).unwrap_or(0) as i64
 }
 
 fn date_of(day: i64) -> String {
-    use jiff::ToSpan;
-    jiff::civil::date(1970, 1, 1).checked_add(day.days()).map(|d| d.to_string()).unwrap_or_default()
+    format_day(day as i32)
 }
 
 /// Dense daily series over `[from, to]` for a set of rows.

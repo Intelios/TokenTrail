@@ -34,33 +34,25 @@ pub(crate) const EVENT_NOT_HIDDEN: &str = "(COALESCE(jm.text,'unknown') NOT IN (
 
 use std::collections::HashMap;
 
-use jiff::Timestamp;
-
 use crate::aggregate::{self, DbResult};
 use crate::pages::overview::Range;
+use crate::rollup::{format_day, parse_day};
 use crate::store::Store;
 
 /// `YYYY-MM-DD` of an epoch-ms instant, in UTC (days are UTC everywhere).
 pub(crate) fn utc_date(ms: i64) -> String {
-    Timestamp::from_millisecond(ms)
-        .map(|t| t.strftime("%Y-%m-%d").to_string())
-        .unwrap_or_else(|_| "1970-01-01".into())
+    format_day(ms.div_euclid(86_400_000) as i32)
 }
 
 /// The UTC day after `date` (`YYYY-MM-DD`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn next_date(date: &str) -> String {
-    date.parse::<jiff::civil::Date>()
-        .ok()
-        .and_then(|d| d.tomorrow().ok())
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "9999-12-31".into())
+    parse_day(date).map_or_else(|| "9999-12-31".into(), |d| format_day(d + 1))
 }
 
 /// Whole days from `from` to `to` (`YYYY-MM-DD`), negative when `to` is earlier.
 pub(crate) fn days_between(from: &str, to: &str) -> Option<i64> {
-    let a = from.parse::<jiff::civil::Date>().ok()?;
-    let b = to.parse::<jiff::civil::Date>().ok()?;
-    Some(a.until(b).ok()?.get_days() as i64)
+    Some((parse_day(to)? - parse_day(from)?) as i64)
 }
 
 /// Idle runs shorter than this stay as empty days: a long weekend reads as
@@ -130,18 +122,18 @@ pub(crate) fn card_days(range: Range, known: &HashMap<String, (i64, i64, Option<
 /// A page's run of UTC dates up to today: the range's days, or for all time
 /// from `first` (the first active day; today when there is none).
 pub(crate) fn day_run(range: Range, first: Option<&str>) -> Vec<String> {
-    let today = utc_date(aggregate::now_ms());
-    let mut date = match range {
-        Range::All => first.map(str::to_string).unwrap_or_else(|| today.clone()),
-        _ => utc_date(aggregate::cutoff(range.days())),
+    let today_day = aggregate::now_ms().div_euclid(86_400_000) as i32;
+    let first_day = match range {
+        Range::All => first.and_then(parse_day).unwrap_or(today_day),
+        _ => aggregate::cutoff(range.days()).div_euclid(86_400_000) as i32,
     };
-    let mut days = Vec::new();
-    loop {
-        days.push(date.clone());
-        if date >= today {
-            break;
-        }
-        date = next_date(&date);
+    if first_day >= today_day {
+        return vec![format_day(first_day)];
+    }
+    let len = (today_day - first_day + 1) as usize;
+    let mut days = Vec::with_capacity(len);
+    for d in first_day..=today_day {
+        days.push(format_day(d));
     }
     days
 }

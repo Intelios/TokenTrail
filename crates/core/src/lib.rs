@@ -16,6 +16,7 @@ pub mod pages;
 pub mod prices;
 pub mod pricing;
 pub mod project_id;
+pub(crate) mod rollup;
 mod schema;
 pub mod store;
 pub mod tt1_import;

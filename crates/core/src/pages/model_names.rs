@@ -17,9 +17,10 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 
-use crate::aggregate::{self, DbResult, TOKENS};
+use crate::aggregate::DbResult;
 use crate::names::{self, ModelNames, NameChange, Suggestion};
 use crate::pricing::{By, Price, Pricing};
+use crate::rollup::RollupCache;
 use crate::store::{Store, ALIAS_OPEN_END};
 
 const EPOCH: Date = Date::constant(1970, 1, 1);
@@ -264,42 +265,60 @@ pub fn names_page(store: &Store) -> DbResult<NamesPage> {
 }
 
 fn name_usage(store: &Store) -> DbResult<NameUsage> {
-    // By hour, then folded into local days here. A split inside an hour keeps
-    // its sides apart (`a.from_ts`).
-    let sql = format!(
-        "SELECT u.model, u.source, SUM({TOKENS}), SUM(u.n), MIN(u.min_ts), MAX(u.max_ts), COALESCE(a.from_ts, -1)
-         FROM {R} u
-         LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.model IS NOT NULL AND u.model <> ''
-         GROUP BY u.model_ref, u.source_ref, u.ts / 3600000, 7",
-        R = aggregate::usage_rows(None)
-    );
-    fn id(list: &mut Vec<String>, ids: &mut HashMap<String, u32>, text: String) -> u32 {
-        *ids.entry(text).or_insert_with_key(|text| {
-            list.push(text.clone());
-            list.len() as u32 - 1
-        })
-    }
-    let conn = store.read_conn();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
+    let cache = RollupCache::get(store)?;
+    let win = cache.window(store, None)?;
+    let tz = TimeZone::system();
+    let local_day_with = |ms: i64| -> i32 {
+        let date = Timestamp::from_millisecond(ms)
+            .map(|t| t.to_zoned(tz.clone()).date())
+            .unwrap_or(EPOCH);
+        EPOCH.until(date).map_or(0, |s| s.get_days())
+    };
+
     let mut usage = NameUsage::default();
-    let (mut raws, mut sources, mut days) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut raw_map = vec![u32::MAX; cache.raw_models.len()];
+    let mut src_map = vec![u32::MAX; cache.sources.len()];
+    let mut days: HashMap<i64, i32> = HashMap::new();
     let mut uses: BTreeMap<(u32, u32, i32, i64), Use> = BTreeMap::new();
-    while let Some(r) = rows.next()? {
-        let raw = id(&mut usage.raws, &mut raws, r.get(0)?);
-        let source = id(&mut usage.sources, &mut sources, r.get(1)?);
-        let (tokens, calls, first, last, side): (i64, i64, i64, i64, i64) =
-            (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
-        let day = *days.entry(first.div_euclid(3_600_000)).or_insert_with(|| local_day(first));
-        let u = uses
-            .entry((raw, source, day, side))
-            .or_insert(Use { raw, source, day, tokens: 0, calls: 0, first, last });
-        u.tokens += tokens;
-        u.calls += calls;
-        u.first = u.first.min(first);
-        u.last = u.last.max(last);
-    }
+
+    win.for_each_all(|r| {
+        if r.raw_model == 0 || cache.raw_models[r.raw_model as usize].is_empty() {
+            return;
+        }
+        let raw = {
+            let slot = &mut raw_map[r.raw_model as usize];
+            if *slot == u32::MAX {
+                *slot = usage.raws.len() as u32;
+                usage.raws.push(cache.raw_models[r.raw_model as usize].clone());
+            }
+            *slot
+        };
+        let source = {
+            let slot = &mut src_map[r.source as usize];
+            if *slot == u32::MAX {
+                *slot = usage.sources.len() as u32;
+                usage.sources.push(cache.sources[r.source as usize].clone());
+            }
+            *slot
+        };
+        let side = cache.alias_side(r.raw_model, r.min_ts);
+        let day = *days
+            .entry(r.min_ts.div_euclid(3_600_000))
+            .or_insert_with(|| local_day_with(r.min_ts));
+        let u = uses.entry((raw, source, day, side)).or_insert(Use {
+            raw,
+            source,
+            day,
+            tokens: 0,
+            calls: 0,
+            first: r.min_ts,
+            last: r.max_ts,
+        });
+        u.tokens += r.tokens();
+        u.calls += r.n as i64;
+        u.first = u.first.min(r.min_ts);
+        u.last = u.last.max(r.max_ts);
+    });
     usage.uses = uses.into_values().collect();
     Ok(usage)
 }
