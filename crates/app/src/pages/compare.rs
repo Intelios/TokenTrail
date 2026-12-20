@@ -162,9 +162,10 @@ fn seat(s: &State, page: &ComparePage, tints: &marks::Tints, side: CompareSide) 
         el().size(8.0, 8.0).radius(4.0).fill(color).drop_shadow(0.0, 0.0, 12.0, color),
     );
     let dot = if let Some(f) = model { dot.child(text(f.to_uppercase()).font(theme::MONO_XXS).color(text_color)) } else { dot };
-    let dot = if align == Align::End { dot.align(Align::End) } else { dot };
-    col()
-        .key(format!("compare/seat/{side:?}"))
+    let seat = col();
+    // Packed to its own edge whole: `align` moves text only inside its box.
+    let seat = if side == CompareSide::Second { seat.items_end() } else { seat };
+    seat.key(format!("compare/seat/{side:?}"))
         .grow(1.0)
         .min_w(0.0)
         .gap(0.0)
@@ -172,16 +173,17 @@ fn seat(s: &State, page: &ComparePage, tints: &marks::Tints, side: CompareSide) 
         .cursor(Cursor::Pointer)
         .role("button")
         .on_press(move |s: &mut State, _: &mut rune::Tx| open_chooser(s, side))
-        .child(dot)
+        .child(dot.key(format!("compare/seat/{side:?}/label")))
         .child(
             text(name.to_string())
+                .key(format!("compare/seat/{side:?}/name"))
                 .font(name_font)
                 .color(if model.is_some() { text_color } else { theme::dim() })
                 .mt(6.0)
                 .max_w(520.0)
                 .align(align),
         )
-        .child(text(meta).font(theme::MONO_XS).color(theme::axis()).mt(7.0).align(align))
+        .child(text(meta).key(format!("compare/seat/{side:?}/meta")).font(theme::MONO_XS).color(theme::axis()).mt(7.0).align(align))
 }
 
 fn swap_button(enabled: bool) -> El {

@@ -2122,6 +2122,31 @@ mod tests {
             rt
         }
 
+        /// Each model's label, name and figures stand on its own side's edge,
+        /// in windows far wider than a name may grow too.
+        #[test]
+        fn the_seats_keep_to_their_own_edges() {
+            for width in [940.0, 1240.0, 1900.0] {
+                let mut s = State::new(Arc::new(Shared::default()));
+                s.page = Page::Compare;
+                let page = fixture::compare();
+                let m = page.matchup.as_ref().unwrap();
+                s.compare.first = Some(m.first.model.clone());
+                s.compare.second = Some(m.second.model.clone());
+                s.compare.choosing = None;
+                s.compare.page = Some(Arc::new(page));
+                let mut rt = Runtime::new(s, view, (width, 820.0), Env { system_dark: true, scale: 1.0 });
+                rt.frame(0.0);
+                settle(&mut rt);
+                for part in ["label", "name", "meta"] {
+                    let first = rect_of(&rt, &format!("compare/seat/First/{part}"));
+                    let second = rect_of(&rt, &format!("compare/seat/Second/{part}"));
+                    assert!((first[0] - theme::GUTTER).abs() < 1.0, "{part} at {width}: {first:?}");
+                    assert!((second[0] + second[2] - (width - theme::GUTTER)).abs() < 1.0, "{part} at {width}: {second:?}");
+                }
+            }
+        }
+
         #[test]
         fn choosing_both_fills_the_second_seat_and_search_stays_local() {
             let mut rt = runtime(ComparePage { range: Range::All, catalog: catalog(), matchup: None }, false);
