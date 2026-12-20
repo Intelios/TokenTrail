@@ -3,14 +3,14 @@
 //! tokens month by month. The seats are always all time; the range zooms
 //! their axis and decides what the share and months cover.
 
-use rune::{Color, Cx, El, col, row, text};
+use rune::{Cx, El, col, row, text};
 use tt_core::pages::overview::Range;
 use tt_core::pages::trends::TrendsPage;
 
 use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{nav_word, rise};
+use crate::shell::{nav_word, page_caption, page_head, page_title, rise, roomy};
 use crate::state::{Page, State, TREND_RANGES};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
@@ -48,12 +48,12 @@ fn range_label(r: Range) -> &'static str {
     }
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.trends.page.as_deref() else {
         return waiting(s);
     };
     let tints = tints(page);
-    let page_el = col().key("trends").w_full().child(rise(head(s, page), 0));
+    let page_el = col().key("trends").w_full().child(rise(head(s, page, roomy(cx)), 0));
     if page.first.is_none() {
         return page_el.child(text("no usage recorded yet").font(theme::BODY).color(theme::dim()).px(GUTTER).pt(46.0));
     }
@@ -77,25 +77,12 @@ fn sub(page: &TrendsPage) -> String {
     }
 }
 
-fn head(s: &State, page: &TrendsPage) -> El {
+fn head(s: &State, page: &TrendsPage, roomy: bool) -> El {
     let ui = &s.trends;
     let ranges = row().gap(10.0).children(TREND_RANGES.map(|r| {
         nav_word(format!("trends/range/{}", r.label()), range_label(r), ui.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             s.set_trends_range(r);
         })
     }));
-    row()
-        .key("trends/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(40.0)
-        .items_end()
-        .justify_between()
-        .gap(40.0)
-        .child(
-            col()
-                .child(text("trends").font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)))
-                .child(text(sub(page)).font(theme::CAPTION).color(theme::soft()).mt(10.0)),
-        )
-        .child(ranges.pb(2.0))
+    page_head("trends", page_title("trends"), page_caption(sub(page)), Some(ranges), roomy)
 }

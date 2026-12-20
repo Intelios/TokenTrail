@@ -9,7 +9,7 @@ use tt_core::pages::overview::Range;
 use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{figure, nav_word, rise};
+use crate::shell::{figure, nav_word, page_caption, page_head, page_title, rise, roomy};
 use crate::state::{MODEL_RANGES, Measure as UiMeasure, State};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
@@ -117,7 +117,7 @@ pub fn palette(s: &State) -> Option<Palette> {
     )
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.families.page.as_deref() else {
         return waiting(s);
     };
@@ -129,14 +129,14 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("families")
         .w_full()
-        .child(rise(head(s, page, m, rows.len(), models), 0))
+        .child(rise(head(s, page, roomy(cx), rows.len(), models), 0))
         .child(rise(stats(s, page, &rows, total, m), 1))
         .child(rise(shares(s, &rows, total, m), 2))
         .child(rise(table(s, &rows, total, m), 3))
 }
 
-fn head(s: &State, page: &FamiliesPage, m: Measure, count: usize, models: usize) -> El {
-    let metrics = row().gap(18.0).children(UiMeasure::ALL.map(|choice| {
+fn head(s: &State, page: &FamiliesPage, roomy: bool, count: usize, models: usize) -> El {
+    let metrics = row().gap(10.0).children(UiMeasure::ALL.map(|choice| {
         nav_word(
             format!("families/measure/{}", choice.label()),
             choice.label(),
@@ -145,7 +145,7 @@ fn head(s: &State, page: &FamiliesPage, m: Measure, count: usize, models: usize)
             move |s: &mut State, _tx: &mut rune::Tx| s.set_families_measure(choice),
         )
     }));
-    let ranges = row().gap(18.0).children(MODEL_RANGES.map(|r| {
+    let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(
             format!("families/range/{}", r.label()),
             r.label(),
@@ -163,25 +163,8 @@ fn head(s: &State, page: &FamiliesPage, m: Measure, count: usize, models: usize)
         format::grouped(page.calls),
         range_text(page.range)
     );
-    let _ = m;
-    row()
-        .key("families/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(34.0)
-        .items_end()
-        .justify_between()
-        .gap(32.0)
-        .child(
-            col()
-                .child(
-                    text("families")
-                        .font(theme::CARD_TITLE)
-                        .color(theme::bright()),
-                )
-                .child(text(sub).font(theme::CAPTION).color(theme::dim()).mt(12.0)),
-        )
-        .child(row().gap(40.0).items_end().child(metrics).child(ranges))
+    let switches = row().gap(36.0).child(metrics).child(ranges);
+    page_head("families", page_title("families"), page_caption(sub), Some(switches), roomy)
 }
 
 fn stat(key: &str, label: &str, shown: String, settled: String, color: Color) -> El {
@@ -247,7 +230,7 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
         .key("families/stats")
         .w_full()
         .px(GUTTER)
-        .pt(34.0)
+        .pt(40.0)
         .justify_between()
         .items_end()
         .gap(32.0)

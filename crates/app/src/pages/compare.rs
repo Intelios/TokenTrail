@@ -14,7 +14,7 @@ use tt_core::pages::compare::{
 use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{figure, nav_word, rise};
+use crate::shell::{self, figure, nav_word, page_caption, page_head, page_title, rise};
 use crate::state::{CompareLens, CompareSide, MODEL_RANGES, Page, RaceMode, State};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;
@@ -92,17 +92,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         format!("{} visible models · pick two to build a matchup", page.catalog.len())
     };
-    let (_, window_h) = cx.window_size();
+    let roomy = shell::roomy(cx);
+    // What the window leaves under the header.
+    let room = cx.window_size().1 - shell::page_head_h(roomy);
     // The board starts at a height that fits 800 pt; extra window height goes
     // into the race and detail panel instead of collecting under the page.
-    let chart_h = (window_h - 611.0).clamp(188.0, 560.0);
+    let chart_h = (room - 540.0).clamp(188.0, 560.0);
     let mut body = col().key("compare").w_full();
-    body = body.child(rise(head(s, &sub), 0));
+    body = body.child(rise(head(s, sub, roomy), 0));
     if let Some(e) = &c.error {
         body = body.child(row().w_full().px(GUTTER).pt(8.0).child(text(format!("couldn't read that matchup: {e}")).font(theme::LABEL).color(theme::dim())));
     }
     body = body.child(rise(seats(s, page, &tints), 1));
-    let preview_h = (window_h - 620.0).clamp(180.0, 440.0);
+    let preview_h = (room - 549.0).clamp(180.0, 440.0);
     if c.choosing.is_some() || page.matchup.is_none() {
         body = body.child(rise(builder(s, page, &tints, preview_h), 2));
     } else if let Some(m) = s.compare.matchup() {
@@ -111,8 +113,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     body
 }
 
-fn head(s: &State, sub: &str) -> El {
-    let ranges = row().gap(18.0).children(MODEL_RANGES.map(|r| {
+fn head(s: &State, sub: String, roomy: bool) -> El {
+    let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
         nav_word(
             format!("compare/range/{}", r.label()),
             r.label(),
@@ -121,20 +123,7 @@ fn head(s: &State, sub: &str) -> El {
             move |s: &mut State, _: &mut rune::Tx| s.set_compare_range(r),
         )
     }));
-    row()
-        .key("compare/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(10.0)
-        .items_end()
-        .justify_between()
-        .gap(32.0)
-        .child(
-            col()
-                .child(text("compare").font(theme::TITLE).color(theme::bright()))
-                .child(text(sub.to_string()).font(theme::CAPTION).color(theme::dim()).mt(6.0)),
-        )
-        .child(ranges)
+    page_head("compare", page_title("compare"), page_caption(sub), Some(ranges), roomy)
 }
 
 fn open_chooser(s: &mut State, side: CompareSide) {
@@ -224,7 +213,7 @@ fn seats(s: &State, page: &ComparePage, tints: &marks::Tints) -> El {
         .key("compare/seats")
         .w_full()
         .px(GUTTER)
-        .pt(8.0)
+        .pt(22.0)
         .items_center()
         .gap(14.0)
         .child(seat(s, page, tints, CompareSide::First))

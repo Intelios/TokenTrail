@@ -14,7 +14,7 @@ use rune::{Align, Color, Cursor, Cx, El, GridTrack, ScrollSpec, TextEdit, Tx, co
 use crate::format;
 use crate::pages::overview::waiting;
 use crate::settings::{self, ListUi, Order, Pane, Show, Tab};
-use crate::shell::{nav_word_with, rise};
+use crate::shell::{nav_word_with, page_caption, page_head, page_title, rise};
 use crate::state::State;
 use crate::theme::{self, GUTTER};
 use crate::widgets::glyphs::{self, Act};
@@ -78,7 +78,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(rise(head(s), 0))
+        .child(rise(head(s, crate::shell::roomy(cx)), 0))
         .child(rise(body.w_full().grow(1.0).min_h(0.0), 1));
     if let Some(toast) = &ui.toast {
         page = page.child(message(&toast.text));
@@ -86,7 +86,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     page
 }
 
-fn head(s: &State) -> El {
+fn head(s: &State, roomy: bool) -> El {
     let ui = &s.settings;
     let sub = match ui.tab {
         Tab::Models => ui.names.as_deref().map(models::summary),
@@ -102,25 +102,10 @@ fn head(s: &State) -> El {
             s.settings_tab(tab)
         })
     }));
-    row()
-        .key("settings/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(36.0)
-        .items_end()
-        .justify_between()
-        .gap(40.0)
-        .child(
-            col()
-                .child(
-                    text("settings")
-                        .font(theme::TITLE)
-                        .color(theme::bright())
-                        .text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)),
-                )
-                .child(text(sub.unwrap_or_default()).font(theme::CAPTION).color(theme::soft()).mt(10.0)),
-        )
-        .child(tabs)
+    // Larger words than a page's switches, with more room under them: they
+    // drop that much further to stand on the same line.
+    let tabs = if roomy { row().child(tabs.mb(-6.0)) } else { tabs };
+    page_head("settings", page_title("settings"), page_caption(sub.unwrap_or_default()), Some(tabs), roomy)
 }
 
 /// What just happened, with the way back from it.

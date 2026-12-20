@@ -14,7 +14,7 @@ use tt_core::weights::Weights;
 
 use crate::format;
 use crate::pages::overview::waiting;
-use crate::shell::{nav_word, rise};
+use crate::shell::{nav_word, page_caption, page_head, page_title, rise};
 use crate::state::{MODEL_RANGES, Measure, State};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
@@ -22,9 +22,6 @@ use crate::widgets::marks::{self, Tints};
 use crate::widgets::share_bars::{self, Bar};
 use crate::widgets::{feed, glyphs, logos, sparkline};
 
-
-/// The window width from which the page's upper half is set at full size.
-const ROOMY: f32 = 1180.0;
 
 /// The weights switch, in order: every model, then each kind.
 const SHOWS: [Option<Weights>; 3] = [None, Some(Weights::Open), Some(Weights::Closed)];
@@ -117,7 +114,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.models.page.as_deref() else {
         return waiting(s);
     };
-    let roomy = cx.window_size().0 >= ROOMY;
+    let roomy = crate::shell::roomy(cx);
     let m = s.models.measure;
     // Over every model, so none changes colour when the page narrows.
     let tints = Tints::new(page.rows.iter().map(|r| r.model.as_str()));
@@ -215,36 +212,15 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], roomy: bool) -> El {
         })
     }));
 
-    let title = text("models").font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14));
-    let caption = text(format!(
+    let caption = format!(
         "{} {} · {} calls · {}",
         rows.len(),
         models_label(s.models.show),
         format::grouped(group.calls),
         range_text(s.models.range)
-    ))
-    .font(theme::CAPTION)
-    .color(theme::soft());
-    // One line, all on the title's baseline; a narrow window has no room for
-    // the caption beside it, so it goes under.
-    let (name, switches_up) = if roomy {
-        // The switches' bars hang below the line.
-        (row().items_end().gap(20.0).child(title).child(caption.mb(4.0)), -6.0)
-    } else {
-        (col().child(title).child(caption.mt(10.0)), 2.0)
-    };
-
-    row()
-        .key("models/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(22.0)
-        .items_end()
-        .justify_between()
-        .gap(36.0)
-        .child(name)
-        // The range keeps the corner, where every page has it.
-        .child(row().gap(36.0).mb(switches_up).child(shows).child(measures).child(ranges))
+    );
+    let switches = row().gap(36.0).child(shows).child(measures).child(ranges);
+    page_head("models", page_title("models"), page_caption(caption), Some(switches), roomy)
 }
 
 /// Who leads, who cost most, and the range's two totals, spread across the

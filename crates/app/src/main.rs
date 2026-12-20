@@ -1687,12 +1687,28 @@ mod tests {
         }
     }
 
+    /// The pages' heads share one height, which Compare's board is fitted by.
+    #[test]
+    fn a_page_head_stands_as_tall_as_it_says() {
+        for width in [940.0, shell::ROOMY - 1.0, shell::ROOMY, 1667.0] {
+            let mut s = State::new(Arc::new(Shared::default()));
+            s.page = Page::Activity;
+            s.activity.page = Some(Arc::new(fixture::activity()));
+            let mut rt = Runtime::new(s, view, (width, 820.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            settle(&mut rt);
+            let head = rect_of(&rt, "activity/head")[3];
+            let says = shell::page_head_h(width >= shell::ROOMY);
+            assert!((head - says).abs() < 1.5, "{head} at {width}, not {says}");
+        }
+    }
+
     fn activity_runtime() -> Runtime<State> {
         let mut s = State::new(Arc::new(Shared::default()));
         s.page = Page::Activity;
         s.activity.page = Some(Arc::new(fixture::activity()));
         let env = Env { system_dark: true, scale: 1.0 };
-        let mut rt = Runtime::new(s, view, (1240.0, 1200.0), env);
+        let mut rt = Runtime::new(s, view, (1240.0, 1155.0), env);
         rt.frame(0.0);
         rt
     }

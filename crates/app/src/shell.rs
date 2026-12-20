@@ -208,6 +208,67 @@ pub fn dot(d: f32, color: Color) -> El {
     el().size(d, d).radius(d / 2.0).fill(color)
 }
 
+/// The window width from which a page's header stands on one line.
+pub const ROOMY: f32 = 1180.0;
+
+pub fn roomy(cx: &Cx<State>) -> bool {
+    cx.window_size().0 >= ROOMY
+}
+
+const PAGE_HEAD_PT: f32 = 22.0;
+const PAGE_CAPTION_GAP: f32 = 10.0;
+
+/// How tall `page_head` stands.
+pub fn page_head_h(roomy: bool) -> f32 {
+    let caption = if roomy { 0.0 } else { PAGE_CAPTION_GAP + theme::CAPTION.size * 1.3 };
+    PAGE_HEAD_PT + theme::TITLE.size + caption
+}
+
+/// A page's lowercase title.
+pub fn page_title(name: &str) -> El {
+    text(name.to_string()).font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14))
+}
+
+/// The title of a page about one app: its dot and glow.
+pub fn marked_title(name: &str, color: Color) -> El {
+    row()
+        .items_center()
+        .gap(16.0)
+        .child(theme::glow(dot(14.0, color), color, 18.0))
+        .child(text(name.to_string()).font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 36.0, color.alpha(0.5)))
+}
+
+/// What a page covers, in a few words beside its title.
+pub fn page_caption(says: String) -> El {
+    text(says).font(theme::CAPTION).color(theme::soft())
+}
+
+/// The head of every page: its title, what it covers and its switches, all on
+/// the title's baseline. A narrow window has no room for the caption beside
+/// the title, so it goes under. `switches` are `NAV_SM` nav words; the last
+/// group keeps the corner, so the range is in one place on every page.
+pub fn page_head(page: &str, title: El, caption: El, switches: Option<El>, roomy: bool) -> El {
+    let (name, foot) = if roomy {
+        // The switches' bars hang below the line.
+        (row().items_end().gap(20.0).child(title).child(caption.mb(4.0)), -6.0)
+    } else {
+        (col().child(title).child(caption.mt(PAGE_CAPTION_GAP)), 2.0)
+    };
+    let mut head = row()
+        .key(format!("{page}/head"))
+        .w_full()
+        .px(GUTTER)
+        .pt(PAGE_HEAD_PT)
+        .items_end()
+        .justify_between()
+        .gap(36.0)
+        .child(name.min_w(0.0));
+    if let Some(switches) = switches {
+        head = head.child(switches.mb(foot));
+    }
+    head
+}
+
 /// The void's search field: a soft capsule that brightens when focused, with
 /// a steady caret (a blinking one would keep frames running).
 pub fn search_field(

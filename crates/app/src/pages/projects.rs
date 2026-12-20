@@ -13,7 +13,7 @@ use tt_core::pages::projects::{ProjectRow, ProjectsPage};
 use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{figure, nav_word, rise, search_field};
+use crate::shell::{figure, nav_word, page_caption, page_head, page_title, rise, roomy, search_field};
 use crate::state::{MODEL_RANGES, Page, ProjectsSort, ProjectsUi, State};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;
@@ -131,7 +131,7 @@ fn value(r: &ProjectRow, sort: ProjectsSort) -> f64 {
     }
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.projects.page.as_deref() else {
         return waiting(s);
     };
@@ -156,13 +156,13 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("projects")
         .w_full()
-        .child(rise(head(s, page, &shown), 0))
+        .child(rise(head(s, page, &shown, roomy(cx)), 0))
         .child(rise(stats(s, page, &shown, &colors), 1))
         .child(rise(chart(s, &look, &pinned), 2))
         .child(rise(table(s, page, &shown, &paints), 3))
 }
 
-fn head(s: &State, page: &ProjectsPage, shown: &[bool]) -> El {
+fn head(s: &State, page: &ProjectsPage, shown: &[bool], roomy: bool) -> El {
     let ui = &s.projects;
     let n = shown.iter().filter(|x| **x).count();
     let calls: i64 = page.rows.iter().zip(shown).filter(|(_, s)| **s).map(|(r, _)| r.calls).sum();
@@ -175,31 +175,14 @@ fn head(s: &State, page: &ProjectsPage, shown: &[bool]) -> El {
             s.set_projects_range(r);
         })
     }));
-    row()
-        .key("projects/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(40.0)
-        .items_end()
-        .justify_between()
-        .gap(40.0)
-        .child(
-            col()
-                .child(text("projects").font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)))
-                .child(
-                    text(format!("{count} · {} calls · {}", format::grouped(calls), range_text(ui.range)))
-                        .font(theme::CAPTION)
-                        .color(theme::soft())
-                        .mt(10.0),
-                ),
-        )
-        .child(ranges.pb(2.0))
+    let caption = format!("{count} · {} calls · {}", format::grouped(calls), range_text(ui.range));
+    page_head("projects", page_title("projects"), page_caption(caption), Some(ranges), roomy)
 }
 
 fn stats(s: &State, page: &ProjectsPage, shown: &[bool], colors: &[Color]) -> El {
     let label = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(9.0);
     let named: Vec<usize> = (0..page.rows.len()).filter(|&i| shown[i] && page.rows[i].project != "unknown").collect();
-    let mut stats = row().key("projects/stats").w_full().px(GUTTER).pt(34.0).items_end().justify_between().gap(40.0);
+    let mut stats = row().key("projects/stats").w_full().px(GUTTER).pt(40.0).items_end().justify_between().gap(40.0);
     if let Some(&top) = named.first() {
         let r = &page.rows[top];
         let c = colors[top];

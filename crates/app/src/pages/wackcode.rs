@@ -19,7 +19,7 @@ use crate::format;
 use crate::motion;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{dot, figure, nav_word, rise};
+use crate::shell::{dot, figure, marked_title, nav_word, page_caption, page_head, rise, roomy};
 use crate::state::{Page, State, WACKCODE_RANGES};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;
@@ -145,7 +145,7 @@ pub fn palette(s: &State) -> Option<Palette> {
     (s.page == Page::WackCode).then(|| Palette::one(cyan()))
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.wackcode.page.as_deref() else {
         if let Some(e) = &s.wackcode.error {
             return col()
@@ -157,7 +157,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         }
         return waiting(s);
     };
-    let mut body = col().key("wackcode").w_full().child(rise(head(s, page), 0));
+    let mut body = col().key("wackcode").w_full().child(rise(head(s, page, roomy(cx)), 0));
     if let Some(e) = &s.wackcode.error {
         body = body.child(row().w_full().px(GUTTER).pt(8.0).child(
             text(format!("couldn't refresh WackCode usage: {e}")).font(theme::LABEL).color(theme::dim()),
@@ -177,14 +177,14 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(rise(chats(s, page), 4))
 }
 
-fn head(s: &State, page: &WackCodePage) -> El {
+fn head(s: &State, page: &WackCodePage, roomy: bool) -> El {
     let sub = format!(
         "{} chats · {} calls · {}",
         format::grouped(page.chats),
         format::grouped(page.calls),
         range_text(page.range)
     );
-    let ranges = row().gap(18.0).children(WACKCODE_RANGES.map(|r| {
+    let ranges = row().gap(10.0).children(WACKCODE_RANGES.map(|r| {
         nav_word(
             format!("wackcode/range/{}", r.label()),
             r.label(),
@@ -193,31 +193,7 @@ fn head(s: &State, page: &WackCodePage) -> El {
             move |s: &mut State, _: &mut rune::Tx| s.set_wackcode_range(r),
         )
     }));
-    row()
-        .key("wackcode/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(10.0)
-        .items_end()
-        .justify_between()
-        .gap(32.0)
-        .child(
-            col()
-                .child(
-                    row()
-                        .items_center()
-                        .gap(16.0)
-                        .child(theme::glow(dot(14.0, cyan()), cyan(), 18.0))
-                        .child(
-                            text("wackcode")
-                                .font(theme::TITLE)
-                                .color(theme::bright())
-                                .text_shadow(0.0, 0.0, 36.0, cyan().alpha(0.55)),
-                        ),
-                )
-                .child(text(sub).font(theme::CAPTION).color(theme::soft()).mt(10.0)),
-        )
-        .child(ranges)
+    page_head("wackcode", marked_title("wackcode", cyan()), page_caption(sub), Some(ranges), roomy)
 }
 
 fn stat(_s: &State, key: &str, settled: String, shown: String, color: Color, caption: String) -> El {
@@ -292,7 +268,7 @@ fn stats(s: &State, page: &WackCodePage) -> El {
         .key("wackcode/stats")
         .w_full()
         .px(GUTTER)
-        .pt(38.0)
+        .pt(40.0)
         .items_end()
         .justify_between()
         .gap(16.0)

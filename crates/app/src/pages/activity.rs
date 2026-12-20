@@ -10,7 +10,7 @@ use tt_core::pages::overview::Range;
 use crate::format;
 use crate::motion;
 use crate::pages::overview::waiting;
-use crate::shell::{figure, nav_word, rise};
+use crate::shell::{figure, nav_word, page_caption, page_head, page_title, rise, roomy};
 use crate::state::{Page, State};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
@@ -117,12 +117,12 @@ fn show_duration(v: f64) -> String {
     duration(v.round() as i64)
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.activity.page.as_deref() else {
         return waiting(s);
     };
     let tints = tints(page);
-    let page_el = col().key("activity").w_full().child(rise(head(page), 0));
+    let page_el = col().key("activity").w_full().child(rise(head(page, roomy(cx)), 0));
     if page.first.is_none() {
         return page_el.child(text("no usage recorded yet").font(theme::BODY).color(theme::dim()).px(GUTTER).pt(46.0));
     }
@@ -132,24 +132,12 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(rise(records(s, page), 3))
 }
 
-fn head(page: &ActivityPage) -> El {
+fn head(page: &ActivityPage, roomy: bool) -> El {
     let sub = match page.first.as_deref() {
         Some(first) => format!("your habits across every harness · since {}", format::long_date(first)),
         None => "your habits across every harness".into(),
     };
-    row()
-        .key("activity/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(40.0)
-        .items_end()
-        .justify_between()
-        .gap(40.0)
-        .child(
-            col()
-                .child(text("activity").font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)))
-                .child(text(sub).font(theme::CAPTION).color(theme::soft()).mt(10.0)),
-        )
+    page_head("activity", page_title("activity"), page_caption(sub), None, roomy)
 }
 
 fn stats(s: &State, page: &ActivityPage) -> El {
@@ -241,7 +229,7 @@ fn stats(s: &State, page: &ActivityPage) -> El {
         .key("activity/stats")
         .w_full()
         .px(GUTTER)
-        .pt(36.0)
+        .pt(40.0)
         .items_end()
         .justify_between()
         .gap(40.0)

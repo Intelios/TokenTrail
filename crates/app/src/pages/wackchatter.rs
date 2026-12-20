@@ -17,7 +17,7 @@ use tt_core::pages::{fold_quiet, Column};
 use crate::format;
 use crate::motion;
 use crate::service::Command;
-use crate::shell::{dot, figure, nav_word, rise};
+use crate::shell::{dot, figure, marked_title, nav_word, page_caption, page_head, rise, roomy};
 use crate::state::{Page, State, WACKCHATTER_RANGES};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
@@ -196,7 +196,7 @@ pub fn palette(s: &State) -> Option<Palette> {
     })
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(lib) = s.wackchatter.library.as_deref() else {
         if let Some(e) = &s.wackchatter.error {
             return col()
@@ -219,14 +219,14 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         return col()
             .key("wackchatter")
             .w_full()
-            .child(rise(head(s, lib), 0))
+            .child(rise(head(s, lib, roomy(cx)), 0))
             .child(text(message).font(theme::CAPTION).color(theme::dim()).px(GUTTER).pt(48.0));
     }
     if wrong_library(s, lib) {
         return col()
             .key("wackchatter")
             .w_full()
-            .child(rise(head(s, lib), 0))
+            .child(rise(head(s, lib, roomy(cx)), 0))
             .child(
                 text("This WackChatter library is unavailable. Start WackChatter with this library, then try the link again.")
                     .font(theme::CAPTION)
@@ -246,7 +246,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         }
         return crate::pages::overview::waiting(s);
     };
-    let mut body = col().key("wackchatter").w_full().child(rise(head(s, lib), 0));
+    let mut body = col().key("wackchatter").w_full().child(rise(head(s, lib, roomy(cx)), 0));
     if let Some(e) = &s.wackchatter.error {
         body = body.child(
             row()
@@ -267,72 +267,45 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(rise(play_section(s, lib, page), 6))
 }
 
-fn head(s: &State, lib: &WackChatterLibrary) -> El {
+fn head(s: &State, lib: &WackChatterLibrary, roomy: bool) -> El {
     let w = &s.wackchatter;
     let since = lib.since.map(|ms| format!(" · since {}", since_text(ms))).unwrap_or_default();
     let sub = format!("{} characters{} · {}", lib.characters.len(), since, lib.name);
-    let mut title_col = col()
-        .child(
-            row()
-                .items_center()
-                .gap(16.0)
-                .child(theme::glow(dot(14.0, lime()), lime(), 18.0))
-                .child(
-                    text("wackchatter")
-                        .font(theme::TITLE)
-                        .color(theme::bright())
-                        .text_shadow(0.0, 0.0, 36.0, lime().alpha(0.45)),
-                ),
-        )
-        .child({
-            let mut sub_row = row().mt(10.0).items_center().gap(20.0).flex_wrap()
-                .child(text(sub).font(theme::CAPTION).color(theme::soft()));
-            if lib.state == WackLibraryState::Ready {
-                let id = lib.id.clone();
-                sub_row = sub_row.child(
-                    text("open wackchatter ↗")
-                        .key("wackchatter/open")
-                        .font(theme::CAPTION)
-                        .color(theme::soft())
-                        .cursor(Cursor::Pointer)
-                        .role("button")
-                        .label("open wackchatter")
-                        .on_press(move |s: &mut State, _: &mut rune::Tx| {
-                            let seq = s.shared.send(Command::OpenWackChatter { library: id.clone() });
-                            s.wackchatter.open_seq = seq;
-                            s.wackchatter.notice = None;
-                        }),
-                );
-            }
-            sub_row
-        });
-    if let Some(notice) = &w.notice {
-        title_col = title_col.child(text(notice.clone()).font(theme::LABEL).color(amber()).mt(8.0));
-    }
-    let mut row_out = row()
-        .key("wackchatter/head")
-        .w_full()
-        .px(GUTTER)
-        .pt(10.0)
-        .items_end()
-        .justify_between()
-        .gap(32.0)
-        .flex_wrap()
-        .child(title_col.key("wackchatter/head/title"));
-    if lib.state == WackLibraryState::Ready && !wrong_library(s, lib) {
-        row_out = row_out.child(
-            row().key("wackchatter/head/ranges").gap(18.0).children(WACKCHATTER_RANGES.map(|r| {
-                nav_word(
-                    format!("wackchatter/range/{}", r.label()),
-                    r.label(),
-                    w.range == r,
-                    theme::NAV_SM,
-                    move |s: &mut State, _: &mut rune::Tx| s.set_wackchatter_range(r),
-                )
-            })),
+    let ready = lib.state == WackLibraryState::Ready;
+    let mut caption = row().items_center().gap(20.0).min_w(0.0).child(page_caption(sub).truncate());
+    if ready {
+        let id = lib.id.clone();
+        caption = caption.child(
+            text("open wackchatter ↗")
+                .key("wackchatter/open")
+                .font(theme::CAPTION)
+                .color(theme::soft())
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label("open wackchatter")
+                .on_press(move |s: &mut State, _: &mut rune::Tx| {
+                    let seq = s.shared.send(Command::OpenWackChatter { library: id.clone() });
+                    s.wackchatter.open_seq = seq;
+                    s.wackchatter.notice = None;
+                }),
         );
     }
-    row_out
+    let ranges = (ready && !wrong_library(s, lib)).then(|| {
+        row().gap(10.0).children(WACKCHATTER_RANGES.map(|r| {
+            nav_word(
+                format!("wackchatter/range/{}", r.label()),
+                r.label(),
+                w.range == r,
+                theme::NAV_SM,
+                move |s: &mut State, _: &mut rune::Tx| s.set_wackchatter_range(r),
+            )
+        }))
+    });
+    let mut out = col().w_full().child(page_head("wackchatter", marked_title("wackchatter", lime()), caption, ranges, roomy));
+    if let Some(notice) = &w.notice {
+        out = out.child(text(notice.clone()).font(theme::LABEL).color(amber()).px(GUTTER).pt(12.0));
+    }
+    out
 }
 
 fn stat(_s: &State, key: &str, settled: String, shown: String, color: Color, caption: String) -> El {
@@ -406,7 +379,7 @@ fn stats(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) -> El {
         .key("wackchatter/stats")
         .w_full()
         .px(GUTTER)
-        .pt(34.0)
+        .pt(40.0)
         .items_end()
         .justify_between()
         .gap(16.0)
