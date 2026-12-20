@@ -1,4 +1,5 @@
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use crate::migrate;
 use crate::names::{ModelNames, NameChange};
 use crate::pages::project_folders::{ignore_rule, FolderChange, Why};
 use crate::prices;
-use crate::pricing::{Prices, Pricing};
+use crate::pricing::{Prices, Pricing, Quote};
 use crate::project_id::{self, Repo};
 use crate::schema::{self, Dict, Interner};
 
@@ -40,6 +41,9 @@ const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 fn tune(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     conn.pragma_update(None, "mmap_size", 0)?;
+    // Keep SQLite's per-statement subjournals and transient temp B-trees in RAM
+    // instead of calling pwrite() to disk on every upsert/trigger row.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(())
 }
 
@@ -609,6 +613,37 @@ fn add_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Per-pass write caches kept alongside `Batch` so dictionary lookups, pricing
+/// quotes and already-folded project folders do not repeat across flushes.
+#[derive(Default)]
+struct UpsertCache {
+    ids: Interner,
+    quotes: HashMap<String, Option<Arc<Quote>>>,
+    folded_projects: HashSet<String>,
+}
+
+type ModelAliasMap = HashMap<String, Vec<(i64, i64, String)>>;
+
+fn load_model_aliases(tx: &Connection) -> rusqlite::Result<ModelAliasMap> {
+    let mut map: ModelAliasMap = HashMap::new();
+    let mut stmt = tx.prepare_cached(
+        "SELECT alias, from_ts, until_ts, canonical FROM model_alias ORDER BY alias, from_ts",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (alias, from_ts, until_ts, canonical) = row?;
+        map.entry(alias).or_default().push((from_ts, until_ts, canonical));
+    }
+    Ok(map)
+}
+
 /// Upsert `events` on `tx` (already inside a transaction), with WackChatter's
 /// `contexts` alongside when there are any. Returns (events inserted or actually
 /// changed — what a collector reports as processed — and everything else really
@@ -616,15 +651,16 @@ fn add_legacy_columns(conn: &Connection) -> rusqlite::Result<()> {
 /// which feeds `generation` but not the processed count).
 fn upsert_rows(
     tx: &Connection,
-    ids: &mut Interner,
+    cache: &mut UpsertCache,
     pricing: &Pricing,
     events: &[UsageEvent],
     contexts: &[Option<WackContext>],
 ) -> rusqlite::Result<(usize, usize)> {
     let mut n = 0;
     let mut side = 0;
+    let mut model_aliases: Option<ModelAliasMap> = None;
     {
-            // The WHERE makes re-ingesting an identical row a no-op that reports zero
+        // The WHERE makes re-ingesting an identical row a no-op that reports zero
         // changes: collectors re-read overlapping windows on purpose (OpenCode's
         // five minutes, WackChatter's transcripts), and only a real change should
         // count as processed or make the pages refresh.
@@ -659,53 +695,145 @@ fn upsert_rows(
         // One string, one id: an identical re-read stores identical refs, so the
         // WHERE above still turns it into a no-op.
         for (index, incoming) in events.iter().enumerate() {
-            let mut merged = incoming.clone();
+            let mut merged_owned: Option<UsageEvent> = None;
             if let Some(ctx) = contexts.get(index).and_then(Option::as_ref) {
+                let wc = cache.ids.id(tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
                 // Repair pre-library fallback identities in place, never duplicate them.
                 if let Some(old) = &ctx.legacy_id {
-                    let wc = ids.id(tx, Dict::Source, Some(Source::WackChatter.as_str()))?;
-                    side += tx.execute("UPDATE OR IGNORE event SET source_event_id=?1 WHERE source_ref=?3 AND source_event_id=?2", params![incoming.source_event_id, old, wc])?;
-                    side += tx.execute("DELETE FROM event WHERE source_ref=?3 AND source_event_id=?1 AND EXISTS(SELECT 1 FROM event WHERE source_ref=?3 AND source_event_id=?2)", params![old, incoming.source_event_id, wc])?;
+                    side += tx
+                        .prepare_cached("UPDATE OR IGNORE event SET source_event_id=?1 WHERE source_ref=?3 AND source_event_id=?2")?
+                        .execute(params![incoming.source_event_id, old, wc])?;
+                    side += tx
+                        .prepare_cached("DELETE FROM event WHERE source_ref=?3 AND source_event_id=?1 AND EXISTS(SELECT 1 FROM event WHERE source_ref=?3 AND source_event_id=?2)")?
+                        .execute(params![old, incoming.source_event_id, wc])?;
                 }
-                let previous = tx.query_row("SELECT ts,session_id,project,provider,provider_name,model,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,duration_ms,ttft_ms,is_subagent,estimated,purpose,outcome,COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=u.source_event_id),0) FROM usage_event u WHERE source='wackchatter' AND source_event_id=?1", [&incoming.source_event_id], |r| {
-                    Ok((UsageEvent { source: Source::WackChatter, source_event_id: incoming.source_event_id.clone(), ts:r.get(0)?,session_id:r.get(1)?,project:r.get(2)?,provider:r.get(3)?,provider_name:r.get(4)?,model:r.get(5)?,input_tokens:r.get(6)?,output_tokens:r.get(7)?,reasoning_tokens:r.get(8)?,cache_read_tokens:r.get(9)?,cache_write_tokens:r.get(10)?,cache_write_1h_tokens:r.get(11)?,duration_ms:r.get(12)?,ttft_ms:r.get(13)?,is_subagent:r.get(14)?,estimated:r.get(15)?,purpose:r.get(16)?,outcome:r.get(17)?,workspace:None,subagent_id:None,mode:None },r.get::<_,i64>(18)?))
-                }).optional()?;
+                // Direct lookup on event(source_ref, source_event_id) uses the unique index
+                // instead of scanning the usage_event view by source string.
+                let previous = tx
+                    .prepare_cached(
+                        "SELECT e.ts, js.text, jf.text, jp.text, jpn.text, jm.text,
+                                e.input_tokens, e.output_tokens, e.reasoning_tokens,
+                                e.cache_read_tokens, e.cache_write_tokens, e.cache_write_1h_tokens,
+                                e.duration_ms, e.ttft_ms, e.is_subagent, e.estimated,
+                                jpu.text, jo.text,
+                                COALESCE((SELECT rank FROM wackchatter_provenance WHERE event_id=e.source_event_id),0)
+                         FROM event e
+                         LEFT JOIN dict_session js ON js.id = e.session_ref
+                         LEFT JOIN dict_folder jf ON jf.id = e.project_ref
+                         LEFT JOIN dict_label jp ON jp.id = e.provider_ref
+                         LEFT JOIN dict_label jpn ON jpn.id = e.provider_name_ref
+                         LEFT JOIN dict_model jm ON jm.id = e.model_ref
+                         LEFT JOIN dict_label jpu ON jpu.id = e.purpose_ref
+                         LEFT JOIN dict_label jo ON jo.id = e.outcome_ref
+                         WHERE e.source_ref = ?1 AND e.source_event_id = ?2",
+                    )?
+                    .query_row(params![wc, &incoming.source_event_id], |r| {
+                        Ok((
+                            UsageEvent {
+                                source: Source::WackChatter,
+                                source_event_id: incoming.source_event_id.clone(),
+                                ts: r.get(0)?,
+                                session_id: r.get(1)?,
+                                project: r.get(2)?,
+                                provider: r.get(3)?,
+                                provider_name: r.get(4)?,
+                                model: r.get(5)?,
+                                input_tokens: r.get(6)?,
+                                output_tokens: r.get(7)?,
+                                reasoning_tokens: r.get(8)?,
+                                cache_read_tokens: r.get(9)?,
+                                cache_write_tokens: r.get(10)?,
+                                cache_write_1h_tokens: r.get(11)?,
+                                duration_ms: r.get(12)?,
+                                ttft_ms: r.get(13)?,
+                                is_subagent: r.get(14)?,
+                                estimated: r.get(15)?,
+                                purpose: r.get(16)?,
+                                outcome: r.get(17)?,
+                                workspace: None,
+                                subagent_id: None,
+                                mode: None,
+                            },
+                            r.get::<_, i64>(18)?,
+                        ))
+                    })
+                    .optional()?;
                 let mut rank = ctx.rank;
                 if let Some((old, old_rank)) = previous {
                     let keep_old = (!old.estimated && incoming.estimated)
                         || (old.estimated == incoming.estimated && old_rank > ctx.rank);
-                    let (winner, loser) = if keep_old {
+                    let (mut winner, loser) = if keep_old {
                         rank = old_rank;
                         (old, incoming.clone())
                     } else {
                         (incoming.clone(), old)
                     };
-                    merged = winner;
-                    merged.session_id = merged.session_id.or(loser.session_id);
-                    merged.provider = merged.provider.or(loser.provider);
-                    merged.provider_name = merged.provider_name.or(loser.provider_name);
-                    merged.model = merged.model.or(loser.model);
-                    merged.purpose = merged.purpose.or(loser.purpose);
-                    merged.outcome = merged.outcome.or(loser.outcome);
-                    merged.duration_ms = merged.duration_ms.or(loser.duration_ms);
-                    merged.ttft_ms = merged.ttft_ms.or(loser.ttft_ms);
-                    if merged.estimated == loser.estimated {
-                        merged.reasoning_tokens =
-                            merged.reasoning_tokens.or(loser.reasoning_tokens);
+                    winner.session_id = winner.session_id.or(loser.session_id);
+                    winner.provider = winner.provider.or(loser.provider);
+                    winner.provider_name = winner.provider_name.or(loser.provider_name);
+                    winner.model = winner.model.or(loser.model);
+                    winner.purpose = winner.purpose.or(loser.purpose);
+                    winner.outcome = winner.outcome.or(loser.outcome);
+                    winner.duration_ms = winner.duration_ms.or(loser.duration_ms);
+                    winner.ttft_ms = winner.ttft_ms.or(loser.ttft_ms);
+                    if winner.estimated == loser.estimated {
+                        winner.reasoning_tokens =
+                            winner.reasoning_tokens.or(loser.reasoning_tokens);
                     }
+                    merged_owned = Some(winner);
                 }
-                side += tx.execute("INSERT INTO wackchatter_provenance(event_id,rank) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET rank=excluded.rank WHERE rank IS NOT excluded.rank", params![incoming.source_event_id,rank])?;
+                side += tx
+                    .prepare_cached("INSERT INTO wackchatter_provenance(event_id,rank) VALUES(?1,?2) ON CONFLICT(event_id) DO UPDATE SET rank=excluded.rank WHERE rank IS NOT excluded.rank")?
+                    .execute(params![incoming.source_event_id, rank])?;
                 if let Some(library) = &ctx.library_id {
-                    side += tx.execute("INSERT INTO wackchatter_membership(event_id,library_id,session_id,character_id,rank) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(event_id,library_id,session_id,character_id) DO UPDATE SET rank=MAX(rank,excluded.rank) WHERE excluded.rank > rank",params![incoming.source_event_id,library,incoming.session_id.as_deref().unwrap_or(""),ctx.character_id.as_deref().unwrap_or(""),ctx.rank])?;
+                    side += tx
+                        .prepare_cached("INSERT INTO wackchatter_membership(event_id,library_id,session_id,character_id,rank) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(event_id,library_id,session_id,character_id) DO UPDATE SET rank=MAX(rank,excluded.rank) WHERE excluded.rank > rank")?
+                        .execute(params![
+                            incoming.source_event_id,
+                            library,
+                            incoming.session_id.as_deref().unwrap_or(""),
+                            ctx.character_id.as_deref().unwrap_or(""),
+                            ctx.rank,
+                        ])?;
                 }
             }
-            let e = &merged;
+            let e = merged_owned.as_ref().unwrap_or(incoming);
             // An estimated count is not a measured one: it never gets a price.
             let cost = if e.estimated {
                 None
+            } else if let Some(raw) = e.model.as_deref() {
+                if !cache.quotes.contains_key(raw) {
+                    cache.quotes.insert(raw.to_owned(), pricing.quote(raw));
+                }
+                if let Some(quote) = cache.quotes.get(raw).and_then(|o| o.as_deref()) {
+                    Some(quote.cost_usd(e))
+                } else {
+                    let aliases = match &mut model_aliases {
+                        Some(map) => map,
+                        None => model_aliases.insert(load_model_aliases(tx)?),
+                    };
+                    let canonical = aliases.get(raw).and_then(|segs| {
+                        segs.iter()
+                            .find(|(from_ts, until_ts, _)| *from_ts <= e.ts && *until_ts > e.ts)
+                            .map(|(_, _, c)| c.as_str())
+                    });
+                    if let Some(canon) = canonical {
+                        if !cache.quotes.contains_key(canon) {
+                            cache.quotes.insert(canon.to_owned(), pricing.quote(canon));
+                        }
+                        cache
+                            .quotes
+                            .get(canon)
+                            .and_then(|o| o.as_deref())
+                            .map(|q| q.cost_usd(e))
+                    } else {
+                        None
+                    }
+                }
             } else {
-                pricing.cost_usd(priced_name(tx, pricing, e.model.as_deref(), e.ts)?.as_deref(), e)
+                None
             };
+            let ids = &mut cache.ids;
             let mut id = |dict: Dict, text: Option<&str>| ids.id(tx, dict, text);
             let refs = [
                 id(Dict::Source, Some(e.source.as_str()))?,
@@ -750,16 +878,21 @@ fn upsert_rows(
     }
     // Fold freshly seen folders into their project right away: a subdirectory
     // recorded mid-sync must never render as its own project.
-    let mut projects = std::collections::HashSet::new();
+    let mut projects: HashSet<&str> = HashSet::new();
     for e in events {
-        if let Some(p) = &e.project {
-            if !p.is_empty() {
-                projects.insert(p.clone());
+        if let Some(p) = e.project.as_deref() {
+            if !p.is_empty() && !cache.folded_projects.contains(p) {
+                projects.insert(p);
             }
         }
     }
-    for p in &projects {
-        side += fold_project_alias(tx, p)?;
+    if !projects.is_empty() {
+        let ignore_rules = load_ignore_rules(tx)?;
+        let home = project_id::home_dir();
+        for p in projects {
+            side += fold_project_alias_with(tx, p, &ignore_rules, &home)?;
+            cache.folded_projects.insert(p.to_owned());
+        }
     }
     Ok((n, side))
 }
@@ -788,7 +921,7 @@ const BULK_CACHE_KIB: i64 = 32 * 1024;
 pub struct Batch<'s> {
     store: &'s Store,
     conn: WriterGuard<'s>,
-    ids: Interner,
+    cache: UpsertCache,
     pricing: Arc<Pricing>,
     pending: Vec<UsageEvent>,
     /// WackChatter's provenance for each pending event (None for every other source).
@@ -799,17 +932,18 @@ pub struct Batch<'s> {
     changed: usize,
     pushed: usize,
     bulk: bool,
-    open: bool,
+    /// Whether `BEGIN IMMEDIATE` has been issued on `conn`. Started lazily on
+    /// the first write so an idle sync pass never takes a write lock or commits.
+    in_tx: bool,
 }
 
 impl<'s> Batch<'s> {
     fn begin(store: &'s Store) -> rusqlite::Result<Self> {
         let conn = store.writer();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(Self {
             store,
             conn,
-            ids: Interner::default(),
+            cache: UpsertCache::default(),
             pricing: store.pricing(),
             pending: Vec::new(),
             contexts: Vec::new(),
@@ -817,8 +951,16 @@ impl<'s> Batch<'s> {
             changed: 0,
             pushed: 0,
             bulk: false,
-            open: true,
+            in_tx: false,
         })
+    }
+
+    fn ensure_tx(&mut self) -> rusqlite::Result<()> {
+        if !self.in_tx {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+            self.in_tx = true;
+        }
+        Ok(())
     }
 
     pub fn push(&mut self, event: UsageEvent) {
@@ -853,17 +995,19 @@ impl<'s> Batch<'s> {
 
     /// Write (and, outside a bulk pass, commit) everything pushed so far.
     pub fn flush(&mut self) -> rusqlite::Result<()> {
+        self.ensure_tx()?;
         if !self.bulk && self.pushed > BULK_ROWS {
             self.bulk = true;
             self.conn.pragma_update(None, "cache_size", -BULK_CACHE_KIB)?;
             drop_rollup_triggers(&self.conn)?;
         }
         let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
-        let (n, side) = upsert_rows(&self.conn, &mut self.ids, &self.pricing, &events, &contexts)?;
+        let (n, side) = upsert_rows(&self.conn, &mut self.cache, &self.pricing, &events, &contexts)?;
         self.processed += n;
         self.changed += n + side;
         if !self.bulk {
-            self.conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
+            self.conn.execute_batch("COMMIT")?;
+            self.in_tx = false;
             self.store.writer_changes.store(self.conn.total_changes(), Ordering::Release);
             self.bump();
         }
@@ -880,12 +1024,13 @@ impl<'s> Batch<'s> {
     fn finish(mut self) -> rusqlite::Result<usize> {
         let written = self.flush_final();
         if written.is_err() {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            self.open = false;
+            if self.in_tx {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.in_tx = false;
+            }
             self.restore_cache();
             return written.map(|()| 0);
         }
-        self.open = false;
         self.restore_cache();
         Ok(self.processed)
     }
@@ -893,21 +1038,27 @@ impl<'s> Batch<'s> {
     fn flush_final(&mut self) -> rusqlite::Result<()> {
         let (events, contexts) = dedupe_last(std::mem::take(&mut self.pending), std::mem::take(&mut self.contexts));
         if !events.is_empty() {
-            let (n, side) = upsert_rows(&self.conn, &mut self.ids, &self.pricing, &events, &contexts)?;
+            self.ensure_tx()?;
+            let (n, side) = upsert_rows(&self.conn, &mut self.cache, &self.pricing, &events, &contexts)?;
             self.processed += n;
             self.changed += n + side;
         }
         if self.bulk {
+            self.ensure_tx()?;
             rebuild_rollup(&self.conn)?;
         }
-        self.conn.execute_batch("COMMIT")?;
-        self.store.writer_changes.store(self.conn.total_changes(), Ordering::Release);
-        self.bump();
+        if self.in_tx {
+            self.conn.execute_batch("COMMIT")?;
+            self.in_tx = false;
+            self.store.writer_changes.store(self.conn.total_changes(), Ordering::Release);
+            self.bump();
+        }
         Ok(())
     }
 
     fn restore_cache(&mut self) {
         if self.bulk {
+            self.bulk = false;
             let _ = self.conn.pragma_update(None, "cache_size", -CACHE_KIB);
             let _ = self.conn.execute_batch("PRAGMA shrink_memory");
         }
@@ -918,8 +1069,28 @@ impl<'s> Batch<'s> {
         read_offset(&self.conn, source, path)
     }
 
+    /// Every stored file offset for `source` in one range query.
+    pub fn offsets(&self, source: &str) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT path, offset FROM ingest_state WHERE source = ?1 AND path <> ''")
+        else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([source], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (path, off) in rows.flatten() {
+                out.insert(path, off as u64);
+            }
+        }
+        out
+    }
+
     /// Move a file's offset; stored with the events pushed before it.
     pub fn set_offset(&mut self, source: &str, path: &str, offset: u64) -> rusqlite::Result<()> {
+        self.ensure_tx()?;
         write_offset(&self.conn, source, path, offset)
     }
 
@@ -927,12 +1098,61 @@ impl<'s> Batch<'s> {
         read_watermark(&self.conn, key)
     }
 
+    /// Every stored watermark whose key starts with `prefix`, in one indexed range scan.
+    pub fn watermarks_prefix(&self, prefix: &str) -> HashMap<String, i64> {
+        let mut out = HashMap::new();
+        let bytes = prefix.as_bytes();
+        if let Some(&last) = bytes.last() {
+            if last < 0x7f {
+                let mut end = bytes.to_vec();
+                *end.last_mut().unwrap() = last + 1;
+                if let Ok(end_str) = String::from_utf8(end) {
+                    if let Ok(mut stmt) = self.conn.prepare_cached(
+                        "SELECT source, watermark FROM ingest_state WHERE source >= ?1 AND source < ?2 AND path = ''",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(params![prefix, end_str], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        }) {
+                            for (k, v) in rows.flatten() {
+                                out.insert(k, v);
+                            }
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        let pattern = format!("{prefix}%");
+        if let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT source, watermark FROM ingest_state WHERE source LIKE ?1 AND path = ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (k, v) in rows.flatten() {
+                    out.insert(k, v);
+                }
+            }
+        }
+        out
+    }
+
     pub fn set_watermark(&mut self, key: &str, watermark: i64) -> rusqlite::Result<()> {
+        self.ensure_tx()?;
         write_watermark(&self.conn, key, watermark)
     }
 
     /// Record a place this source reads from, as [`Store::remember_path`].
+    /// Skips starting a write transaction when already recorded.
     pub fn remember_path(&mut self, source: &str, path: &str) -> rusqlite::Result<()> {
+        let already = self
+            .conn
+            .prepare_cached("SELECT 1 FROM ingest_state WHERE source=?1 AND path=?2")?
+            .exists(params![source, path])?;
+        if already {
+            return Ok(());
+        }
+        self.ensure_tx()?;
         remember_path(&self.conn, source, path)
     }
 
@@ -941,14 +1161,25 @@ impl<'s> Batch<'s> {
         known_paths(&self.conn, source)
     }
 
-    /// As [`Store::remember_wackchatter_library`].
+    /// As [`Store::remember_wackchatter_library`]. Skips starting a write
+    /// transaction when the mapping is already current.
     pub fn remember_wackchatter_library(&mut self, path: &str, id: &str) -> rusqlite::Result<()> {
+        let current: Option<String> = self
+            .conn
+            .prepare_cached("SELECT library_id FROM wackchatter_library WHERE path=?1")?
+            .query_row([path], |r| r.get(0))
+            .optional()?;
+        if current.as_deref() == Some(id) {
+            return Ok(());
+        }
+        self.ensure_tx()?;
         remember_wackchatter_library(&self.conn, path, id)
     }
 
     /// Drop the cursors whose key matches the LIKE `pattern`, as
     /// [`Store::clear_watermarks`].
     pub fn clear_cursors(&mut self, pattern: &str) -> rusqlite::Result<()> {
+        self.ensure_tx()?;
         self.conn.execute("DELETE FROM ingest_state WHERE source LIKE ?1", params![pattern]).map(|_| ())
     }
 
@@ -961,20 +1192,27 @@ impl<'s> Batch<'s> {
         latest_session_model(&self.conn, source, session_id)
     }
 
-    /// The write connection inside this pass's transaction, for a collector's
-    /// own one-time repairs (a re-key). Written rows commit with the next flush.
+    /// Read-only view of this pass's connection.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// The write connection inside this pass's transaction, for a collector's
+    /// own one-time repairs (a re-key). Written rows commit with the next flush.
+    pub(crate) fn write_conn(&mut self) -> rusqlite::Result<&Connection> {
+        self.ensure_tx()?;
+        Ok(&self.conn)
     }
 }
 
 impl Drop for Batch<'_> {
     /// A pass that panicked leaves nothing half-written behind.
     fn drop(&mut self) {
-        if self.open {
+        if self.in_tx {
             let _ = self.conn.execute_batch("ROLLBACK");
-            self.restore_cache();
+            self.in_tx = false;
         }
+        self.restore_cache();
     }
 }
 
@@ -1381,7 +1619,7 @@ impl Store {
         let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
         let contexts: Vec<Option<WackContext>> = contexts.iter().cloned().map(Some).collect();
-        let (n, side) = upsert_rows(&tx, &mut Interner::default(), &self.pricing(), events, &contexts)?;
+        let (n, side) = upsert_rows(&tx, &mut UpsertCache::default(), &self.pricing(), events, &contexts)?;
         tx.commit()?;
         if n + side > 0 {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -3133,12 +3371,16 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    match Connection::open_with_flags(path, flags) {
-        Ok(c) => Ok(c),
+    let conn = match Connection::open_with_flags(path, flags) {
+        Ok(c) => c,
         Err(_) => {
-            Connection::open_with_flags(format!("file:{}?immutable=1", path.display()), flags)
+            Connection::open_with_flags(format!("file:{}?immutable=1", path.display()), flags)?
         }
-    }
+    };
+    // Harness databases can use 32 KiB pages (Antigravity), where SQLite's
+    // default 2000-page cache would claim 64 MiB for a single sequential pass.
+    let _ = conn.pragma_update(None, "cache_size", -CACHE_KIB);
+    Ok(conn)
 }
 
 /// The stored rollup against one laid out afresh from the events.

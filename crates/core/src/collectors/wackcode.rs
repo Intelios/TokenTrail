@@ -6,12 +6,13 @@
 //! `com.wackcode.desktop`, and a dev build `com.wackcode.desktop.dev`, which is every 3.0
 //! build so far. Both folders are read, each file on its own cursor, and every writer names
 //! its own file, so a record lives in one folder only; identity is still `(wackcode, id)`.
-use super::sorted_glob;
+use super::walk_depth_ext;
 use crate::{
     models::{Source, UsageEvent},
     store::{Batch, Store},
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -124,11 +125,17 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let mut files = Vec::new();
     // A folder that is missing reads as empty: most machines have only one of them.
     for (name, root) in roots(home) {
-        files.extend(sorted_glob(&format!("{}/*/*.jsonl", root.display()))?.into_iter().map(|p| (name, p)));
+        files.extend(walk_depth_ext(&root, 1, "jsonl").into_iter().map(|p| (name, p)));
+    }
+    if files.is_empty() {
+        return Ok(0);
     }
     let processed = store.ingest(|b| {
+        let offsets = b.offsets("wackcode");
+        let boundaries = b.watermarks_prefix("wackcode:boundary:");
+        let mut buf = Vec::new();
         for (name, path) in &files {
-            if let Err(e) = collect_file(b, path) {
+            if let Err(e) = collect_file(b, path, &offsets, &boundaries, &mut buf) {
                 errors.push(format!("{name}: {e}"));
             }
         }
@@ -144,7 +151,13 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         ))
     }
 }
-fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
+fn collect_file(
+    b: &mut Batch<'_>,
+    path: &Path,
+    offsets: &HashMap<String, u64>,
+    boundaries: &HashMap<String, i64>,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut file = File::open(path).map_err(|_| "Could not read usage segment.")?;
     let meta = file
         .metadata()
@@ -156,10 +169,11 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let identity = format!("{:?}", meta.created().ok());
     let key = format!("{}:{identity}", path.display());
     let boundary_key = format!("wackcode:boundary:{key}");
-    let stored_offset = b.offset("wackcode", &key).unwrap_or(0);
-    let stored_hash = b.watermark(&boundary_key);
+    let stored_offset = offsets.get(&key).copied().unwrap_or(0);
+    let stored_hash = boundaries.get(&boundary_key).copied().unwrap_or(0);
     let mut offset = stored_offset;
-    if meta.len() < offset {
+    let file_len = meta.len();
+    if file_len < offset {
         offset = 0;
     }
     // Verify the bytes immediately before the cursor as well, for in-place rewrites.
@@ -172,12 +186,21 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
             hash_at_offset = Some(hash);
         }
     }
+    let to_read = MAX_BATCH.min(file_len.saturating_sub(offset));
+    if to_read == 0 {
+        if offset != stored_offset {
+            let stored = |e: rusqlite::Error| format!("Could not import WackCode usage: {e}");
+            b.set_offset("wackcode", &key, offset).map_err(stored)?;
+        }
+        return Ok(());
+    }
     file.seek(SeekFrom::Start(offset))
         .map_err(|_| "Could not seek usage segment.")?;
-    let mut bytes = Vec::new();
+    bytes.clear();
+    bytes.reserve(to_read as usize);
     (&mut file)
-        .take(MAX_BATCH.min(meta.len().saturating_sub(offset)))
-        .read_to_end(&mut bytes)
+        .take(to_read)
+        .read_to_end(bytes)
         .map_err(|_| "Could not read usage segment.")?;
     let Some(end) = bytes.iter().rposition(|c| *c == b'\n') else {
         if bytes.len() as u64 == MAX_BATCH {
@@ -230,12 +253,13 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
 }
 fn boundary_hash(file: &mut File, offset: u64) -> Result<i64, String> {
     let start = offset.saturating_sub(256);
+    let len = (offset - start) as usize;
     file.seek(SeekFrom::Start(start))
         .map_err(|_| "Could not verify usage cursor.")?;
-    let mut bytes = vec![0; (offset - start) as usize];
-    file.read_exact(&mut bytes)
+    let mut bytes = [0u8; 256];
+    file.read_exact(&mut bytes[..len])
         .map_err(|_| "Could not verify usage cursor.")?;
-    Ok(bytes.into_iter().fold(0xcbf29ce484222325u64, |h, b| {
+    Ok(bytes[..len].iter().fold(0xcbf29ce484222325u64, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     }) as i64)
 }

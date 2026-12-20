@@ -1,6 +1,8 @@
+use crate::collectors::jsonl::{Int, Obj, Text};
 use crate::collectors::{clean_model, mtime_ns, parse_ts_ms};
 use crate::models::{Source, UsageEvent};
 use crate::store::{open_readonly, Batch, Store};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -83,33 +85,36 @@ fn collect_db(b: &mut Batch<'_>, db: &Path, file_mtime_ns: i64) -> Result<(), St
              ORDER BY n.row_id",
         )
         .map_err(|e| format!("devin prepare: {e}"))?;
-    let rows = stmt
-        .query_map([watermark], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })
+    let mut rows = stmt
+        .query([watermark])
         .map_err(|e| format!("devin query: {e}"))?;
 
+    let metrics_finder = memchr::memmem::Finder::new(b"\"metrics\"");
     let mut seen: HashSet<String> = HashSet::new();
     let mut max_seen_row_id = 0i64;
-    for row in rows {
-        let (row_id, session_id, chat_message, row_created_at, cwd, session_model) =
-            row.map_err(|e| format!("devin row: {e}"))?;
+    while let Some(row) = rows.next().map_err(|e| format!("devin row: {e}"))? {
+        let row_id: i64 = row.get(0).map_err(|e| format!("devin row: {e}"))?;
         max_seen_row_id = max_seen_row_id.max(row_id);
         // Only assistant rows with inference metrics are calls; tool results and
-        // user turns can be large, so they are never parsed.
-        if !chat_message.contains("\"metrics\"") {
+        // user turns can be large, so borrow straight from SQLite and skip before
+        // allocating any strings or parsing JSON.
+        let chat_message = row
+            .get_ref(2)
+            .and_then(|v| Ok(v.as_str()?))
+            .map_err(|e| format!("devin row: {e}"))?;
+        if metrics_finder.find(chat_message.as_bytes()).is_none() {
             continue;
         }
+        let session_id = row
+            .get_ref(1)
+            .and_then(|v| Ok(v.as_str()?))
+            .map_err(|e| format!("devin row: {e}"))?;
+        let row_created_at: i64 = row.get(3).map_err(|e| format!("devin row: {e}"))?;
+        let cwd: Option<String> = row.get(4).map_err(|e| format!("devin row: {e}"))?;
+        let session_model: Option<String> = row.get(5).map_err(|e| format!("devin row: {e}"))?;
         let Some(ev) = from_message(
-            &session_id,
-            &chat_message,
+            session_id,
+            chat_message,
             row_created_at,
             cwd,
             session_model,
@@ -133,6 +138,42 @@ fn collect_db(b: &mut Batch<'_>, db: &Path, file_mtime_ns: i64) -> Result<(), St
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct DevinMessage {
+    #[serde(default)]
+    role: Text,
+    #[serde(default)]
+    message_id: Text,
+    #[serde(default)]
+    metadata: Obj<DevinMeta>,
+}
+
+#[derive(Deserialize)]
+struct DevinMeta {
+    #[serde(default)]
+    created_at: Text,
+    #[serde(default)]
+    generation_model: Text,
+    #[serde(default)]
+    metrics: Obj<DevinMetrics>,
+}
+
+#[derive(Deserialize)]
+struct DevinMetrics {
+    #[serde(default)]
+    input_tokens: Int,
+    #[serde(default)]
+    output_tokens: Int,
+    #[serde(default)]
+    cache_read_tokens: Int,
+    #[serde(default)]
+    cache_creation_tokens: Int,
+    #[serde(default)]
+    total_time_ms: Int,
+    #[serde(default)]
+    ttft_ms: Int,
+}
+
 /// One assistant message -> one usage event. Only rows with an inference
 /// metrics object count; anything else in the forest (system prompts, user
 /// turns, tool results, interrupted generations) is skipped.
@@ -143,36 +184,37 @@ fn from_message(
     cwd: Option<String>,
     session_model: Option<String>,
 ) -> Option<UsageEvent> {
-    let v: serde_json::Value = serde_json::from_str(chat_message).ok()?;
-    if v.get("role").and_then(|x| x.as_str()) != Some("assistant") {
+    let v: DevinMessage = serde_json::from_str(chat_message).ok()?;
+    if v.role.0.as_deref() != Some("assistant") {
         return None;
     }
-    let message_id = v.get("message_id")?.as_str()?;
-    let meta = v.get("metadata")?;
-    let metrics = meta.get("metrics")?;
-    let get = |k: &str| metrics.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    let message_id = v.message_id.0?;
+    let meta = v.metadata.0?;
+    let metrics = meta.metrics.0?;
     // input_tokens excludes the cache: 683 + 12064 read back as the 12747
     // tokens the CLI reports preceding the next turn.
-    let input = get("input_tokens");
-    let output = get("output_tokens");
-    let cache_read = get("cache_read_tokens");
-    let cache_write = get("cache_creation_tokens");
+    let input = metrics.input_tokens.0.unwrap_or(0);
+    let output = metrics.output_tokens.0.unwrap_or(0);
+    let cache_read = metrics.cache_read_tokens.0.unwrap_or(0);
+    let cache_write = metrics.cache_creation_tokens.0.unwrap_or(0);
     if input + output + cache_read + cache_write == 0 {
         return None;
     }
     // metadata.created_at is the generation clock; the row's own created_at is
     // the DB flush time, so it is only a last-resort approximation.
     let ts = meta
-        .get("created_at")
-        .and_then(|x| x.as_str())
+        .created_at
+        .0
+        .as_deref()
         .and_then(parse_ts_ms)
         .unwrap_or_else(|| row_created_at.saturating_mul(1000));
     if ts <= 0 {
         return None;
     }
     let model = meta
-        .get("generation_model")
-        .and_then(|x| x.as_str())
+        .generation_model
+        .0
+        .as_deref()
         .map(clean_model)
         .or_else(|| session_model.as_deref().map(clean_model));
     // Subagent chains would be distinguishable here once Devin records them
@@ -192,8 +234,8 @@ fn from_message(
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         cache_write_1h_tokens: None,
-        duration_ms: metrics.get("total_time_ms").and_then(|x| x.as_i64()),
-        ttft_ms: metrics.get("ttft_ms").and_then(|x| x.as_i64()),
+        duration_ms: metrics.total_time_ms.0,
+        ttft_ms: metrics.ttft_ms.0,
         is_subagent: false,
         estimated: false,
         purpose: None, outcome: None, workspace: None, subagent_id: None, mode: None,

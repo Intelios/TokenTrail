@@ -2115,6 +2115,7 @@ dependencies = [
  "glob",
  "image",
  "jiff",
+ "memchr",
  "rusqlite",
  "ruzstd",
  "serde",

@@ -37,6 +37,13 @@ pub(crate) enum Dict {
 }
 
 impl Dict {
+    const COUNT: usize = 5;
+
+    #[inline]
+    fn index(self) -> usize {
+        self as usize
+    }
+
     pub(crate) fn table(self) -> &'static str {
         match self {
             Dict::Source => "dict_source",
@@ -44,6 +51,26 @@ impl Dict {
             Dict::Folder => "dict_folder",
             Dict::Session => "dict_session",
             Dict::Label => "dict_label",
+        }
+    }
+
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Dict::Source => "INSERT OR IGNORE INTO dict_source(text) VALUES (?1)",
+            Dict::Model => "INSERT OR IGNORE INTO dict_model(text) VALUES (?1)",
+            Dict::Folder => "INSERT OR IGNORE INTO dict_folder(text) VALUES (?1)",
+            Dict::Session => "INSERT OR IGNORE INTO dict_session(text) VALUES (?1)",
+            Dict::Label => "INSERT OR IGNORE INTO dict_label(text) VALUES (?1)",
+        }
+    }
+
+    fn select_sql(self) -> &'static str {
+        match self {
+            Dict::Source => "SELECT id FROM dict_source WHERE text = ?1",
+            Dict::Model => "SELECT id FROM dict_model WHERE text = ?1",
+            Dict::Folder => "SELECT id FROM dict_folder WHERE text = ?1",
+            Dict::Session => "SELECT id FROM dict_session WHERE text = ?1",
+            Dict::Label => "SELECT id FROM dict_label WHERE text = ?1",
         }
     }
 }
@@ -287,23 +314,19 @@ fn view_triggers() -> String {
 /// a rollback could name a row that no longer exists.
 #[derive(Default)]
 pub(crate) struct Interner {
-    ids: HashMap<Dict, HashMap<String, i64>>,
+    ids: [HashMap<String, i64>; Dict::COUNT],
 }
 
 impl Interner {
     /// The id of `text` in `dict`, adding it if new; 0 for `None`.
     pub(crate) fn id(&mut self, conn: &Connection, dict: Dict, text: Option<&str>) -> rusqlite::Result<i64> {
         let Some(text) = text else { return Ok(0) };
-        let known = self.ids.entry(dict).or_default();
+        let known = &mut self.ids[dict.index()];
         if let Some(&id) = known.get(text) {
             return Ok(id);
         }
-        let table = dict.table();
-        conn.prepare_cached(&format!("INSERT OR IGNORE INTO {table}(text) VALUES (?1)"))?
-            .execute([text])?;
-        let id: i64 = conn
-            .prepare_cached(&format!("SELECT id FROM {table} WHERE text = ?1"))?
-            .query_row([text], |r| r.get(0))?;
+        conn.prepare_cached(dict.insert_sql())?.execute([text])?;
+        let id: i64 = conn.prepare_cached(dict.select_sql())?.query_row([text], |r| r.get(0))?;
         known.insert(text.to_owned(), id);
         Ok(id)
     }

@@ -1,5 +1,5 @@
-use crate::collectors::jsonl::{for_each_line, Flag, Text};
-use crate::collectors::{clean_model, parse_ts_ms, sorted_glob};
+use crate::collectors::jsonl::{for_each_line, Flag, Int, Obj, Text};
+use crate::collectors::{clean_model, parse_ts_ms, walk_ext};
 use crate::models::{Source, UsageEvent};
 use crate::store::Store;
 use serde::Deserialize;
@@ -14,11 +14,12 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     if !root.exists() {
         return Ok(0);
     }
-    let files = sorted_glob(&format!("{}/**/*.jsonl", root.display()))?;
+    let files = walk_ext(&root, "jsonl");
     store.ingest(|b| {
+        let offsets = b.offsets("claude_code");
         for path in files {
             let key = path.display().to_string();
-            let offset = b.offset("claude_code", &key).unwrap_or(0);
+            let offset = offsets.get(&key).copied().unwrap_or(0);
             let is_sub_path = key.contains("subagents");
             let end = for_each_line(&path, offset, &["\"usage\":{"], |line, _| {
                 if let Some(ev) = parse_line(line, is_sub_path) {
@@ -48,7 +49,8 @@ struct Line {
     request_id: Text,
     #[serde(default, rename = "isSidechain")]
     is_sidechain: Flag,
-    message: Option<Message>,
+    #[serde(default)]
+    message: Obj<Message>,
 }
 
 #[derive(Deserialize)]
@@ -57,35 +59,64 @@ struct Message {
     id: Text,
     #[serde(default)]
     model: Text,
-    usage: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: Obj<Usage>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default)]
+    input_tokens: Int,
+    #[serde(default)]
+    output_tokens: Int,
+    #[serde(default)]
+    cache_read_input_tokens: Int,
+    #[serde(default)]
+    cache_creation_input_tokens: Int,
+    #[serde(default)]
+    cache_creation: Obj<CacheCreation>,
+    #[serde(default)]
+    output_tokens_details: Obj<OutputDetails>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    #[serde(default)]
+    ephemeral_5m_input_tokens: Int,
+    #[serde(default)]
+    ephemeral_1h_input_tokens: Int,
+}
+
+#[derive(Deserialize)]
+struct OutputDetails {
+    #[serde(default)]
+    thinking_tokens: Int,
 }
 
 fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
     let v: Line = serde_json::from_str(line).ok()?;
-    let msg = v.message?;
-    let usage = msg.usage?;
-    let get = |k: &str| usage.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
-    let (input, output, cr, cw_total) =
-        (get("input_tokens"), get("output_tokens"), get("cache_read_input_tokens"), get("cache_creation_input_tokens"));
+    let msg = v.message.0?;
+    let usage = msg.usage.0?;
+    let (input, output, cr, cw_total) = (
+        usage.input_tokens.0.unwrap_or(0),
+        usage.output_tokens.0.unwrap_or(0),
+        usage.cache_read_input_tokens.0.unwrap_or(0),
+        usage.cache_creation_input_tokens.0.unwrap_or(0),
+    );
     // Anthropic splits cache creation by TTL: the 1-hour write bills at twice
     // the input rate where the 5-minute write bills at 1.25x. `cache_write_tokens`
     // keeps the whole write so token totals are unaffected; the 1-hour part is
     // the informational subset pricing surcharges, the same shape reasoning
     // tokens have inside output. Older log lines carry only the total, so
     // their split is unknown (NULL) and everything prices at the 5-minute rate.
-    let cc = usage.get("cache_creation");
-    let cw_1h = cc
-        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
-        .and_then(|x| x.as_i64());
+    let cc = usage.cache_creation.0.as_ref();
+    let cw_1h = cc.and_then(|c| c.ephemeral_1h_input_tokens.0);
     // A line can carry the breakdown without the top-level total; reconstruct
     // it from the parts rather than drop the write.
     let cw = if cw_total > 0 {
         cw_total
     } else {
-        cc.and_then(|c| c.get("ephemeral_5m_input_tokens"))
-            .and_then(|x| x.as_i64())
-            .unwrap_or(0)
-            + cw_1h.unwrap_or(0)
+        cc.and_then(|c| c.ephemeral_5m_input_tokens.0).unwrap_or(0) + cw_1h.unwrap_or(0)
     };
     if input + output + cr + cw == 0 {
         return None; // empty "usage":{} sidechain markers
@@ -109,9 +140,7 @@ fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
         model: msg.model.0.as_deref().map(clean_model),
         input_tokens: input,
         output_tokens: output,
-        reasoning_tokens: usage
-            .pointer("/output_tokens_details/thinking_tokens")
-            .and_then(|x| x.as_i64()),
+        reasoning_tokens: usage.output_tokens_details.0.and_then(|d| d.thinking_tokens.0),
         cache_read_tokens: cr,
         cache_write_tokens: cw,
         cache_write_1h_tokens: cw_1h,

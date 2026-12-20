@@ -1,5 +1,5 @@
-use crate::collectors::jsonl::{for_each_line, lines_between, Text};
-use crate::collectors::{parse_ts_ms, sorted_glob};
+use crate::collectors::jsonl::{lines_between, Int, Obj, Text};
+use crate::collectors::{parse_ts_ms, walk_depth_ext, walk_ext};
 use crate::models::{Source, UsageEvent};
 use crate::store::{Batch, Store};
 use serde::Deserialize;
@@ -29,8 +29,8 @@ const CURSORS_BY_NAME: &str = "codex_cursors_by_name";
 /// Forked threads replay the parent's events, so the dedup key includes the
 /// token tuple itself: an identical (thread, ts, usage) replay is ignored.
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
-    let mut found: Vec<PathBuf> = sorted_glob(&format!("{}/.codex/sessions/**/*.jsonl", home.display()))?;
-    found.extend(sorted_glob(&format!("{}/.codex/archived_sessions/*.jsonl", home.display()))?);
+    let mut found: Vec<PathBuf> = walk_ext(&home.join(".codex/sessions"), "jsonl");
+    found.extend(walk_depth_ext(&home.join(".codex/archived_sessions"), 0, "jsonl"));
     if found.is_empty() {
         return Ok(0);
     }
@@ -48,15 +48,22 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         if b.watermark(CURSORS_BY_NAME) < 1 {
             key_cursors_by_name(b).map_err(|e| format!("codex cursors: {e}"))?;
         }
-        for (name, (_, path)) in files {
-            collect_file(b, &name, &path)?;
+        let offsets = b.offsets("codex");
+        for (name, (len, path)) in files {
+            let offset = offsets.get(&name).copied().unwrap_or(0);
+            collect_file(b, &name, &path, len, offset)?;
         }
         Ok(())
     })
 }
 
-fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path) -> Result<(), String> {
-    let offset = b.offset("codex", name).unwrap_or(0);
+fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path, len: u64, offset: u64) -> Result<(), String> {
+    if len == offset {
+        return Ok(());
+    }
+    if len < offset {
+        return b.set_offset("codex", name, 0).map_err(|e| format!("codex cursor: {e}"));
+    }
     let mut meta: Option<SessionMeta> = None;
     let mut current_model: Option<String> = None;
     let mut current_ns: Option<String> = None;
@@ -66,9 +73,9 @@ fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path) -> Result<(), String
     // sync — e.g. guardian-review threads, which state their model once at
     // the top and then only emit usage.
     let mut head_model: Option<Option<(String, Option<String>)>> = None;
-    let end = for_each_line(path, offset, WANTED, |line, _| {
+    let end = lines_between(path, offset, len, WANTED, |line, _| {
         let Ok(v) = serde_json::from_str::<Line>(line) else { return Ok(()) };
-        let payload = v.payload.unwrap_or_default();
+        let payload = v.payload.0.unwrap_or_default();
         if let Some(m) = payload.model.0.as_deref() {
             // proxy-routed models arrive namespaced "provider/model"
             // (e.g. "qwen-cloud/qwen3.8-max"): the model is the suffix
@@ -79,8 +86,8 @@ fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path) -> Result<(), String
         if v.kind.0.as_deref() != Some("event_msg") || payload.kind.0.as_deref() != Some("token_count") {
             return Ok(());
         }
-        let Some(info) = payload.info else { return Ok(()) };
-        let Some((input, cr, cw, out, reasoning)) = info.get("last_token_usage").and_then(usage_from) else {
+        let Some(info) = payload.info.0 else { return Ok(()) };
+        let Some((input, cr, cw, out, reasoning)) = info.last_token_usage.0.and_then(usage_from) else {
             return Ok(());
         };
         let Some(ts) = v.timestamp.0.as_deref().and_then(parse_ts_ms) else { return Ok(()) };
@@ -137,7 +144,7 @@ fn collect_file(b: &mut Batch<'_>, name: &str, path: &Path) -> Result<(), String
 /// Once: move every path-keyed cursor to its file name, keeping the furthest
 /// offset where a rollout was tracked under both of its folders.
 fn key_cursors_by_name(b: &mut Batch<'_>) -> rusqlite::Result<()> {
-    let conn = b.conn();
+    let conn = b.write_conn()?;
     let rows: Vec<(String, i64)> = conn
         .prepare("SELECT path, offset FROM ingest_state WHERE source = 'codex' AND path LIKE '%/%'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -162,7 +169,8 @@ struct Line {
     timestamp: Text,
     #[serde(default, rename = "type")]
     kind: Text,
-    payload: Option<Payload>,
+    #[serde(default)]
+    payload: Obj<Payload>,
 }
 
 #[derive(Default, Deserialize)]
@@ -171,19 +179,39 @@ struct Payload {
     model: Text,
     #[serde(default, rename = "type")]
     kind: Text,
-    info: Option<serde_json::Value>,
+    #[serde(default)]
+    info: Obj<Info>,
+}
+
+#[derive(Default, Deserialize)]
+struct Info {
+    #[serde(default)]
+    last_token_usage: Obj<TokenUsage>,
+}
+
+#[derive(Default, Deserialize)]
+struct TokenUsage {
+    #[serde(default)]
+    input_tokens: Int,
+    #[serde(default)]
+    cached_input_tokens: Int,
+    #[serde(default)]
+    cache_write_input_tokens: Int,
+    #[serde(default)]
+    output_tokens: Int,
+    #[serde(default)]
+    reasoning_output_tokens: Int,
 }
 
 /// (input, cache_read, cache_write, output, reasoning) from a TokenUsage
 /// object; None when the turn used nothing.
-fn usage_from(v: &serde_json::Value) -> Option<(i64, i64, i64, i64, i64)> {
-    let get = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+fn usage_from(u: TokenUsage) -> Option<(i64, i64, i64, i64, i64)> {
     let (input, cr, cw, out, reasoning) = (
-        get("input_tokens"),
-        get("cached_input_tokens"),
-        get("cache_write_input_tokens"),
-        get("output_tokens"),
-        get("reasoning_output_tokens"),
+        u.input_tokens.0.unwrap_or(0),
+        u.cached_input_tokens.0.unwrap_or(0),
+        u.cache_write_input_tokens.0.unwrap_or(0),
+        u.output_tokens.0.unwrap_or(0),
+        u.reasoning_output_tokens.0.unwrap_or(0),
     );
     if input + cr + cw + out == 0 {
         return None;
@@ -218,13 +246,31 @@ fn scan_head_model(path: &Path, offset: u64) -> Option<(String, Option<String>)>
         if std::mem::take(&mut first) || !line.contains("\"model\"") {
             return Ok(());
         }
-        if let Some(m) = serde_json::from_str::<Line>(line).ok().and_then(|v| v.payload?.model.0) {
+        if let Some(m) = serde_json::from_str::<Line>(line).ok().and_then(|v| v.payload.0?.model.0) {
             last = Some(split_namespaced(&m));
         }
         Ok(())
     })
     .ok()?;
     last
+}
+
+#[derive(Deserialize)]
+struct MetaLine {
+    #[serde(default)]
+    payload: Obj<MetaPayload>,
+}
+
+#[derive(Default, Deserialize)]
+struct MetaPayload {
+    #[serde(default)]
+    session_id: Text,
+    #[serde(default)]
+    id: Text,
+    #[serde(default)]
+    cwd: Text,
+    #[serde(default)]
+    thread_source: Text,
 }
 
 fn read_meta(path: &Path) -> SessionMeta {
@@ -238,13 +284,13 @@ fn read_meta(path: &Path) -> SessionMeta {
     if BufReader::new(file).read_line(&mut first).is_err() {
         return meta;
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) else { return meta };
-    let Some(p) = v.get("payload") else { return meta };
-    if let Some(sid) = p.get("session_id").and_then(|x| x.as_str()).or_else(|| p.get("id").and_then(|x| x.as_str())) {
-        meta.session_id = Some(sid.to_string());
+    let Ok(v) = serde_json::from_str::<MetaLine>(&first) else { return meta };
+    let Some(p) = v.payload.0 else { return meta };
+    if let Some(sid) = p.session_id.0.or(p.id.0) {
+        meta.session_id = Some(sid);
     }
-    meta.cwd = p.get("cwd").and_then(|x| x.as_str()).map(String::from);
-    meta.is_subagent = p.get("thread_source").and_then(|x| x.as_str()) == Some("subagent");
+    meta.cwd = p.cwd.0;
+    meta.is_subagent = p.thread_source.0.as_deref() == Some("subagent");
     meta
 }
 

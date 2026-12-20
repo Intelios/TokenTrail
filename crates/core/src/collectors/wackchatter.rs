@@ -1,6 +1,9 @@
-use crate::collectors::{clean_model, mtime_ns, parse_ts_ms, sorted_glob};
+use crate::collectors::jsonl::{Flag, Int, Obj, Text};
+use crate::collectors::{clean_model, mtime_ns, parse_ts_ms, walk_depth_ext};
 use crate::models::{Source, UsageEvent};
 use crate::store::{open_readonly, Batch, Store, WackContext};
+use serde::Deserialize;
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -33,12 +36,17 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     if !dir.exists() {
         return Ok(0);
     }
-    let files = log_files(&dir)?;
+    let files = log_files(&dir);
     let mut errors = Vec::new();
     let processed = store.ingest(|b| {
-        for path in &files {
-            if let Err(e) = collect_file(b, path) {
-                errors.push(e);
+        if !files.is_empty() {
+            let offsets = b.offsets("wackchatter:ledger-v2");
+            let boundaries = b.watermarks_prefix("wackchatter:boundary:");
+            let mut buf = Vec::new();
+            for path in &files {
+                if let Err(e) = collect_file(b, path, &offsets, &boundaries, &mut buf) {
+                    errors.push(e);
+                }
             }
         }
         // The database half never fails the sync: a library that has moved, been deleted,
@@ -59,21 +67,27 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
 
 /// Retained v2 segments plus both surviving legacy files; one cursor per file identity.
 const MAX_BATCH: u64 = 4 * 1024 * 1024;
-fn log_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = sorted_glob(&format!("{}/usage/v2/*/*.jsonl", dir.display()))?;
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = walk_depth_ext(&dir.join("usage/v2"), 1, "jsonl");
     for name in ["usage.jsonl.1", "usage.jsonl"] {
         let p = dir.join(name);
         if p.exists() {
             files.push(p);
         }
     }
-    Ok(files)
+    files
 }
 
 /// One ledger file. Its two cursors (the offset, and a hash of the bytes just
 /// before it that catches an in-place rewrite) are written only when they move,
 /// so an idle sync writes nothing.
-fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
+fn collect_file(
+    b: &mut Batch<'_>,
+    path: &Path,
+    offsets: &HashMap<String, u64>,
+    boundaries: &HashMap<String, i64>,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut file = File::open(path).map_err(|_| "Could not read usage segment.")?;
     let meta = file
         .metadata()
@@ -85,10 +99,11 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
     let identity = format!("{:?}", meta.created().ok());
     let key = format!("{}:{identity}", path.display());
     let boundary_key = format!("wackchatter:boundary:{key}");
-    let stored_offset = b.offset("wackchatter:ledger-v2", &key).unwrap_or(0);
-    let stored_hash = b.watermark(&boundary_key);
+    let stored_offset = offsets.get(&key).copied().unwrap_or(0);
+    let stored_hash = boundaries.get(&boundary_key).copied().unwrap_or(0);
     let mut offset = stored_offset;
-    if meta.len() < offset {
+    let file_len = meta.len();
+    if file_len < offset {
         offset = 0;
     }
     // Verify the bytes immediately before the cursor as well, for in-place rewrites.
@@ -101,12 +116,17 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
             hash_at_offset = Some(hash);
         }
     }
+    let to_read = MAX_BATCH.min(file_len.saturating_sub(offset));
+    if to_read == 0 && offset == stored_offset {
+        return Ok(());
+    }
     file.seek(SeekFrom::Start(offset))
         .map_err(|_| "Could not seek usage segment.")?;
-    let mut bytes = Vec::new();
+    bytes.clear();
+    bytes.reserve(to_read as usize);
     (&mut file)
-        .take(MAX_BATCH.min(meta.len().saturating_sub(offset)))
-        .read_to_end(&mut bytes)
+        .take(to_read)
+        .read_to_end(bytes)
         .map_err(|_| "Could not read usage segment.")?;
     let end = match bytes.iter().rposition(|c| *c == b'\n') {
         Some(end) => end + 1,
@@ -121,16 +141,21 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
         let parsed = std::str::from_utf8(line)
             .map_err(|_| "Invalid UTF-8 usage record.".to_string())
             .and_then(|line| {
-                let value: serde_json::Value = serde_json::from_str(line)
+                let Obj(rec) = serde_json::from_str::<Obj<LogLine>>(line)
                     .map_err(|_| "Malformed WackChatter record".to_string())?;
-                if !matches!(value["v"].as_i64(), Some(1 | 2)) {
+                let Some(rec) = rec else {
+                    return Err("Unsupported WackChatter usage version".to_string());
+                };
+                if !matches!(rec.v.0, Some(1 | 2)) {
                     return Err("Unsupported WackChatter usage version".to_string());
                 }
-                Ok(parse_log_line(line).map(|event| {
+                let library_id = rec.library_id.0.clone();
+                let character_id = rec.character.0.clone();
+                Ok(log_record_to_event(rec).map(|event| {
                     let context = WackContext {
                         rank: 2,
-                        library_id: value["library_id"].as_str().map(String::from),
-                        character_id: value["character"].as_str().map(String::from),
+                        library_id,
+                        character_id,
                         legacy_id: None,
                     };
                     (event, context)
@@ -168,67 +193,110 @@ fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
 }
 fn boundary_hash(file: &mut File, offset: u64) -> Result<i64, String> {
     let start = offset.saturating_sub(256);
+    let len = (offset - start) as usize;
     file.seek(SeekFrom::Start(start))
         .map_err(|_| "Could not verify usage cursor.")?;
-    let mut bytes = vec![0; (offset - start) as usize];
-    file.read_exact(&mut bytes)
+    let mut bytes = [0u8; 256];
+    file.read_exact(&mut bytes[..len])
         .map_err(|_| "Could not verify usage cursor.")?;
-    Ok(bytes.into_iter().fold(0xcbf29ce484222325u64, |h, b| {
+    Ok(bytes[..len].iter().fold(0xcbf29ce484222325u64, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     }) as i64)
 }
 
+#[derive(Deserialize)]
+struct LogLine {
+    #[serde(default)]
+    v: Int,
+    #[serde(default)]
+    id: Text,
+    #[serde(default)]
+    ts: Text,
+    #[serde(default)]
+    session_id: Text,
+    #[serde(default)]
+    character: Text,
+    #[serde(default)]
+    library_id: Text,
+    #[serde(default)]
+    provider: Text,
+    #[serde(default)]
+    provider_name: Text,
+    #[serde(default)]
+    model: Text,
+    #[serde(default)]
+    feature: Text,
+    #[serde(default)]
+    outcome: Text,
+    #[serde(default)]
+    aborted: Flag,
+    #[serde(default)]
+    estimated: Flag,
+    #[serde(default)]
+    input_tokens: Int,
+    #[serde(default)]
+    output_tokens: Int,
+    #[serde(default)]
+    reasoning_tokens: Int,
+    #[serde(default)]
+    cache_read_tokens: Int,
+    #[serde(default)]
+    cache_write_tokens: Int,
+    #[serde(default)]
+    duration_ms: Int,
+    #[serde(default)]
+    ttft_ms: Int,
+}
+
+#[cfg(test)]
 fn parse_log_line(line: &str) -> Option<UsageEvent> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let Obj(rec) = serde_json::from_str::<Obj<LogLine>>(line).ok()?;
+    let rec = rec?;
     // Version gate rather than best-effort parsing: a future writer that changes what a
     // field means must not be read as if it still meant the old thing.
-    if !matches!(v.get("v").and_then(|x| x.as_i64()), Some(1 | 2)) {
+    if !matches!(rec.v.0, Some(1 | 2)) {
         return None;
     }
-    let id = v
-        .get("id")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())?;
-    let ts = v.get("ts").and_then(|x| x.as_str()).and_then(parse_ts_ms)?;
-    let num = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.as_i64())
-            .unwrap_or(0)
-            .clamp(0, 9_007_199_254_740_991)
-    };
-    let (input, output) = (num("input_tokens"), num("output_tokens"));
-    let (cr, cw) = (num("cache_read_tokens"), num("cache_write_tokens"));
+    log_record_to_event(rec)
+}
+
+fn log_record_to_event(r: LogLine) -> Option<UsageEvent> {
+    let id = r.id.0.filter(|s| !s.is_empty())?;
+    let ts = r.ts.0.as_deref().and_then(parse_ts_ms)?;
+    let clamp_tok = |v: Int| v.0.unwrap_or(0).clamp(0, 9_007_199_254_740_991);
+    let (input, output) = (clamp_tok(r.input_tokens), clamp_tok(r.output_tokens));
+    let (cr, cw) = (clamp_tok(r.cache_read_tokens), clamp_tok(r.cache_write_tokens));
     if input + output + cr + cw == 0 {
         return None; // a request that failed before the provider generated anything
     }
-    let feature = v.get("feature").and_then(|x| x.as_str()).unwrap_or("chat");
-    let str_of = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let feature = r.feature.0.unwrap_or_else(|| "chat".to_string());
+    let is_subagent = is_background(&feature);
 
     Some(UsageEvent {
         source: Source::WackChatter,
-        source_event_id: id.to_string(),
+        source_event_id: id,
         ts,
-        session_id: str_of("session_id"),
-        project: project_for(v.get("character").and_then(|x| x.as_str())),
-        provider: str_of("provider"),
-        provider_name: str_of("provider_name"),
-        model: v.get("model").and_then(|x| x.as_str()).map(clean_model),
+        session_id: r.session_id.0,
+        project: project_for(r.character.0.as_deref()),
+        provider: r.provider.0,
+        provider_name: r.provider_name.0,
+        model: r.model.0.as_deref().map(clean_model),
         input_tokens: input,
         output_tokens: output,
         // Reported for visibility only. It is a subset of output_tokens, which is what
         // the store's token total counts — see the TOKENS constant in aggregate.rs.
-        reasoning_tokens: Some(num("reasoning_tokens")).filter(|n| *n > 0),
+        reasoning_tokens: Some(clamp_tok(r.reasoning_tokens)).filter(|n| *n > 0),
         cache_read_tokens: cr,
         cache_write_tokens: cw,
         cache_write_1h_tokens: None,
-        duration_ms: Some(num("duration_ms")).filter(|n| *n > 0),
-        ttft_ms: v.get("ttft_ms").and_then(|x| x.as_i64()).filter(|n| *n > 0),
-        is_subagent: is_background(feature),
-        estimated: v.get("estimated").and_then(|x| x.as_bool()).unwrap_or(true),
-        purpose: Some(feature.to_string()),
-        outcome: str_of("outcome").or_else(|| {
-            v["aborted"]
-                .as_bool()
+        duration_ms: Some(clamp_tok(r.duration_ms)).filter(|n| *n > 0),
+        ttft_ms: r.ttft_ms.0.filter(|n| *n > 0),
+        is_subagent,
+        estimated: r.estimated.0.unwrap_or(true),
+        purpose: Some(feature),
+        outcome: r.outcome.0.or_else(|| {
+            r.aborted
+                .0
                 .filter(|b| *b)
                 .map(|_| "cancelled".into())
         }),
@@ -302,25 +370,14 @@ pub(crate) fn library_key(data_dir: &Path) -> String {
 /// the `(parent, position)` index. Left to itself the planner walked every
 /// message of the library and filtered chats afterwards, on every sync.
 ///
-/// `json_each` over `swipe_info` yields one row per swipe, which is one row per
-/// generation — a re-roll is a separate request and a separate charge. User turns and
+/// `m.swipe_info` is read whole and parsed once in Rust instead of running
+/// SQLite `json_each` + nine `json_extract` calls per swipe. User turns and
 /// position 0 are excluded for the reason WackChatter's own stats exclude them: a
 /// greeting carries no model and a card's alternate greetings arrive as swipes on it.
 fn swipe_query(table: &str, parent: &str, owner: &str, extra_where: &str) -> String {
     format!(
-        "SELECT p.id, m.id, s.key,
-                json_extract(s.value, '$.extra.generation_id'),
-                json_extract(s.value, '$.extra.model'),
-                json_extract(s.value, '$.extra.api'),
-                json_extract(s.value, '$.extra.token_count'),
-                json_extract(s.value, '$.extra.prompt_tokens'),
-                json_extract(s.value, '$.extra.usage_reported'),
-                json_extract(s.value, '$.gen_started'),
-                json_extract(s.value, '$.gen_finished'),
-                json_extract(s.value, '$.send_date'),
-                {owner},
-                p.modified
-         FROM {parent} p CROSS JOIN {table} m CROSS JOIN json_each(m.swipe_info) s
+        "SELECT p.id, m.id, m.swipe_info, {owner}, p.modified
+         FROM {parent} p CROSS JOIN {table} m
          WHERE p.id = m.{parent_key} AND m.is_user = 0 AND m.position > 0
            AND p.modified >= ?1 {extra_where}",
         parent_key = if parent == "chats" {
@@ -331,24 +388,68 @@ fn swipe_query(table: &str, parent: &str, owner: &str, extra_where: &str) -> Str
     )
 }
 
-/// One swipe as SQLite hands it back. Every JSON extraction is nullable: these rows were
-/// written by several versions of the app, and the oldest of them predate most of it.
-type SwipeRow = (
-    String,         // parent id (chat / session)
-    String,         // message id
-    i64,            // swipe index
-    Option<String>, // generation_id
-    Option<String>, // model
-    Option<String>, // api (provider)
-    Option<i64>,    // token_count  (completion side)
-    Option<i64>,    // prompt_tokens
-    Option<bool>,   // usage_reported
-    Option<String>, // gen_started
-    Option<String>, // gen_finished
-    Option<String>, // send_date
-    Option<String>, // character (chats only)
-    i64,            // parent `modified` — the cursor column, not an event field
-);
+/// Boolean or 0/1 integer, matching SQLite `json_extract` read as `Option<bool>`.
+#[derive(Default)]
+struct Boolish(Option<bool>);
+
+impl<'de> Deserialize<'de> for Boolish {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Boolish;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(Boolish(Some(v))) }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(Boolish(Some(v != 0))) }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(Boolish(Some(v != 0))) }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(Boolish(None)) }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(Boolish(None)) }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(Boolish(None)) }
+            fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(Boolish(None)) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Boolish(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(Boolish(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SwipeInfo {
+    #[serde(default)]
+    extra: Obj<SwipeExtra>,
+    #[serde(default)]
+    gen_started: Text,
+    #[serde(default)]
+    gen_finished: Text,
+    #[serde(default)]
+    send_date: Text,
+}
+
+#[derive(Default, Deserialize)]
+struct SwipeExtra {
+    #[serde(default)]
+    generation_id: Text,
+    #[serde(default)]
+    model: Text,
+    #[serde(default)]
+    api: Text,
+    #[serde(default)]
+    token_count: Int,
+    #[serde(default)]
+    prompt_tokens: Int,
+    #[serde(default)]
+    usage_reported: Boolish,
+}
 
 /// Read every library this machine has ever pointed at, not only the current one.
 ///
@@ -431,24 +532,7 @@ fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
         let Ok(mut stmt) = conn.prepare(&swipe_query(table, parent, owner, extra)) else {
             continue; // an older library without this table
         };
-        let Ok(rows) = stmt.query_map([watermark], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get(13)?,
-            ))
-        }) else {
+        let Ok(mut rows) = stmt.query([watermark]) else {
             continue;
         };
 
@@ -458,34 +542,51 @@ fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
         // and a library whose two clocks are far apart is then read wrongly forever.
         // Advanced for skipped rows too, or an unreadable swipe is rescanned every sync.
         let mut max_modified = 0i64;
-        for row in rows.flatten() {
-            max_modified = max_modified.max(row.13);
-            let character = row.12.clone();
-            let Some(mut ev) = from_swipe(row, prefix) else {
+        let legacy_prefix = format!("{prefix}:");
+        let purpose = if table == "messages" { "chat" } else { "cocreator" };
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(swipe_json) = row.get_ref(2).and_then(|v| Ok(v.as_str()?)) else {
                 continue;
             };
-            let legacy = ev
-                .source_event_id
-                .starts_with(&format!("{prefix}:"))
-                .then(|| ev.source_event_id.clone());
-            if legacy.is_some() {
-                ev.source_event_id = format!("{}:{}", library, ev.source_event_id);
-            }
-            ev.purpose = Some(
-                if table == "messages" {
-                    "chat"
-                } else {
-                    "cocreator"
-                }
-                .into(),
-            );
-            let context = WackContext {
-                rank: 1,
-                library_id: Some(library.clone()),
-                character_id: character,
-                legacy_id: legacy,
+            let Ok(swipes) = serde_json::from_str::<Vec<Obj<SwipeInfo>>>(swipe_json) else {
+                continue;
             };
-            b.push_with_context(ev, context);
+            if swipes.is_empty() {
+                continue;
+            }
+            let Ok(modified) = row.get::<_, i64>(4) else { continue };
+            max_modified = max_modified.max(modified);
+            let Ok(parent_id) = row.get::<_, String>(0) else { continue };
+            let Ok(message_id) = row.get::<_, String>(1) else { continue };
+            let character = row.get::<_, Option<String>>(3).ok().flatten();
+            for (idx, Obj(swipe)) in swipes.into_iter().enumerate() {
+                let Some(swipe) = swipe else { continue };
+                let Some(mut ev) = from_swipe(
+                    &parent_id,
+                    &message_id,
+                    idx as i64,
+                    swipe,
+                    character.as_deref(),
+                    prefix,
+                ) else {
+                    continue;
+                };
+                let legacy = ev
+                    .source_event_id
+                    .starts_with(&legacy_prefix)
+                    .then(|| ev.source_event_id.clone());
+                if legacy.is_some() {
+                    ev.source_event_id = format!("{}:{}", library, ev.source_event_id);
+                }
+                ev.purpose = Some(purpose.into());
+                let context = WackContext {
+                    rank: 1,
+                    library_id: Some(library.clone()),
+                    character_id: character.clone(),
+                    legacy_id: legacy,
+                };
+                b.push_with_context(ev, context);
+            }
         }
         // Written only when they move, so an idle sync writes nothing.
         if !upgraded {
@@ -502,26 +603,17 @@ fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
     Some(())
 }
 
-fn from_swipe(row: SwipeRow, prefix: &str) -> Option<UsageEvent> {
-    let (
-        parent,
-        message,
-        swipe,
-        gen_id,
-        model,
-        api,
-        out,
-        prompt,
-        reported,
-        started,
-        finished,
-        sent,
-        character,
-        _modified,
-    ) = row;
-
-    let output = out.unwrap_or(0);
-    let input = prompt.unwrap_or(0);
+fn from_swipe(
+    parent: &str,
+    message: &str,
+    swipe: i64,
+    info: SwipeInfo,
+    character: Option<&str>,
+    prefix: &str,
+) -> Option<UsageEvent> {
+    let extra = info.extra.0.unwrap_or_default();
+    let output = extra.token_count.0.unwrap_or(0);
+    let input = extra.prompt_tokens.0.unwrap_or(0);
     if output + input == 0 {
         return None; // a swipe from before anything was counted at all
     }
@@ -529,21 +621,16 @@ fn from_swipe(row: SwipeRow, prefix: &str) -> Option<UsageEvent> {
     // The generation id when there is one, so this row and its live-log twin are the same
     // event. Everything written before ids existed falls back to its position in the
     // transcript, which is stable and cannot collide with a uuid.
-    let source_event_id = match gen_id.filter(|s| !s.is_empty()) {
+    let source_event_id = match extra.generation_id.0.filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => format!("{prefix}:{parent}:{message}:{swipe}"),
     };
 
     // When it finished, not when the turn began: that is the moment the tokens existed.
-    let ts = finished
-        .as_deref()
-        .and_then(parse_ts_ms)
-        .or_else(|| sent.as_deref().and_then(parse_ts_ms))?;
+    let finished_ms = info.gen_finished.0.as_deref().and_then(parse_ts_ms);
+    let ts = finished_ms.or_else(|| info.send_date.0.as_deref().and_then(parse_ts_ms))?;
 
-    let duration_ms = match (
-        started.as_deref().and_then(parse_ts_ms),
-        finished.as_deref().and_then(parse_ts_ms),
-    ) {
+    let duration_ms = match (info.gen_started.0.as_deref().and_then(parse_ts_ms), finished_ms) {
         (Some(a), Some(b)) if b > a => Some(b - a),
         _ => None,
     };
@@ -552,11 +639,11 @@ fn from_swipe(row: SwipeRow, prefix: &str) -> Option<UsageEvent> {
         source: Source::WackChatter,
         source_event_id,
         ts,
-        session_id: Some(parent),
-        project: project_for(character.as_deref()),
-        provider: api,
+        session_id: Some(parent.to_string()),
+        project: project_for(character),
+        provider: extra.api.0,
         provider_name: None,
-        model: model.as_deref().map(clean_model),
+        model: extra.model.0.as_deref().map(clean_model),
         // Prompt tokens are only ever written when the provider reported them, so there
         // is no cached figure to subtract here — the client already did it.
         input_tokens: input,
@@ -570,7 +657,7 @@ fn from_swipe(row: SwipeRow, prefix: &str) -> Option<UsageEvent> {
         is_subagent: false,
         // The flag is only written from 2026-08 onwards. Its absence means the count came
         // from the app's own tokenizer, which is what every older row holds.
-        estimated: !reported.unwrap_or(false),
+        estimated: !extra.usage_reported.0.unwrap_or(false),
         purpose: None,
         outcome: None,
         workspace: None,

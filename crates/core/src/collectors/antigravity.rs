@@ -1,6 +1,7 @@
 use crate::collectors::{format_behind, mtime_ns, reread_once};
 use crate::models::{Source, UsageEvent};
 use crate::store::{open_readonly, Batch, Store};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -64,24 +65,43 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         return Ok(0);
     }
     store.ingest(|b| {
-        if format_behind(b, "antigravity", FORMAT) {
+        let had_rows = has_antigravity_rows(b);
+        if format_behind(b, "antigravity", FORMAT) && had_rows {
             rekey_rows(b, &files).map_err(|e| format!("antigravity re-key: {e}"))?;
         }
         reread_once(b, "antigravity", FORMAT, "antigravity:%")?;
+        let watermarks = b.watermarks_prefix("antigravity:");
+        let mut seen_uuids: HashSet<String> = HashSet::new();
         for (root, path) in &files {
-            collect_file(b, *root, path)?;
+            collect_file(b, *root, path, had_rows, &mut seen_uuids, &watermarks)?;
         }
         Ok(())
     })
 }
 
-fn collect_file(b: &mut Batch<'_>, root: usize, path: &Path) -> Result<(), String> {
+fn has_antigravity_rows(b: &Batch<'_>) -> bool {
+    b.conn()
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE source_ref = (SELECT id FROM dict_source WHERE text = 'antigravity'))",
+        )
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+        .unwrap_or(true)
+}
+
+fn collect_file(
+    b: &mut Batch<'_>,
+    root: usize,
+    path: &Path,
+    had_rows: bool,
+    seen_uuids: &mut HashSet<String>,
+    watermarks: &HashMap<String, i64>,
+) -> Result<(), String> {
     let Some(uuid) = path.file_stem().and_then(|s| s.to_str()) else { return Ok(()) };
     let mt_key = match root {
         0 => format!("antigravity:mtime:{uuid}"),
         _ => format!("antigravity:cli:mtime:{uuid}"),
     };
-    let last_mtime = b.watermark(&mt_key);
+    let last_mtime = watermarks.get(&mt_key).copied().unwrap_or(0);
     let wal_path = {
         let mut p = path.as_os_str().to_os_string();
         p.push("-wal");
@@ -93,7 +113,12 @@ fn collect_file(b: &mut Batch<'_>, root: usize, path: &Path) -> Result<(), Strin
     }
     // a crashed or mid-migration conversation DB must not stall the others
     let Ok(conn) = open_readonly(path) else { return Ok(()) };
-    let stored = stored_ids(b, uuid).map_err(|e| format!("antigravity {uuid}: {e}"))?;
+    let need_stored = had_rows || !seen_uuids.insert(uuid.to_owned());
+    let stored = if need_stored {
+        stored_ids(b, uuid).map_err(|e| format!("antigravity {uuid}: {e}"))?
+    } else {
+        HashSet::new()
+    };
     let mut fresh = Vec::new();
     let read = for_each_gen_row(&conn, |idx, blob| {
         let Some(g) = parse_gen(blob) else { return };
@@ -110,7 +135,16 @@ fn collect_file(b: &mut Batch<'_>, root: usize, path: &Path) -> Result<(), Strin
     }
     if !fresh.is_empty() {
         let project = read_project(&conn);
-        let step_times = read_step_times(&conn);
+        let needed_steps: HashSet<&str> = fresh
+            .iter()
+            .filter(|(_, g)| g.ts <= 0 || g.duration_ms.is_none())
+            .filter_map(|(_, g)| g.request_id.as_deref())
+            .collect();
+        let step_times = if needed_steps.is_empty() {
+            HashMap::new()
+        } else {
+            read_step_times(&conn, &needed_steps)
+        };
         let mtime_ms = file_mtime_ns / 1_000_000;
         for (id, g) in fresh {
             let step = g.request_id.as_deref().and_then(|r| step_times.get(r)).copied();
@@ -202,7 +236,7 @@ fn stored_ids(b: &Batch<'_>, uuid: &str) -> rusqlite::Result<HashSet<String>> {
 /// nothing moves in the rollup. A stored call that no longer matches its row
 /// was replaced by a rewind and keeps its old id, so it stays counted.
 fn rekey_rows(b: &mut Batch<'_>, files: &[(usize, PathBuf)]) -> rusqlite::Result<usize> {
-    let mut stmt = b.conn().prepare(
+    let mut stmt = b.write_conn()?.prepare(
         "UPDATE OR IGNORE event SET source_event_id = ?2
          WHERE source_ref = (SELECT id FROM dict_source WHERE text = 'antigravity')
            AND source_event_id = ?1
@@ -247,22 +281,28 @@ struct GenCall {
 
 /// Workspace URI from the trajectory metadata blob: field 1 -> field 1.
 fn read_project(conn: &rusqlite::Connection) -> Option<String> {
-    let blob: Vec<u8> = conn
-        .query_row(
-            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
-            [],
-            |r| r.get(0),
-        )
-        .ok()?;
-    let workspace = Pb::new(&blob).fields().find(|(f, wt, _)| *f == 1 && *wt == 2)?.2;
-    let inner = Pb::new(workspace.bytes()?);
-    let uri = inner
-        .fields()
-        .find(|(f, wt, _)| *f == 1 && *wt == 2)?
-        .2
-        .bytes()?;
-    let s = String::from_utf8_lossy(uri).trim_start_matches("file://").to_string();
-    (!s.is_empty()).then_some(s)
+    conn.query_row(
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+        [],
+        |r| {
+            let blob = r.get_ref(0)?.as_blob()?;
+            let found = Pb::new(blob)
+                .fields()
+                .find(|(f, wt, _)| *f == 1 && *wt == 2)
+                .and_then(|(_, _, v)| v.bytes())
+                .and_then(|w| {
+                    Pb::new(w)
+                        .fields()
+                        .find(|(f, wt, _)| *f == 1 && *wt == 2)
+                        .and_then(|(_, _, v)| v.bytes())
+                })
+                .map(|uri| String::from_utf8_lossy(uri).trim_start_matches("file://").to_string())
+                .filter(|s| !s.is_empty());
+            Ok(found)
+        },
+    )
+    .ok()
+    .flatten()
 }
 
 fn provider_for(model: Option<&str>) -> Option<String> {
@@ -281,19 +321,22 @@ fn provider_for(model: Option<&str>) -> Option<String> {
 /// start/end Timestamp (fields 1/32) and LLM call info (repeated field 9)
 /// whose request id matches the gen row's usage message. A missing `steps`
 /// table or unparseable blobs yield an empty map and the caller falls back.
-fn read_step_times(conn: &rusqlite::Connection) -> HashMap<String, (i64, i64)> {
+fn read_step_times(conn: &rusqlite::Connection, needed: &HashSet<&str>) -> HashMap<String, (i64, i64)> {
     let mut map = HashMap::new();
     let Ok(mut stmt) = conn.prepare("SELECT metadata FROM steps ORDER BY idx") else {
         return map;
     };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) else {
+    let Ok(mut rows) = stmt.query([]) else {
         return map;
     };
-    for blob in rows.flatten() {
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(blob) = row.get_ref(0).and_then(|v| Ok(v.as_blob()?)) else {
+            continue;
+        };
         let mut start = 0i64;
         let mut end = 0i64;
-        let mut call_ids = Vec::new();
-        for (f, wt, v) in Pb::new(&blob).fields() {
+        let mut call_ids: Vec<Cow<'_, str>> = Vec::new();
+        for (f, wt, v) in Pb::new(blob).fields() {
             match (f, wt) {
                 (1, 2) => {
                     if let Some(b) = v.bytes() {
@@ -301,8 +344,11 @@ fn read_step_times(conn: &rusqlite::Connection) -> HashMap<String, (i64, i64)> {
                     }
                 }
                 (9, 2) => {
-                    if let Some(id) = v.bytes().and_then(|g| field_str(g, 11)) {
-                        call_ids.push(id);
+                    if let Some(id_bytes) = v.bytes().and_then(|g| field_bytes(g, 11)) {
+                        let id = String::from_utf8_lossy(id_bytes);
+                        if needed.contains(id.as_ref()) {
+                            call_ids.push(id);
+                        }
                     }
                 }
                 (32, 2) => {
@@ -314,15 +360,14 @@ fn read_step_times(conn: &rusqlite::Connection) -> HashMap<String, (i64, i64)> {
             }
         }
         for id in call_ids {
-            map.insert(id, (start, end));
+            map.insert(id.into_owned(), (start, end));
         }
     }
     map
 }
 
-fn field_str(buf: &[u8], num: u32) -> Option<String> {
-    let v = Pb::new(buf).fields().find(|(f, wt, _)| *f == num && *wt == 2)?.2;
-    Some(String::from_utf8_lossy(v.bytes()?).into_owned())
+fn field_bytes(buf: &[u8], num: u32) -> Option<&[u8]> {
+    Pb::new(buf).fields().find(|(f, wt, _)| *f == num && *wt == 2)?.2.bytes()
 }
 
 fn parse_gen(blob: &[u8]) -> Option<GenCall> {

@@ -11,13 +11,13 @@
 //! a lossy encoding, so the project comes from the header's `cwd`, never from
 //! the path. The credentials file, `storages/` and the Electron profile are
 //! deliberately not read.
-use crate::collectors::jsonl::{Int, Text};
-use crate::collectors::{clean_model, mtime_ns, sorted_glob};
+use crate::collectors::jsonl::{Int, Obj, Text};
+use crate::collectors::{clean_model, mtime_ns, walk_depth2_named};
 use crate::models::{Source, UsageEvent};
 use crate::store::{Batch, Store};
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
-use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -34,11 +34,15 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     if !root.exists() {
         return Ok(0);
     }
-    let files = sorted_glob(&format!("{}/*/*/session.v4.jsonl.zstd", root.display()))?;
+    let files = walk_depth2_named(&root, "session.v4.jsonl.zstd");
+    if files.is_empty() {
+        return Ok(0);
+    }
     let mut errors = Vec::new();
     let processed = store.ingest(|b| {
+        let watermarks = b.watermarks_prefix("deepseek_harness:mtime:");
         for path in &files {
-            if let Err(e) = collect_file(b, path) {
+            if let Err(e) = collect_file(b, path, &watermarks) {
                 errors.push(e);
             }
         }
@@ -55,11 +59,15 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     }
 }
 
-fn collect_file(b: &mut Batch<'_>, path: &Path) -> Result<(), String> {
+fn collect_file(
+    b: &mut Batch<'_>,
+    path: &Path,
+    watermarks: &HashMap<String, i64>,
+) -> Result<(), String> {
     let key = path.display().to_string();
     let watermark = format!("deepseek_harness:mtime:{key}");
     let mtime = mtime_ns(path);
-    if mtime > 0 && mtime <= b.watermark(&watermark) {
+    if mtime > 0 && mtime <= watermarks.get(&watermark).copied().unwrap_or(0) {
         return Ok(());
     }
     let mut session = Session::default();
@@ -145,9 +153,13 @@ fn decode_lines(path: &Path, wanted: &[&str], mut f: impl FnMut(&str)) -> Result
         any: false,
         complete: false,
     };
-    let mut emit = |line: &[u8]| {
-        let text = String::from_utf8_lossy(line);
-        if wanted.iter().any(|w| text.contains(w)) {
+    let finders: Vec<memchr::memmem::Finder<'_>> = wanted
+        .iter()
+        .map(|w| memchr::memmem::Finder::new(w.as_bytes()))
+        .collect();
+    let mut emit = |raw: &[u8]| {
+        if finders.iter().any(|finder| finder.find(raw).is_some()) {
+            let text = String::from_utf8_lossy(raw);
             f(&text);
         }
     };
@@ -166,13 +178,19 @@ fn decode_lines(path: &Path, wanted: &[&str], mut f: impl FnMut(&str)) -> Result
                 Ok(n) => {
                     read.any = true;
                     let mut rest = &buf[..n];
-                    while let Some(i) = rest.iter().position(|c| *c == b'\n') {
-                        line.extend_from_slice(&rest[..i]);
-                        emit(&line);
-                        line.clear();
+                    while let Some(i) = memchr::memchr(b'\n', rest) {
+                        if line.is_empty() {
+                            emit(&rest[..i]);
+                        } else {
+                            line.extend_from_slice(&rest[..i]);
+                            emit(&line);
+                            line.clear();
+                        }
                         rest = &rest[i + 1..];
                     }
-                    line.extend_from_slice(rest);
+                    if !rest.is_empty() {
+                        line.extend_from_slice(rest);
+                    }
                 }
                 Err(_) => return Ok(read),
             }
@@ -221,15 +239,28 @@ struct Line {
 
 #[derive(Deserialize)]
 struct Data {
-    usage: Option<Value>,
-    message: Option<Message>,
+    #[serde(default)]
+    usage: Obj<Usage>,
+    #[serde(default)]
+    message: Obj<Message>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default, rename = "inputTokens")]
+    input_tokens: Int,
+    #[serde(default, rename = "outputTokens")]
+    output_tokens: Int,
+    #[serde(default, rename = "cacheReadTokens")]
+    cache_read_tokens: Int,
 }
 
 #[derive(Deserialize)]
 struct Message {
     #[serde(default)]
     id: Text,
-    source: Option<CallSource>,
+    #[serde(default)]
+    source: Obj<CallSource>,
 }
 
 #[derive(Deserialize)]
@@ -281,19 +312,18 @@ fn parse_session(text: &str) -> Session {
 
 fn parse_call(time: Option<i64>, data: Option<Data>) -> Option<Call> {
     let data = data?;
-    let usage = data.usage.filter(|u| u.is_object())?;
-    let message = data.message?;
+    let usage = data.usage.0?;
+    let message = data.message.0?;
     let ts = time?;
     let message_id = message.id.0.unwrap_or_default();
-    let (model, provider) = match message.source {
+    let (model, provider) = match message.source.0 {
         Some(s) => (s.model.0.unwrap_or_default(), s.provider.0),
         None => (String::new(), None),
     };
-    let count = |key: &str| usage.get(key).and_then(Value::as_i64).unwrap_or(0);
     let (input, output, cache_read) = (
-        count("inputTokens"),
-        count("outputTokens"),
-        count("cacheReadTokens"),
+        usage.input_tokens.0.unwrap_or(0),
+        usage.output_tokens.0.unwrap_or(0),
+        usage.cache_read_tokens.0.unwrap_or(0),
     );
     if ts <= 0
         || message_id.is_empty()
@@ -319,7 +349,7 @@ mod tests {
     use super::*;
     use crate::collectors::{test_home, test_store};
     use ruzstd::encoding::{compress_to_vec, CompressionLevel};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs::FileTimes;
     use std::time::{Duration, SystemTime};
 

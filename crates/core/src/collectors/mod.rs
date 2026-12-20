@@ -121,6 +121,97 @@ pub fn sorted_glob(pattern: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+fn entry_is_dir(entry: &std::fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => path.is_dir(),
+        _ => false,
+    }
+}
+
+fn entry_is_file(entry: &std::fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_file() => true,
+        Ok(ft) if ft.is_symlink() => path.is_file(),
+        _ => false,
+    }
+}
+
+/// Recursively collect every file under `root` whose extension equals `ext`,
+/// sorted by path. Uses `read_dir` + `d_type` directly instead of `glob`.
+pub(crate) fn walk_ext(root: &Path, ext: &str) -> Vec<PathBuf> {
+    fn visit(dir: &Path, ext: &str, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 32 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if entry_is_dir(&entry, &path) {
+                visit(&path, ext, depth + 1, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some(ext)
+                && entry_is_file(&entry, &path)
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, ext, 0, &mut out);
+    out.sort();
+    out
+}
+
+/// Collect files with extension `ext` at fixed subdirectory `depth` below `root`
+/// (`depth == 0`: `root/*.ext`, `depth == 1`: `root/*/*.ext`), sorted by path.
+pub(crate) fn walk_depth_ext(root: &Path, depth: usize, ext: &str) -> Vec<PathBuf> {
+    fn visit(dir: &Path, rem: usize, ext: &str, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if rem == 0 {
+                if path.extension().and_then(|e| e.to_str()) == Some(ext)
+                    && entry_is_file(&entry, &path)
+                {
+                    out.push(path);
+                }
+            } else if entry_is_dir(&entry, &path) {
+                visit(&path, rem - 1, ext, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, depth, ext, &mut out);
+    out.sort();
+    out
+}
+
+/// Collect `<root>/*/*/<filename>` directly without scanning inside leaf folders,
+/// sorted by path.
+pub(crate) fn walk_depth2_named(root: &Path, filename: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd1) = std::fs::read_dir(root) else { return out };
+    for e1 in rd1.flatten() {
+        let p1 = e1.path();
+        if !entry_is_dir(&e1, &p1) {
+            continue;
+        }
+        let Ok(rd2) = std::fs::read_dir(&p1) else { continue };
+        for e2 in rd2.flatten() {
+            let p2 = e2.path();
+            if !entry_is_dir(&e2, &p2) {
+                continue;
+            }
+            let target = p2.join(filename);
+            if target.is_file() {
+                out.push(target);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Nanosecond mtime of `path`, or 0 if the file is missing / inaccessible.
 pub fn mtime_ns(path: &Path) -> i64 {
     std::fs::metadata(path)

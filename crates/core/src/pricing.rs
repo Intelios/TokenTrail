@@ -185,6 +185,51 @@ impl Quote {
     pub fn at(&self, ts_ms: i64) -> &Price {
         self.listed.at(ts_ms.max(0) as u64)
     }
+
+    /// API-equivalent cost in USD of one request billed under this quote.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cost_for(
+        &self,
+        ts_ms: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        cache_write_1h_tokens: Option<i64>,
+    ) -> f64 {
+        // Some models charge the whole request more once its prompt is long, and
+        // a prompt is everything sent, however much of it was cached.
+        let prompt = input_tokens + cache_read_tokens + cache_write_tokens;
+        let r = self.at(ts_ms).for_prompt(prompt.max(0) as u64);
+        // Where no cache price is listed, cached tokens bill as the input they are.
+        let read = r.cache_read.unwrap_or(r.input);
+        let write = r.cache_write.unwrap_or(r.input);
+        // output_tokens includes output-billable reasoning at every source (the
+        // stored invariant), so no source adds its reasoning column on top.
+        // cache_write_tokens is the whole cache write; cache_write_1h_tokens is the
+        // 1-hour-TTL subset inside it, surcharged to the 1-hour rate where the
+        // model carries one (Anthropic: 2x input vs 1.25x). Rows with no
+        // recorded split (NULL) price everything at the 5-minute rate — the
+        // pre-split approximation, exact for providers without a 1-hour TTL.
+        let cw_1h = cache_write_1h_tokens.unwrap_or(0).min(cache_write_tokens);
+        (input_tokens as f64 * r.input
+            + cache_write_tokens as f64 * write
+            + cw_1h as f64 * (r.cache_write_1h.unwrap_or(write) - write)
+            + cache_read_tokens as f64 * read
+            + output_tokens as f64 * r.output)
+            / 1_000_000.0
+    }
+
+    pub fn cost_usd(&self, e: &UsageEvent) -> f64 {
+        self.cost_for(
+            e.ts,
+            e.input_tokens,
+            e.output_tokens,
+            e.cache_read_tokens,
+            e.cache_write_tokens,
+            e.cache_write_1h_tokens,
+        )
+    }
 }
 
 /// The file and one models.dev list, and what they make of each name.
@@ -305,29 +350,14 @@ impl Pricing {
         cache_write_1h_tokens: Option<i64>,
     ) -> Option<f64> {
         let quote = self.quote(model?)?;
-        // Some models charge the whole request more once its prompt is long, and
-        // a prompt is everything sent, however much of it was cached.
-        let prompt = input_tokens + cache_read_tokens + cache_write_tokens;
-        let r = quote.at(ts_ms).for_prompt(prompt.max(0) as u64);
-        // Where no cache price is listed, cached tokens bill as the input they are.
-        let read = r.cache_read.unwrap_or(r.input);
-        let write = r.cache_write.unwrap_or(r.input);
-        // output_tokens includes output-billable reasoning at every source (the
-        // stored invariant), so no source adds its reasoning column on top.
-        // cache_write_tokens is the whole cache write; cache_write_1h_tokens is the
-        // 1-hour-TTL subset inside it, surcharged to the 1-hour rate where the
-        // model carries one (Anthropic: 2x input vs 1.25x). Rows with no
-        // recorded split (NULL) price everything at the 5-minute rate — the
-        // pre-split approximation, exact for providers without a 1-hour TTL.
-        let cw_1h = cache_write_1h_tokens.unwrap_or(0).min(cache_write_tokens);
-        Some(
-            (input_tokens as f64 * r.input
-                + cache_write_tokens as f64 * write
-                + cw_1h as f64 * (r.cache_write_1h.unwrap_or(write) - write)
-                + cache_read_tokens as f64 * read
-                + output_tokens as f64 * r.output)
-                / 1_000_000.0,
-        )
+        Some(quote.cost_for(
+            ts_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_write_1h_tokens,
+        ))
     }
 
     pub fn cost_usd(&self, model: Option<&str>, e: &UsageEvent) -> Option<f64> {
