@@ -24,6 +24,9 @@ use crate::widgets::share_bars::{self, Bar};
 use crate::widgets::{feed, glyphs, logos, sparkline};
 
 
+/// The window width from which the page's upper half is set at full size.
+const ROOMY: f32 = 1180.0;
+
 /// The weights switch, in order: every model, then each kind.
 const SHOWS: [Option<Weights>; 3] = [None, Some(Weights::Open), Some(Weights::Closed)];
 
@@ -111,10 +114,11 @@ pub fn palette(s: &State) -> Option<Palette> {
     }
 }
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = s.models.page.as_deref() else {
         return waiting(s);
     };
+    let roomy = cx.window_size().0 >= ROOMY;
     let m = s.models.measure;
     // Over every model, so none changes colour when the page narrows.
     let tints = Tints::new(page.rows.iter().map(|r| r.model.as_str()));
@@ -123,21 +127,22 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     col()
         .key("models")
         .w_full()
-        .child(rise(head(s, page, &rows, total, &tints), 0))
+        .child(rise(head(s, page, &rows), 0))
+        .child(rise(stats(s, page, &rows, total, &tints, roomy), 1))
         .child(rise(
             row()
                 .key("models/mid")
                 .w_full()
                 .px(GUTTER)
-                .pt(42.0)
-                .gap(56.0)
+                .pt(36.0)
+                .gap(if roomy { 56.0 } else { 40.0 })
                 .items_start()
-                // TT1's proportions: the top six get the room, the
-                // leaderboard a narrow column beside them.
+                // Near TT1's proportions: the top six get the room, the
+                // leaderboard a narrower column whose sentences still fit.
                 .child(
                     col()
                         .key("models/share")
-                        .grow(1.3)
+                        .grow(if roomy { 1.2 } else { 1.3 })
                         .min_w(0.0)
                         .child(
                             text(format!(
@@ -167,12 +172,13 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                             total,
                             &tints,
                             s.models.share_hover.as_deref(),
+                            roomy,
                         )),
                 )
                 .child(
                     col()
                         .key("models/feed")
-                        .grow(0.7)
+                        .grow(if roomy { 0.8 } else { 0.7 })
                         .min_w(0.0)
                         .child(
                             row()
@@ -184,101 +190,19 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
                                 .child(text("leaderboard").font(theme::CAPTION).color(theme::text()))
                                 .child(text(format!("· {}", range_text(s.models.range))).font(theme::CAPTION).color(theme::dim())),
                         )
-                        .child(feed::view(&page.group(s.models.show).feed, &tints, &s.models.open)),
+                        .child(feed::view(&page.group(s.models.show).feed, &tints, &s.models.open, roomy)),
                 ),
-            1,
+            2,
         ))
-        .child(rise(table(s, &rows, &tints), 2))
+        .child(rise(table(s, &rows, &tints), 3))
 }
 
-fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints<'_>) -> El {
+fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow]) -> El {
     let m = s.models.measure;
     let group = page.group(s.models.show);
-    let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
-    let note = |t: String| text(t).font(theme::LABEL).color(theme::dim()).mt(6.0);
-    // The two names give way before the figures or the ranges do.
-    let mut stats = row().key("models/stats").gap(36.0).items_start().shrink().min_w(0.0);
-    if let Some(lead) = rows.first() {
-        let (family, rank) = tints.of(&lead.model);
-        let color = theme::family_color(family, rank);
-        stats = stats.child(
-            col()
-                .key("stat/lead")
-                .max_w(246.0)
-                .shrink()
-                .min_w(0.0)
-                .child(label("top model"))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(7.0)
-                        .mt(8.0)
-                        .child(glyphs::crown(color, 15.0))
-                        .child(logos::mark(lead.logo, color, 18.0))
-                        .child(
-                            text(lead.model.clone())
-                                .font(theme::NAME_STAT)
-                                .color(theme::family_text(family, rank))
-                                .text_shadow(0.0, 0.0, 18.0, color)
-                                .truncate(),
-                        ),
-                )
-                .child(note(format!(
-                    "{:.1}% of {}",
-                    if total > 0.0 { value(lead, m) / total * 100.0 } else { 0.0 },
-                    m.label()
-                ))),
-        );
-    }
-    if let Some(dear) = rows.iter().filter(|r| r.cost_usd.is_some()).max_by(|a, b| {
-        a.cost_usd.unwrap_or(0.0).total_cmp(&b.cost_usd.unwrap_or(0.0))
-    }) {
-        stats = stats.child(
-            col()
-                .key("stat/dear")
-                .max_w(236.0)
-                .shrink()
-                .min_w(0.0)
-                .child(label("costliest"))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(7.0)
-                        .mt(8.0)
-                        .child(logos::mark(dear.logo, tints.color(&dear.model), 18.0))
-                        .child(text(dear.model.clone()).font(theme::NAME_STAT).color(tints.text(&dear.model)).truncate()),
-                )
-                .child(note(format!("{} est.", format::cost(dear.cost_usd)))),
-        );
-    }
-    let figure = |key: &str, v: f64, show: fn(f64) -> String| {
-        let shown = show(s.counted(&format!("stat/{key}"), v));
-        crate::shell::figure(format!("stat/{key}/value"), shown, show(v), theme::SMALL_STAT, theme::bright()).mt(8.0)
-    };
-    let avg = if group.active_days > 0 { group.tokens / group.active_days } else { 0 };
-    stats = stats
-        .child(
-            col()
-                .key("stat/cost")
-                .child(label("est. cost"))
-                .child(if group.cost_usd.is_some() {
-                    figure("cost", group.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)))
-                } else {
-                    figure("cost", 0.0, |_| format::cost(None))
-                })
-                .child(note(format!("{} tokens", format::tokens(group.tokens)))),
-        )
-        .child(
-            col()
-                .key("stat/avg")
-                .child(label("avg tokens / day"))
-                .child(figure("avg", avg as f64, |v| format::tokens(v.round() as i64)))
-                .child(note(format!("{} active days", group.active_days))),
-        );
-
-    let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
-        nav_word(format!("models/range/{}", r.label()), r.label(), s.models.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            s.set_models_range(r);
+    let shows = row().gap(10.0).children(SHOWS.map(|x| {
+        nav_word(format!("models/show/{}", show_label(x)), show_label(x), s.models.show == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
+            s.set_models_show(x);
         })
     }));
     let measures = row().gap(10.0).children(Measure::ALL.map(|x| {
@@ -286,9 +210,9 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
             s.set_measure(x);
         })
     }));
-    let shows = row().gap(10.0).children(SHOWS.map(|x| {
-        nav_word(format!("models/show/{}", show_label(x)), show_label(x), s.models.show == x, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
-            s.set_models_show(x);
+    let ranges = row().gap(10.0).children(MODEL_RANGES.map(|r| {
+        nav_word(format!("models/range/{}", r.label()), r.label(), s.models.range == r, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
+            s.set_models_range(r);
         })
     }));
 
@@ -321,8 +245,96 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Ti
                     .mt(10.0),
                 ),
         )
-        .child(stats)
-        .child(col().items_end().gap(4.0).child(ranges).child(measures).child(shows))
+        // The range keeps the corner, where every page has it.
+        .child(row().gap(36.0).pb(2.0).child(shows).child(measures).child(ranges))
+}
+
+/// Who leads, who cost most, and the range's two totals, spread across the
+/// page.
+fn stats(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints<'_>, roomy: bool) -> El {
+    let m = s.models.measure;
+    let group = page.group(s.models.show);
+    let (name_font, figure_font, mark) =
+        if roomy { (theme::LEAD_NAME, theme::STAT, 26.0) } else { (theme::NAME_STAT, theme::CARD_STAT, 18.0) };
+    let label = |t: String| text(t).font(theme::CAPTION).color(theme::dim()).mt(8.0).truncate();
+    // The two names give way before the figures do.
+    let mut stats = row()
+        .key("models/stats")
+        .w_full()
+        .px(GUTTER)
+        .pt(30.0)
+        .items_end()
+        .justify_between()
+        .gap(if roomy { 40.0 } else { 24.0 });
+    if let Some(lead) = rows.first() {
+        let (family, rank) = tints.of(&lead.model);
+        let color = theme::family_color(family, rank);
+        stats = stats.child(
+            col()
+                .key("stat/lead")
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(glyphs::crown(color, mark * 0.85))
+                        .child(logos::mark(lead.logo, color, mark))
+                        .child(
+                            text(lead.model.clone())
+                                .font(name_font)
+                                .color(theme::family_text(family, rank))
+                                .text_shadow(0.0, 0.0, 22.0, color)
+                                .truncate(),
+                        ),
+                )
+                .child(label(format!(
+                    "top model · {:.1}% of {}",
+                    if total > 0.0 { value(lead, m) / total * 100.0 } else { 0.0 },
+                    m.label()
+                ))),
+        );
+    }
+    if let Some(dear) = rows.iter().filter(|r| r.cost_usd.is_some()).max_by(|a, b| {
+        a.cost_usd.unwrap_or(0.0).total_cmp(&b.cost_usd.unwrap_or(0.0))
+    }) {
+        stats = stats.child(
+            col()
+                .key("stat/dear")
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(logos::mark(dear.logo, tints.color(&dear.model), mark))
+                        .child(text(dear.model.clone()).font(name_font).color(tints.text(&dear.model)).truncate()),
+                )
+                .child(label(format!("costliest · {} est.", format::cost(dear.cost_usd)))),
+        );
+    }
+    let figure = |key: &str, v: f64, show: fn(f64) -> String| {
+        let shown = show(s.counted(&format!("stat/{key}"), v));
+        crate::shell::figure(format!("stat/{key}/value"), shown, show(v), figure_font, theme::bright())
+    };
+    let avg = if group.active_days > 0 { group.tokens / group.active_days } else { 0 };
+    stats
+        .child(
+            col()
+                .key("stat/cost")
+                .child(if group.cost_usd.is_some() {
+                    figure("cost", group.cost_usd.unwrap_or(0.0), |v| format::cost(Some(v)))
+                } else {
+                    figure("cost", 0.0, |_| format::cost(None))
+                })
+                .child(label(format!("est. cost · {} tokens", format::tokens(group.tokens)))),
+        )
+        .child(
+            col()
+                .key("stat/avg")
+                .child(figure("avg", avg as f64, |v| format::tokens(v.round() as i64)))
+                .child(label(format!("tokens / day · {} active days", group.active_days))),
+        )
 }
 
 /// The table's columns: rank, model, harnesses, tokens, 90d trend, calls,
@@ -390,7 +402,7 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
         // Pinned, it hides the rows passing under it and fades out at its
         // foot: no hard edge.
         .linear_gradient(std::f32::consts::PI, [(0.0, theme::bg()), (0.66, theme::bg()), (1.0, Color::TRANSPARENT)])
-        .pb(16.0)
+        .pb(8.0)
         .sticky_top(0.0)
         .child(heading("#", None, Align::Start))
         .child(heading("model", None, Align::Start))
@@ -432,7 +444,7 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
         .key("models/table")
         .w_full()
         .px(GUTTER)
-        .pt(40.0)
+        .pt(32.0)
         .pb(52.0)
         .child(
             row()
@@ -440,7 +452,7 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .mb(16.0)
+                .mb(12.0)
                 .child(
                     row()
                         .gap(8.0)

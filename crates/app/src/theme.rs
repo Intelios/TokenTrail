@@ -38,9 +38,9 @@ pub const MONO_SM: TextStyle = TextStyle::new(12.0, 400.0).mono();
 pub const MONO_XS: TextStyle = TextStyle::new(11.0, 400.0).mono();
 /// A page's lowercase title ("models").
 pub const TITLE: TextStyle = TextStyle::new(52.0, 200.0).lh(52.0).tracking(-2.34);
-/// A header stat whose value is a name (top model, costliest).
+/// A short stat whose value is a name.
 pub const NAME_STAT: TextStyle = TextStyle::new(22.0, 400.0).lh(24.0).tracking(-0.44);
-/// A header stat's figure.
+/// A short stat's figure.
 pub const SMALL_STAT: TextStyle = TextStyle::new(22.0, 300.0).lh(24.0).features("'tnum' 1");
 /// A model card's tokens: the page's hero numeral, smaller than Overview's.
 pub const CARD_HERO: TextStyle = TextStyle::new(68.0, 200.0).lh(62.0).tracking(-3.4).features("'tnum' 1");
@@ -67,6 +67,8 @@ pub const PANE_NAME: TextStyle = TextStyle::new(16.0, 500.0).tracking(-0.16);
 pub const COMMIT: TextStyle = TextStyle::new(13.0, 500.0);
 /// The rank in a tile.
 pub const RANK: TextStyle = TextStyle::new(12.0, 600.0).mono();
+/// The rank in one of the top six's larger tiles.
+pub const RANK_LG: TextStyle = TextStyle::new(14.0, 600.0).mono();
 /// The measure a table is sorted by stands out in its column.
 pub const MONO_LEAD: TextStyle = TextStyle::new(15.0, 500.0).lh(18.0).mono();
 /// A small table's lead figure.
@@ -78,6 +80,10 @@ pub const ROW_NAME: TextStyle = TextStyle::new(13.5, 500.0).lh(16.0);
 pub const TAG: TextStyle = TextStyle::new(11.0, 400.0);
 /// A headline stat whose value is a name (the top project), beside figures.
 pub const STAT_NAME: TextStyle = TextStyle::new(28.0, 300.0).lh(28.0).tracking(-0.3);
+/// The Models page's leaders, beside `STAT` figures.
+pub const LEAD_NAME: TextStyle = TextStyle::new(32.0, 300.0).lh(38.0).tracking(-0.64);
+/// A name beside one of the Models page's top six bars.
+pub const BAR_NAME: TextStyle = TextStyle::new(15.0, 400.0);
 /// A seat's rank beside its lane on Trends.
 pub const SEAT_RANK: TextStyle = TextStyle::new(20.0, 200.0).lh(20.0);
 /// A model's name inside its seat run.

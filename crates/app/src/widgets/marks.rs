@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, TextStyle, col, el, row, text};
 use tt_core::families;
 
 use crate::format;
@@ -50,17 +50,26 @@ impl<'a> Tints<'a> {
 
 /// A rank in a small rounded tile of the model's colour, glowing.
 pub fn rank_tile(n: usize, family: &str, rank: usize) -> El {
+    tile(n, family, rank, 22.0, theme::RANK)
+}
+
+/// The larger tile that leads one of the top six bars.
+pub fn rank_tile_lg(n: usize, family: &str, rank: usize) -> El {
+    tile(n, family, rank, 26.0, theme::RANK_LG)
+}
+
+fn tile(n: usize, family: &str, rank: usize, size: f32, font: TextStyle) -> El {
     let color = theme::family_color(family, rank);
     family_fill(el(), family, rank)
-        .size(22.0, 22.0)
-        .radius(7.0)
+        .size(size, size)
+        .radius(size * 0.32)
         .drop_shadow(0.0, 0.0, 14.0, color.alpha(0.55))
         .child(
             col()
                 .absolute(0.0, 0.0)
-                .size(22.0, 22.0)
+                .size(size, size)
                 .center()
-                .child(text(n.to_string()).font(theme::RANK).color(theme::ink_on(color))),
+                .child(text(n.to_string()).font(font).color(theme::ink_on(color))),
         )
 }
 
