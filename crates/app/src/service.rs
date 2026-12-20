@@ -141,7 +141,8 @@ pub struct Shared {
     pub sent: AtomicU64,
     pub applied: AtomicU64,
     /// Filesystem fingerprint of the current WackChatter library, refreshed by
-    /// the sync thread so the UI never walks files or opens SQLite itself.
+    /// the sync thread so the UI never walks files or opens SQLite itself
+    /// (0: not taken yet).
     pub wackchatter_stamp: AtomicU64,
     /// The latest `OpenWackChatter` answer, by command number.
     pub open_result: Mutex<Option<(u64, Result<(), String>)>>,
@@ -302,6 +303,10 @@ fn run(shared: &Arc<Shared>, options: &Options) {
         }
     };
 
+    // Before the store: the UI starts loading WackChatter as soon as it has both.
+    let home = home();
+    shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
+
     // On an existing database, hand the store to the UI immediately after open so
     // the first frame renders without waiting on startup repairs (which are
     // usually no-ops and otherwise refresh the UI quietly once they finish).
@@ -349,8 +354,6 @@ fn run(shared: &Arc<Shared>, options: &Options) {
         }
     }
 
-    let home = home();
-    shared.wackchatter_stamp.store(wackchatter::source_stamp(&home), Ordering::SeqCst);
     if imported_tt1 {
         let _ = shared.store.set(Arc::clone(&store));
         shared.generation.fetch_add(1, Ordering::SeqCst);

@@ -18,7 +18,7 @@ use crate::pages::{days_between, next_date, utc_date};
 use crate::rollup::{format_day, ts_to_day, RollupCache};
 use crate::store::{open_readonly, Store};
 use crate::wackchatter::{
-    character_aura, character_files, current_library_path, file_version, has, names, pinned_colors,
+    character_auras, character_files, current_library_path, file_version, has, names, pinned_colors,
 };
 
 /// Known purposes in chart, legend and table order. Unknown additive purposes
@@ -366,13 +366,16 @@ pub fn wackchatter_library(home: &Path) -> Result<WackChatterLibrary, String> {
     let name_of = names(&root);
     let files = character_files(&root);
     let pinned = pinned_colors(&root).characters;
+    let ids: Vec<&str> = people.keys().map(String::as_str).collect();
+    let auras = character_auras(&root, &ids, &files, &pinned);
     let mut characters: Vec<WackCharacter> = people
         .into_iter()
-        .map(|(id, (total_replies, first_chat))| {
+        .zip(auras)
+        .map(|((id, (total_replies, first_chat)), color)| {
             let file = files.get(&id);
             WackCharacter {
                 name: name_of.get(&id).cloned().unwrap_or_else(|| stem(&id)),
-                color: character_aura(&root, &id, pinned.get(&id).map(Vec::as_slice)),
+                color,
                 id,
                 first_chat,
                 total_replies,
@@ -1230,6 +1233,43 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn auras_stay_with_their_character_and_follow_a_replaced_portrait() {
+        let h = home("auras");
+        let lib = seed(&h);
+        let db = Connection::open(lib.join("chats.db")).unwrap();
+        let paint = |id: &str, size: u32, rgb: [u8; 3]| {
+            let px = image::Rgba([rgb[0], rgb[1], rgb[2], 255]);
+            let img = image::RgbaImage::from_pixel(size, size, px);
+            img.save_with_format(lib.join("characters").join(id), image::ImageFormat::Png).unwrap();
+        };
+        for (i, id) in ["A.png", "B.png", "None.png", "Pin.png"].into_iter().enumerate() {
+            add_chat(&db, &format!("c{i}"), Some(id), "direct", 1000);
+        }
+        paint("A.png", 48, [220, 40, 80]);
+        paint("B.png", 48, [40, 80, 220]);
+        paint("Pin.png", 48, [40, 220, 80]);
+        fs::write(
+            lib.join("settings.json"),
+            json!({"dialogueColors":{"characters":{"Pin.png":"#2dd4bf"}}}).to_string(),
+        )
+        .unwrap();
+        let colors = || -> BTreeMap<String, u32> {
+            wackchatter_library(&h).unwrap().characters.into_iter().map(|c| (c.id, c.color)).collect()
+        };
+        let first = colors();
+        assert_eq!(first["A.png"], 0xdc2850);
+        assert_eq!(first["B.png"], 0x2850dc);
+        assert_eq!(first["Pin.png"], 0x2dd4bf);
+        assert_eq!(colors(), first, "an unchanged library keeps its colours");
+        paint("A.png", 64, [200, 160, 20]);
+        let next = colors();
+        assert_eq!(next["A.png"], 0xc8a014);
+        assert_eq!(next["B.png"], first["B.png"]);
+        assert_eq!(next["None.png"], first["None.png"]);
+        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]

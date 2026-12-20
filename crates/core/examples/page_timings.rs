@@ -24,6 +24,7 @@ use tt_core::pages::project_folders::folders_page;
 use tt_core::pages::projects::projects_page;
 use tt_core::pages::sources::sources_page;
 use tt_core::pages::trends::trends_page;
+use tt_core::pages::wackchatter::{wackchatter_library, wackchatter_range};
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page};
 use tt_core::pages::overview::{overview_page, Range};
 use tt_core::store::Store;
@@ -71,6 +72,11 @@ fn main() {
         if let Some(chat) = page.chat_rows.first() {
             time("wackcode_calls first", || wackcode_calls(&store, &chat.session_id).map(|_| ()));
         }
+    }
+    // These read the WackChatter library on this machine as well as the copy.
+    time("wackchatter_library", || wackchatter_library(&home).map(|_| ()));
+    for range in [Range::D7, Range::D30, Range::D90, Range::All] {
+        time(&format!("wackchatter_range {}", range.label()), || wackchatter_range(&store, &home, range).map(|_| ()));
     }
     if let Ok(catalog) = agg::measured_model_catalog(&store) {
         if catalog.len() >= 2 {

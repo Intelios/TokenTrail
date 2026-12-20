@@ -3203,6 +3203,58 @@ mod tests {
     }
 
     #[test]
+    fn wackchatter_is_loaded_before_its_first_visit_without_redrawing_the_page_on_screen() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let store = Arc::new(tt_core::store::Store::open(std::path::Path::new(":memory:")).unwrap());
+        let shared = Arc::new(Shared::default());
+        let _ = shared.store.set(store);
+        let mut s = State::new(Arc::clone(&shared));
+        let poll = |s: &mut State| state::poll(s, 0.0, &mut rune::Tx::at(0.0));
+        let until = Instant::now() + Duration::from_secs(20);
+        while s.overview.is_none() {
+            poll(&mut s);
+            assert!(Instant::now() < until, "the overview never landed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The overview's own figures have finished counting.
+        s.counter = None;
+        assert!(s.wackchatter.library.is_none(), "nothing is asked for before the library's first stamp");
+
+        // Whatever library this machine has, or none, the page has its answer.
+        shared.wackchatter_stamp.store(1, Ordering::SeqCst);
+        let loaded = |s: &State| {
+            s.wackchatter.library.as_ref().is_some_and(|l| {
+                l.state != tt_core::pages::wackchatter::WackLibraryState::Ready || s.wackchatter.range_snap.is_some()
+            })
+        };
+        while !loaded(&s) {
+            assert!(!poll(&mut s), "the overview draws nothing for a page behind it");
+            assert!(Instant::now() < until, "WackChatter never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.page, Page::Overview);
+
+        // Loaded once, it waits for a visit before it reads a changed library.
+        poll(&mut s);
+        shared.wackchatter_stamp.store(2, Ordering::SeqCst);
+        for _ in 0..40 {
+            poll(&mut s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.wackchatter.library_stamp, 1);
+        s.go(Page::WackChatter, &mut rune::Tx::at(0.0));
+        assert!(loaded(&s), "the visit opens on what is already there");
+        while s.wackchatter.library_stamp != 2 {
+            poll(&mut s);
+            assert!(loaded(&s), "and keeps it through the refresh");
+            assert!(Instant::now() < until, "the visit never refreshed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn every_pages_query_wakes_the_window_when_it_lands() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};

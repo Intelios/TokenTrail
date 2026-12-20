@@ -331,6 +331,8 @@ pub struct WackChatterUi {
     range_query: Latest<(Range, u64, Result<WackChatterRange, String>)>,
     portrait_query: Latest<PortraitBatch>,
     portrait_key: Option<(String, Vec<(String, u64)>)>,
+    /// Whether the load ahead of the first visit is done (`warm_wackchatter`).
+    warmed: bool,
 }
 
 impl WackChatterUi {
@@ -2038,6 +2040,77 @@ fn poll_settings(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Ask for what the WackChatter page shows: the library, then the range, then
+/// the portraits both name.
+fn request_wackchatter(s: &mut State, store: &Arc<Store>, generation: u64) {
+    let stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
+    let home = crate::service::home();
+    s.wackchatter.library_query.request_if_changed(&stamp, move |stamp| {
+        let result = wackchatter_library(&home).map_err(|e| e.to_string());
+        (stamp, result)
+    });
+    if s.wackchatter.library_stamp == stamp
+        && s.wackchatter.library.as_ref().is_some_and(|l| l.state == WackLibraryState::Ready)
+    {
+        let home = crate::service::home();
+        let store = Arc::clone(store);
+        let range = s.wackchatter.range;
+        s.wackchatter.range_query.request_if_changed(
+            &(range, generation, stamp),
+            move |(range, _, stamp)| {
+                let result = wackchatter_range(&store, &home, range).map_err(|e| e.to_string());
+                (range, stamp, result)
+            },
+        );
+    }
+    if let Some(lib) = s.wackchatter.library.clone() {
+        let missing: Vec<(String, u64)> = visible_portrait_keys(s)
+            .into_iter()
+            .filter(|(id, ver)| !s.wackchatter.portraits.contains_key(&(lib.id.clone(), id.clone(), *ver)))
+            .collect();
+        let key = (lib.id.clone(), missing.clone());
+        if !missing.is_empty() && s.wackchatter.portrait_key.as_ref() != Some(&key) {
+            s.wackchatter.portrait_key = Some(key.clone());
+            let home = crate::service::home();
+            s.wackchatter.portrait_query.request_if_changed(&key, move |(id, missing)| {
+                let root = tt_core::wackchatter::current_library_path(&home);
+                let mut out = Vec::new();
+                if let Some(root) = root {
+                    for (cid, ver) in &missing {
+                        if let Ok((w, h, rgba)) = tt_core::wackchatter::portrait_rgba(&root, cid, 360, 540) {
+                            out.push((cid.clone(), *ver, w, h, rgba));
+                        }
+                    }
+                }
+                (id, missing, out)
+            });
+        }
+    }
+}
+
+/// Load the WackChatter page once, as soon as the app has its data, whatever
+/// page is open. Its first load reads the whole chat library and decodes every
+/// portrait, so one that waited for the click left the page blank. From then on
+/// it refreshes on screen only, like every other page.
+fn warm_wackchatter(s: &mut State, store: &Arc<Store>, generation: u64) {
+    if s.wackchatter.warmed || s.shared.wackchatter_stamp.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let shown = s.place() == Place::Page(Page::WackChatter);
+    if !shown {
+        request_wackchatter(s, store, generation);
+    }
+    let w = &mut s.wackchatter;
+    w.warmed = w.error.is_some()
+        || w.range_snap.is_some()
+        || w.library.as_ref().is_some_and(|l| l.state != WackLibraryState::Ready);
+    // Nobody saw this fail, so the first visit asks again.
+    if !shown && w.error.take().is_some() {
+        w.library_query.cancel();
+        w.range_query.cancel();
+    }
+}
+
 /// Runs at the start of every frame the app is woken for. Returns true only
 /// when something on screen changed: an identical snapshot after a sync that
 /// re-read the same files changes nothing and draws nothing.
@@ -2191,7 +2264,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         let had_range = s.wackchatter.range_snap.is_some();
         let from = if shown && had_range { Some(s.figures()) } else { None };
         if land_wackchatter_library(s, stamp, result) {
-            changed = true;
+            changed |= shown;
             if shown && s.wackchatter.range_snap.is_some() && had_range {
                 settle_count(s, true, false, false, from);
             }
@@ -2205,9 +2278,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             let answers = s.wackchatter.range_snap.as_ref().is_some_and(|p| p.range != range);
             let from = if shown && !first { Some(s.figures()) } else { None };
             if land_wackchatter_range(s, range, stamp, result) {
-                changed = true;
+                changed |= shown;
                 settle_count(s, shown, first, answers, from);
-                if answers || first {
+                if shown && (answers || first) {
                     tx.animated();
                 }
             }
@@ -2222,7 +2295,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                         .portraits
                         .insert((lib_id.clone(), id, ver), rune::Pixels::from_rgba(w, h, rgba));
                 }
-                changed = true;
+                changed |= s.place() == Place::Page(Page::WackChatter);
             }
             let _ = requested;
         }
@@ -2340,7 +2413,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // Ask for the snapshot this range and this generation of data would show;
     // a no-op while that is what was asked for last. Latest-wins: an answer
     // for an older range or generation never lands over a newer one.
-    // Only what is on screen is asked for.
+    // Only what is on screen is asked for, and WackChatter once ahead of it.
     if let Some(store) = s.shared.store.get() {
         let generation = s.shared.generation.load(Ordering::SeqCst);
         // Read after the generation: the service counts a command written
@@ -2426,51 +2499,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     });
                 }
             }
-            Place::Page(Page::WackChatter) => {
-                let stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
-                let home = crate::service::home();
-                s.wackchatter.library_query.request_if_changed(&stamp, move |stamp| {
-                    let result = wackchatter_library(&home).map_err(|e| e.to_string());
-                    (stamp, result)
-                });
-                if s.wackchatter.library_stamp == stamp
-                    && s.wackchatter.library.as_ref().is_some_and(|l| l.state == WackLibraryState::Ready)
-                {
-                    let home = crate::service::home();
-                    let range = s.wackchatter.range;
-                    s.wackchatter.range_query.request_if_changed(
-                        &(range, generation, stamp),
-                        move |(range, _, stamp)| {
-                            let result = wackchatter_range(&store, &home, range).map_err(|e| e.to_string());
-                            (range, stamp, result)
-                        },
-                    );
-                }
-                if let Some(lib) = s.wackchatter.library.clone() {
-                    let missing: Vec<(String, u64)> = visible_portrait_keys(s)
-                        .into_iter()
-                        .filter(|(id, ver)| !s.wackchatter.portraits.contains_key(&(lib.id.clone(), id.clone(), *ver)))
-                        .collect();
-                    let key = (lib.id.clone(), missing.clone());
-                    if !missing.is_empty() && s.wackchatter.portrait_key.as_ref() != Some(&key) {
-                        s.wackchatter.portrait_key = Some(key.clone());
-                        let home = crate::service::home();
-                        s.wackchatter.portrait_query.request_if_changed(&key, move |(id, missing)| {
-                            let root = tt_core::wackchatter::current_library_path(&home);
-                            let mut out = Vec::new();
-                            if let Some(root) = root {
-                                for (cid, ver) in &missing {
-                                    if let Ok((w, h, rgba)) = tt_core::wackchatter::portrait_rgba(&root, cid, 360, 540) {
-                                        out.push((cid.clone(), *ver, w, h, rgba));
-                                    }
-                                }
-                            }
-                            (id, missing, out)
-                        });
-                    }
-                }
-            }
+            Place::Page(Page::WackChatter) => request_wackchatter(s, &store, generation),
         }
+        warm_wackchatter(s, &timeline_store, generation);
         if s.place() == Place::Page(Page::WackCode) {
             changed |= poll_wackcode_calls(s, &timeline_store, generation);
         }
