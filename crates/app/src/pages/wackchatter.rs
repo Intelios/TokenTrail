@@ -10,7 +10,8 @@ use rune::{
     Path, Shape, SurfaceFit, Transition,
 };
 use tt_core::pages::wackchatter::{
-    BucketUnit, WackBucket, WackChatterLibrary, WackChatterRange, WackLibraryState,
+    BucketUnit, WackBucket, WackChatterLibrary, WackChatterRange, WackFeature, WackHabits, WackLibraryState, WackModelRow,
+    WackWhen,
 };
 use tt_core::pages::{fold_quiet, Column};
 
@@ -43,7 +44,7 @@ const FEATURE_COLORS: [u32; 9] = [
     0x00c2c2, 0xc8e600, 0xff1f6f, 0x3d8eff, 0xff4d00, 0x2e9e6b, 0xc45fb0, 0xe0a030, 0xe8e8e8,
 ];
 
-fn lime() -> Color {
+pub(super) fn lime() -> Color {
     theme::source_color("wackchatter")
 }
 fn blue() -> Color {
@@ -81,20 +82,20 @@ fn feature_color(name: &str) -> Color {
         .unwrap_or(Color::srgb(0x8a8578))
 }
 
-fn character_color(lib: Option<&WackChatterLibrary>, id: &str) -> Color {
+pub(super) fn character_color(lib: Option<&WackChatterLibrary>, id: &str) -> Color {
     lib.and_then(|l| l.characters.iter().find(|c| c.id == id))
         .map(|c| rgb(c.color))
         .unwrap_or(Color::srgb(0x8a8a8a))
 }
 
-fn character_name(lib: Option<&WackChatterLibrary>, id: &str) -> String {
+pub(super) fn character_name(lib: Option<&WackChatterLibrary>, id: &str) -> String {
     lib.and_then(|l| l.characters.iter().find(|c| c.id == id))
         .map(|c| c.name.clone())
         .unwrap_or_else(|| id.strip_suffix(".png").unwrap_or(id).to_string())
 }
 
 /// Whether a deep link asked for a different library than the one on screen.
-fn wrong_library(s: &State, lib: &WackChatterLibrary) -> bool {
+pub(super) fn wrong_library(s: &State, lib: &WackChatterLibrary) -> bool {
     s.wackchatter
         .link
         .as_ref()
@@ -132,7 +133,7 @@ fn weekday_short(day: usize) -> &'static str {
     ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][day.min(6)]
 }
 
-fn since_text(ms: i64) -> String {
+pub(super) fn since_text(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
         Ok(t) => {
             let d = t.to_zoned(jiff::tz::TimeZone::system()).date().to_string();
@@ -178,9 +179,12 @@ pub fn figures(lib: &WackChatterLibrary, r: &WackChatterRange) -> Vec<(String, f
 }
 
 /// The colours behind the page: WackChatter lime and the range's top aura, or
-/// the linked character's aura.
+/// the linked character's aura. An open card has its character's alone.
 pub fn palette(s: &State) -> Option<Palette> {
     (s.page == Page::WackChatter).then_some(())?;
+    if let Some(card) = &s.wackchatter.card {
+        return Palette::ranked([theme::lift(character_color(s.wackchatter.library.as_deref(), &card.character))]);
+    }
     Palette::ranked({
         let top = linked_character(s)
             .or_else(|| {
@@ -274,21 +278,7 @@ fn head(s: &State, lib: &WackChatterLibrary, roomy: bool) -> El {
     let ready = lib.state == WackLibraryState::Ready;
     let mut caption = row().items_center().gap(20.0).min_w(0.0).child(page_caption(sub).truncate());
     if ready {
-        let id = lib.id.clone();
-        caption = caption.child(
-            text("open wackchatter ↗")
-                .key("wackchatter/open")
-                .font(theme::CAPTION)
-                .color(theme::soft())
-                .cursor(Cursor::Pointer)
-                .role("button")
-                .label("open wackchatter")
-                .on_press(move |s: &mut State, _: &mut rune::Tx| {
-                    let seq = s.shared.send(Command::OpenWackChatter { library: id.clone() });
-                    s.wackchatter.open_seq = seq;
-                    s.wackchatter.notice = None;
-                }),
-        );
+        caption = caption.child(open_link(lib, None));
     }
     let ranges = (ready && !wrong_library(s, lib)).then(|| {
         row().gap(10.0).children(WACKCHATTER_RANGES.map(|r| {
@@ -302,10 +292,32 @@ fn head(s: &State, lib: &WackChatterLibrary, roomy: bool) -> El {
         }))
     });
     let mut out = col().w_full().child(page_head("wackchatter", marked_title("wackchatter", lime()), caption, ranges, roomy));
-    if let Some(notice) = &w.notice {
-        out = out.child(text(notice.clone()).font(theme::LABEL).color(amber()).px(GUTTER).pt(12.0));
+    if let Some(notice) = notice(s) {
+        out = out.child(notice.px(GUTTER).pt(12.0));
     }
     out
+}
+
+/// Opens WackChatter itself, on `character` if there is one.
+pub(super) fn open_link(lib: &WackChatterLibrary, character: Option<&str>) -> El {
+    let (library, character) = (lib.id.clone(), character.map(str::to_string));
+    text(if character.is_some() { "open in wackchatter ↗" } else { "open wackchatter ↗" })
+        .key("wackchatter/open")
+        .font(theme::CAPTION)
+        .color(theme::soft())
+        .hover_brightness(1.4)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .on_press(move |s: &mut State, _: &mut rune::Tx| {
+            let command = Command::OpenWackChatter { library: library.clone(), character: character.clone() };
+            s.wackchatter.open_seq = s.shared.send(command);
+            s.wackchatter.notice = None;
+        })
+}
+
+/// Why WackChatter didn't open, after asking it to.
+pub(super) fn notice(s: &State) -> Option<El> {
+    Some(text(s.wackchatter.notice.clone()?).font(theme::LABEL).color(amber()))
 }
 
 fn stat(_s: &State, key: &str, settled: String, shown: String, color: Color, caption: String) -> El {
@@ -455,7 +467,7 @@ fn spark_path(values: &[i64], aura: Color) -> El {
     )
 }
 
-fn portrait<'a>(s: &'a State, lib: &WackChatterLibrary, id: &str) -> Option<&'a rune::Pixels> {
+pub(super) fn portrait<'a>(s: &'a State, lib: &WackChatterLibrary, id: &str) -> Option<&'a rune::Pixels> {
     let ch = lib.characters.iter().find(|c| c.id == id)?;
     s.wackchatter
         .portraits
@@ -468,11 +480,21 @@ fn shade() -> El {
         .w_full()
         .h_full()
         .radius(14.0)
-        .linear_gradient(PI / 2.0, [
+        .linear_gradient(PI, [
             (0.38, Color::TRANSPARENT),
             (0.72, Color::BLACK.alpha(0.55)),
             (1.0, Color::BLACK.alpha(0.92)),
         ])
+}
+
+/// A portrait that opens its character's card.
+fn opens(card: El, id: &str, name: &str) -> El {
+    let id = id.to_string();
+    card.cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("open {name}'s card"))
+        .hover_brightness(1.14)
+        .on_press(move |s: &mut State| s.open_character(id.clone()))
 }
 
 fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt_core::pages::wackchatter::WackCastActivity) -> El {
@@ -486,7 +508,7 @@ fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt
         .and_then(|x| x.first_chat)
         .map(since_text)
         .unwrap_or_else(|| "—".into());
-    let mut card = col()
+    let mut card = opens(col(), &c.character_id, &name)
         .key(format!("wackchatter/top-card/{}", c.character_id))
         .w(TOP_CARD_W)
         .h(TOP_CARD_W * 1.5)
@@ -502,7 +524,7 @@ fn top_card(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange, c: &tt
         card = card.pixels_fit(px, SurfaceFit::Fill);
     } else {
         card = card
-            .linear_gradient(PI / 2.0, [
+            .linear_gradient(PI, [
                 (0.0, aura.alpha(0.48)),
                 (0.45, aura.alpha(0.14)),
                 (1.0, Color::srgb(0x07)),
@@ -530,7 +552,7 @@ fn grid_card(s: &State, lib: &WackChatterLibrary, c: &tt_core::pages::wackchatte
     let aura = character_color(Some(lib), &c.character_id);
     let name = character_name(Some(lib), &c.character_id);
     let linked = linked_character(s) == Some(c.character_id.as_str());
-    let mut card = col()
+    let mut card = opens(col(), &c.character_id, &name)
         .key(format!("wackchatter/card/{}", c.character_id))
         .w_full()
         .aspect_ratio(2.0 / 3.0)
@@ -546,7 +568,7 @@ fn grid_card(s: &State, lib: &WackChatterLibrary, c: &tt_core::pages::wackchatte
         card = card.pixels_fit(px, SurfaceFit::Fill);
     } else {
         card = card
-            .linear_gradient(PI / 2.0, [
+            .linear_gradient(PI, [
                 (0.0, aura.alpha(0.4)),
                 (0.45, aura.alpha(0.1)),
                 (1.0, Color::srgb(0x07)),
@@ -1098,25 +1120,18 @@ fn feature_section(s: &State, _lib: &WackChatterLibrary, page: &WackChatterRange
     )
 }
 
-fn feature_table(s: &State, _lib: &WackChatterLibrary, page: &WackChatterRange) -> Vec<El> {
-    if page.features.is_empty() {
-        return vec![
-            row().items_center().gap(8.0).mt(32.0)
-                .child(text("what the calls were for").font(theme::CAPTION).color(theme::dim()))
-                .child(text("no recorded calls in this range").font(theme::LABEL).color(theme::mute())),
-        ];
-    }
-    let max = page.features.iter().map(|f| f.tokens).max().unwrap_or(1).max(1);
+/// What the calls were for: a bar and its figures for each feature.
+pub(super) fn feature_rows(s: &State, features: &[WackFeature]) -> Vec<El> {
+    let max = features.iter().map(|f| f.tokens).max().unwrap_or(1).max(1);
     let mut rows = vec![
         row()
             .w_full()
             .items_center()
             .gap(8.0)
-            .mt(34.0)
             .child(text("what the calls were for").font(theme::CAPTION).color(theme::dim()))
-            .child(text(format!("{} features", page.features.len())).font(theme::LABEL).color(theme::mute())),
+            .child(text(format!("{} feature{}", features.len(), if features.len() == 1 { "" } else { "s" })).font(theme::LABEL).color(theme::mute())),
     ];
-    for f in &page.features {
+    for f in features {
         let color = feature_color(&f.name);
         let frac = (f.tokens as f32 / max as f32).clamp(0.015, 1.0);
         let label = feature_label(&f.name);
@@ -1157,11 +1172,9 @@ fn feature_table(s: &State, _lib: &WackChatterLibrary, page: &WackChatterRange) 
                                 theme::bright(),
                             ),
                         )
-                        .child(
-                            text(if f.estimated > 0 { format!("+{} est.", format::tokens(f.estimated)) } else { String::new() })
-                                .font(theme::MONO_XXS)
-                                .color(theme::dim()),
-                        ),
+                        .children((f.estimated > 0).then(|| {
+                            text(format!("+{} est.", format::tokens(f.estimated))).font(theme::MONO_XXS).color(theme::dim())
+                        })),
                 )
                 .child(
                     text(format!("{} calls", format::grouped(f.calls)))
@@ -1171,6 +1184,18 @@ fn feature_table(s: &State, _lib: &WackChatterLibrary, page: &WackChatterRange) 
                 ),
         );
     }
+    rows
+}
+
+fn feature_table(s: &State, page: &WackChatterRange) -> Vec<El> {
+    if page.features.is_empty() {
+        return vec![
+            row().items_center().gap(8.0)
+                .child(text("what the calls were for").font(theme::CAPTION).color(theme::dim()))
+                .child(text("no recorded calls in this range").font(theme::LABEL).color(theme::mute())),
+        ];
+    }
+    let mut rows = feature_rows(s, &page.features);
     let known = page.outcomes.completed + page.outcomes.cancelled + page.outcomes.failed;
     let pct = if known > 0 {
         format!("{:.1}%", s.counted("wackchatter/outcome", page.outcomes.completed as f64 / known as f64 * 100.0))
@@ -1206,9 +1231,9 @@ fn model_tracks() -> [GridTrack; 7] {
     ]
 }
 
-fn model_table(s: &State, page: &WackChatterRange) -> El {
-    let tints = marks::Tints::new(page.models.iter().map(|m| m.model.as_str()));
-    let max = page.models.first().map(|m| m.swipes).unwrap_or(0).max(1);
+pub(super) fn model_table(title: String, models: &[WackModelRow]) -> El {
+    let tints = marks::Tints::new(models.iter().map(|m| m.model.as_str()));
+    let max = models.first().map(|m| m.swipes).unwrap_or(0).max(1);
     let mut rows = vec![row()
         .w_full()
         .grid_columns(&model_tracks())
@@ -1222,7 +1247,7 @@ fn model_table(s: &State, page: &WackChatterRange) -> El {
         .child(text("kept").font(theme::LABEL).color(theme::dim()).justify_end())
         .child(text("latency").font(theme::LABEL).color(theme::dim()).justify_end())
         .child(text("speed").font(theme::LABEL).color(theme::dim()).justify_end())];
-    for (i, m) in page.models.iter().enumerate() {
+    for (i, m) in models.iter().enumerate() {
         let (family, frank) = tints.of(&m.model);
         let color = tints.color(&m.model);
         let frac = (m.swipes as f32 / max as f32).clamp(0.015, 1.0);
@@ -1272,15 +1297,15 @@ fn model_table(s: &State, page: &WackChatterRange) -> El {
                 .child(text(speed).font(theme::MONO_XS).color(theme::soft()).justify_end()),
         );
     }
-    let _ = s;
     col()
         .key("wackchatter/models")
         .grow(1.45)
-        .min_w(460.0)
+        // Its columns at their narrowest; any less and it wraps instead.
+        .min_w(600.0)
         .child(
             row().items_center().gap(8.0)
-                .child(text("who's doing the writing").font(theme::CAPTION).color(theme::dim()))
-                .child(text(format!("{} models", page.models.len())).font(theme::LABEL).color(theme::mute())),
+                .child(text(title).font(theme::CAPTION).color(theme::dim()))
+                .child(text(format!("{} models", models.len())).font(theme::LABEL).color(theme::mute())),
         )
         .child(row().w_full().mt(12.0).child(col().w_full().children(rows)))
 }
@@ -1293,22 +1318,22 @@ fn writing_section(s: &State, _lib: &WackChatterLibrary, page: &WackChatterRange
         .pt(46.0)
         .gap(48.0)
         .flex_wrap()
-        .child(model_table(s, page))
+        .child(model_table("who's doing the writing".into(), &page.models))
         .child(
-            col().grow(1.0).min_w(360.0).children(feature_table(s, _lib, page)),
+            col().grow(1.0).min_w(360.0).pt(34.0).children(feature_table(s, page)),
         )
 }
 
 // ---------------------------------------------------------------------------
 // When you play / how you play
 
-fn hour_color(h: usize, peak: Option<u8>) -> Color {
+fn hour_color(h: usize, peak: Option<u8>, accent: Color) -> Color {
     if peak == Some(h as u8) {
         Color::WHITE
     } else if !(6..22).contains(&h) {
         blue()
     } else {
-        lime()
+        accent
     }
 }
 
@@ -1318,13 +1343,14 @@ fn set_hour(s: &mut State, h: Option<u8>) {
     }
 }
 
-fn when_section(s: &State, page: &WackChatterRange) -> El {
-    let when = &page.when;
+/// When messages were sent. `accent` colours the day's hours; the night's
+/// are blue.
+pub(super) fn when_section(s: &State, title: &'static str, when: &WackWhen, accent: Color) -> El {
     let wd = when.best_weekday.map(|d| weekday_plural(d as usize)).unwrap_or("—");
     let peak = when.peak_hour.map(|h| format!("{h:02}:00")).unwrap_or_else(|| "—".into());
     let night = format!("{:.0}%", when.night_share * 100.0);
     let mut col_el = col().key("wackchatter/when").grow(1.2).min_w(460.0);
-    col_el = col_el.child(text("when you play").font(theme::CAPTION).color(theme::dim()));
+    col_el = col_el.child(text(title).font(theme::CAPTION).color(theme::dim()));
     if when.dated_messages > 0 {
         col_el = col_el.child(
             row()
@@ -1333,7 +1359,7 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 .child(text("mostly on").font(theme::NAME_STAT).color(theme::bright()))
-                .child(text(wd).font(theme::NAME_STAT).color(lime()).text_shadow(0.0, 0.0, 14.0, lime().alpha(0.5)))
+                .child(text(wd).font(theme::NAME_STAT).color(accent).text_shadow(0.0, 0.0, 14.0, accent.alpha(0.5)))
                 .child(text("around").font(theme::NAME_STAT).color(theme::soft()))
                 .child(text(peak).font(theme::NAME_STAT).color(blue()).text_shadow(0.0, 0.0, 14.0, blue().alpha(0.6)))
                 .child(text(format!("{night} between 22:00 and 06:00")).font(theme::LABEL).color(theme::dim())),
@@ -1357,7 +1383,7 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
     for h in 0..24 {
         let v = when.hours[h];
         let frac = (v as f32 / max).max(if v > 0 { 0.02 } else { 0.0 });
-        let color = hour_color(h, when.peak_hour);
+        let color = hour_color(h, when.peak_hour, accent);
         let mut bar = col()
             .key(format!("wackchatter/hour/{h}"))
             .grow(1.0)
@@ -1388,15 +1414,15 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
         hours = hours.child(bar);
     }
     let mut plot = col().key("wackchatter/hour-plot").w_full().mt(20.0).child(hours);
-    let mut labels = row().w_full().gap(4.0).mt(8.0);
+    // As wide as the bars, whatever each label needs.
+    let mut labels = row().w_full().grid_columns(&[GridTrack::new(0.0, 1.0); 24]).gap(4.0).mt(8.0);
     for h in 0..24 {
         let label = if h % 3 == 0 { format!("{h:02}") } else { String::new() };
         labels = labels.child(
             text(label)
                 .font(theme::MONO_XS)
                 .color(if when.peak_hour == Some(h as u8) { theme::bright() } else { theme::dim() })
-                .w_frac(1.0 / 24.0)
-                .justify_center(),
+                .align(Align::Center),
         );
     }
     plot = plot.child(labels);
@@ -1410,7 +1436,11 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
             .child(text(format!("{share:.1}% of your messages")).font(theme::LABEL).color(theme::dim()).mt(6.0));
         plot = plot.child(tip.absolute_frac(x, 0.0).ml(if x > 0.6 { -196.0 } else { 16.0 }).mt(4.0));
     }
-    col_el = col_el.child(plot);
+    col_el.child(plot)
+}
+
+/// The range's streaks and days.
+fn streaks(s: &State, when: &WackWhen) -> El {
     let streak = |key: &str, n: i64| {
         stat_block(
             s,
@@ -1421,17 +1451,17 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
             if key == "wackchatter/current" { "current streak" } else { "longest streak" },
         )
     };
-    let stats = row().w_full().mt(20.0).justify_between().gap(16.0).flex_wrap()
+    row().w_full().mt(20.0).justify_between().gap(16.0).flex_wrap()
         .child(streak("wackchatter/current", when.current_streak))
         .child(streak("wackchatter/longest", when.longest_streak))
         .child(stat_block(
             s,
             "wackchatter/active",
-            format!("{} of {}", format::grouped(when.active_days), format::grouped(page_days(page))),
+            format!("{} of {}", format::grouped(when.active_days), format::grouped(when.range_days.max(1))),
             format!(
                 "{} of {}",
                 s.counted("wackchatter/active", when.active_days as f64).round() as i64,
-                format::grouped(page_days(page))
+                format::grouped(when.range_days.max(1))
             ),
             theme::bright(),
             "active days",
@@ -1446,12 +1476,7 @@ fn when_section(s: &State, page: &WackChatterRange) -> El {
                 &format!("busiest day · {} messages", format::grouped(*n)),
             ),
             None => stat_block(s, "wackchatter/busiest", "—".into(), "—".into(), theme::bright(), "busiest day"),
-        });
-    col_el.child(stats)
-}
-
-fn page_days(page: &WackChatterRange) -> i64 {
-    page.when.range_days.max(1)
+        })
 }
 
 fn stat_block(s: &State, key: &str, settled: String, shown: String, color: Color, label: &str) -> El {
@@ -1515,34 +1540,17 @@ fn bubble(text_value: String, color: Color, width: f32, align_right: bool) -> El
     )
 }
 
-fn habits_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) -> El {
-    let h = &lib.habits;
+/// How the two sides write: their lengths, the rerolls and the reasoning.
+/// `them` names a character; the page speaks of all of them.
+pub(super) fn how_you_write(s: &State, title: &'static str, h: &WackHabits, aura: Color, them: Option<&str>) -> El {
+    let them_label = them.unwrap_or("them");
+    let writes = them.map_or_else(|| "they write".to_string(), |name| format!("{name} writes"));
     let you = h.avg_user_chars.round() as i64;
     let them = h.avg_reply_chars.round() as i64;
     let ratio = if h.avg_user_chars > 0.0 { h.avg_reply_chars / h.avg_user_chars } else { 0.0 };
     let max_chars = you.max(them).max(1) as f32;
-    let aura = lib
-        .top_character
-        .as_deref()
-        .map(|id| character_color(Some(lib), id))
-        .or_else(|| page.cast.first().map(|c| character_color(Some(lib), &c.character_id)))
-        .unwrap_or(lime());
     let reroll_pct = if h.replies > 0 { h.rerolled_replies as f64 / h.replies as f64 } else { 0.0 };
     let reason_pct = if h.swipes > 0 { h.reasoning_swipes as f64 / h.swipes as f64 } else { 0.0 };
-    let mut c = col().key("wackchatter/habits").grow(1.0).min_w(400.0)
-        .child(text("how you play").font(theme::CAPTION).color(theme::dim()))
-        .child(
-            col().gap(10.0).mt(18.0)
-                .child(bubble(format!("you · {} characters", format::grouped(you)), lime(), you as f32 / max_chars, true))
-                .child(bubble(format!("them · {} characters, on average", format::grouped(them)), aura, them as f32 / max_chars, false)),
-        )
-        .child(
-            row().items_baseline().gap(8.0).mt(12.0).flex_wrap()
-                .child(text("they write").font(theme::CAPTION).color(theme::dim()))
-                .child(text(format!("{ratio:.1}×")).font(theme::NAME_STAT).color(theme::bright()))
-                .child(text("as much as you").font(theme::CAPTION).color(theme::dim()))
-                .child(text(format!("· longest reply {}", format::grouped(h.longest_reply_chars))).font(theme::LABEL).color(theme::dim())),
-        );
     let mut reroll = row().items_center().gap(12.0).child(
         figure(
             "wackchatter/reroll/value",
@@ -1580,20 +1588,44 @@ fn habits_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) 
                 )
                 .child(text("of swipes reasoned first").font(theme::LABEL).color(theme::dim()).mt(7.0)),
         );
-    c = c.child(
-        row().mt(22.0).gap(36.0).flex_wrap()
-            .child(
-                col().child(reroll).child(
-                    text(format!("of replies rerolled · {} rerolls", format::grouped(h.rerolls)))
-                        .font(theme::LABEL)
-                        .color(theme::dim())
-                        .mt(7.0),
-                ),
-            )
-            .child(reason),
-    );
+    col().key("wackchatter/habits").grow(1.0).min_w(400.0)
+        .child(text(title).font(theme::CAPTION).color(theme::dim()))
+        .child(
+            col().gap(10.0).mt(18.0)
+                .child(bubble(format!("you · {} characters", format::grouped(you)), lime(), you as f32 / max_chars, true))
+                .child(bubble(format!("{them_label} · {} characters, on average", format::grouped(them)), aura, them as f32 / max_chars, false)),
+        )
+        .child(
+            row().items_baseline().gap(8.0).mt(12.0).flex_wrap()
+                .child(text(writes).font(theme::CAPTION).color(theme::dim()))
+                .child(text(format!("{ratio:.1}×")).font(theme::NAME_STAT).color(theme::bright()))
+                .child(text("as much as you").font(theme::CAPTION).color(theme::dim()))
+                .child(text(format!("· longest reply {}", format::grouped(h.longest_reply_chars))).font(theme::LABEL).color(theme::dim())),
+        )
+        .child(
+            row().mt(22.0).gap(36.0).flex_wrap()
+                .child(
+                    col().child(reroll).child(
+                        text(format!("of replies rerolled · {} rerolls", format::grouped(h.rerolls)))
+                            .font(theme::LABEL)
+                            .color(theme::dim())
+                            .mt(7.0),
+                    ),
+                )
+                .child(reason),
+        )
+}
+
+fn habits_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) -> El {
+    let h = &lib.habits;
+    let aura = lib
+        .top_character
+        .as_deref()
+        .map(|id| character_color(Some(lib), id))
+        .or_else(|| page.cast.first().map(|c| character_color(Some(lib), &c.character_id)))
+        .unwrap_or(lime());
     let stat = |key: &str, settled: String, shown: String, label: &str| stat_block(s, key, settled, shown, theme::bright(), label);
-    c.child(
+    how_you_write(s, "how you play", h, aura, None).child(
         row().mt(22.0).w_full().justify_between().gap(16.0).flex_wrap()
             .child(stat("wackchatter/branched", h.branched_chats.to_string(), s.counted("wackchatter/branched", h.branched_chats as f64).round().to_string(), "branched chats"))
             .child(stat("wackchatter/deleted", h.deleted_chats.to_string(), s.counted("wackchatter/deleted", h.deleted_chats as f64).round().to_string(), "chats in the trash"))
@@ -1611,6 +1643,6 @@ fn play_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) ->
         .pb(60.0)
         .gap(44.0)
         .flex_wrap()
-        .child(when_section(s, page))
+        .child(when_section(s, "when you play", &page.when, lime()).child(streaks(s, &page.when)))
         .child(habits_section(s, lib, page))
 }

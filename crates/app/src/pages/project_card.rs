@@ -504,6 +504,7 @@ fn daily(ui: &ProjectCardUi, card: &ProjectCard, color: Color, text_color: Color
             daily_bars::view(
                 &Series {
                     days: &card.days,
+                    unit: daily_bars::Unit::Tokens,
                     columns: card.columns(),
                     peak: card.peak,
                     range: card.range,

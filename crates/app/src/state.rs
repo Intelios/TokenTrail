@@ -20,6 +20,7 @@ use tt_core::pages::model_names::names_page;
 use tt_core::pages::project_folders::folders_page;
 use tt_core::pages::sources::sources_page;
 use tt_core::pages::trends::{trends_page, TrendsPage};
+use tt_core::pages::character_card::{character_card, CharacterCard};
 use tt_core::pages::wackchatter::{
     wackchatter_library, wackchatter_range, WackChatterLibrary, WackChatterRange, WackLibraryState,
 };
@@ -306,6 +307,33 @@ pub fn open_url(s: &mut State, raw: &str, tx: &mut Tx) {
     s.open_wackchatter_link(link, tx);
 }
 
+/// The open character card's own view state. Its data lives in
+/// `WackChatterUi::snap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharacterUi {
+    pub character: String,
+    pub range: Range,
+    pub running_total: bool,
+    pub rolling: bool,
+    /// The column under the pointer on the daily chart.
+    pub hover: Option<usize>,
+}
+
+impl CharacterUi {
+    fn new(character: String, range: Range) -> Self {
+        CharacterUi { character, range, running_total: false, rolling: false, hover: None }
+    }
+}
+
+/// A character's portrait, by library, character and file version.
+type PortraitKey = (String, String, u64);
+/// Pixels on their way to the UI: width, height, RGBA.
+type Image = (u32, u32, Vec<u8>);
+type CharacterResult = (String, Range, u64, Result<CharacterCard, String>);
+
+/// A card's portrait in points; it is read at twice that.
+pub const PORTRAIT: (u32, u32) = (232, 348);
+
 /// WackChatter: the current library snapshot (when the library's source
 /// stamp moves) and the selected range snapshot (when the range or stored
 /// usage changes). Hover, focus, show-all and portrait choices are local.
@@ -326,7 +354,14 @@ pub struct WackChatterUi {
     pub all_cast: bool,
     pub notice: Option<String>,
     pub open_seq: u64,
-    pub portraits: HashMap<(String, String, u64), rune::Pixels>,
+    pub portraits: HashMap<PortraitKey, rune::Pixels>,
+    pub card: Option<CharacterUi>,
+    /// The last character card that landed.
+    pub snap: Option<Arc<CharacterCard>>,
+    /// The open card's portrait at its own size, sharper than the page's.
+    pub portrait: Option<(PortraitKey, rune::Pixels)>,
+    card_query: Latest<CharacterResult>,
+    card_portrait_query: Latest<(PortraitKey, Option<Image>)>,
     library_query: Latest<(u64, Result<WackChatterLibrary, String>)>,
     range_query: Latest<(Range, u64, Result<WackChatterRange, String>)>,
     portrait_query: Latest<PortraitBatch>,
@@ -344,6 +379,20 @@ impl WackChatterUi {
         self.hover_day = None;
         self.hover_bucket = None;
         self.hover_hour = None;
+    }
+
+    /// The open card's snapshot, if one has landed for its character. A range
+    /// switch keeps the previous range's numbers up until the new ones land.
+    pub fn card_page(&self) -> Option<&CharacterCard> {
+        let ui = self.card.as_ref()?;
+        self.snap.as_deref().filter(|c| c.character == ui.character)
+    }
+
+    /// The open card's portrait, as the library now has it.
+    fn card_portrait_key(&self) -> Option<PortraitKey> {
+        let (ui, lib) = (self.card.as_ref()?, self.library.as_deref()?);
+        let ch = lib.characters.iter().find(|c| c.id == ui.character && c.has_portrait)?;
+        Some((lib.id.clone(), ch.id.clone(), ch.portrait_version))
     }
 }
 
@@ -626,6 +675,7 @@ pub enum Place {
     Model { model: String, range: Range },
     Project { project: String, range: Range },
     Family { family: String, range: Range },
+    Character { character: String, range: Range },
 }
 
 /// A place in the back history, with how far down it was scrolled.
@@ -849,6 +899,7 @@ pub fn scroll_key(s: &State) -> String {
         Place::Model { model, .. } => format!("page/models/card/{model}"),
         Place::Project { project, .. } => format!("page/projects/card/{project}"),
         Place::Family { family, .. } => format!("page/families/card/{family}"),
+        Place::Character { character, .. } => format!("page/wackchatter/card/{character}"),
         Place::Page(page) => format!("page/{}", page.label()),
     }
 }
@@ -1020,6 +1071,7 @@ impl State {
                 (Some(lib), Some(range)) => crate::pages::wackchatter::figures(lib, range),
                 _ => Vec::new(),
             },
+            Place::Character { .. } => self.wackchatter.card_page().map(crate::pages::character_card::figures).unwrap_or_default(),
             // Settings' figures are there to be read, not arrived at.
             Place::Page(Page::Settings) => Vec::new(),
         }
@@ -1051,18 +1103,29 @@ impl State {
             Place::Page(Page::WackChatter) => self.wackchatter.library.as_ref().is_some_and(|l| {
                 l.state != WackLibraryState::Ready || self.wackchatter.range_snap.is_some()
             }),
+            Place::Character { .. } => self.wackchatter.card_page().is_some(),
             Place::Page(Page::Settings) => false,
         }
     }
 
     /// Where the user is.
     pub fn place(&self) -> Place {
-        match (self.page, self.models.card.as_ref(), self.projects.card.as_ref(), self.families.card.as_ref()) {
-            (Page::Models, Some(c), _, _) => Place::Model { model: c.model.clone(), range: c.range },
-            (Page::Projects, _, Some(c), _) => Place::Project { project: c.project.clone(), range: c.range },
-            (Page::Families, _, _, Some(c)) => Place::Family { family: c.family.clone(), range: c.range },
-            (page, _, _, _) => Place::Page(page),
-        }
+        let card = match self.page {
+            Page::Models => {
+                self.models.card.as_ref().map(|c| Place::Model { model: c.model.clone(), range: c.range })
+            }
+            Page::Projects => {
+                self.projects.card.as_ref().map(|c| Place::Project { project: c.project.clone(), range: c.range })
+            }
+            Page::Families => {
+                self.families.card.as_ref().map(|c| Place::Family { family: c.family.clone(), range: c.range })
+            }
+            Page::WackChatter => {
+                self.wackchatter.card.as_ref().map(|c| Place::Character { character: c.character.clone(), range: c.range })
+            }
+            _ => None,
+        };
+        card.unwrap_or(Place::Page(self.page))
     }
 
     /// Filter the Projects page by a stack tag (or none), counting its
@@ -1213,6 +1276,12 @@ impl State {
         self.remembered.set_range(RangePref::WackChatter, range);
     }
 
+    pub fn set_character_range(&mut self, range: Range) {
+        let Some(card) = self.wackchatter.card.as_mut().filter(|card| card.range != range) else { return };
+        card.range = range;
+        self.set_wackchatter_range(range);
+    }
+
     /// Switch Peak days' window. Every window is already in the snapshot, so
     /// the click answers at once; its figures count from the old window's.
     pub fn set_peak_window(&mut self, window: Range) {
@@ -1241,6 +1310,8 @@ impl State {
         self.wackchatter.library_query.set_waker(waker.clone());
         self.wackchatter.range_query.set_waker(waker.clone());
         self.wackchatter.portrait_query.set_waker(waker.clone());
+        self.wackchatter.card_query.set_waker(waker.clone());
+        self.wackchatter.card_portrait_query.set_waker(waker.clone());
         self.settings.names_query.set_waker(waker.clone());
         self.settings.folders_query.set_waker(waker.clone());
         self.settings.sources_query.set_waker(waker.clone());
@@ -1298,13 +1369,16 @@ impl State {
     }
 
     /// Open the WackChatter Stats destination for a validated `tokentrail://`
-    /// link, at the page's top.
+    /// link, at the top of the page or of the character's card it names.
     pub fn open_wackchatter_link(&mut self, link: WackChatterLink, tx: &mut Tx) {
         self.go(Page::WackChatter, tx);
         self.history.clear();
         self.offset.set(0.0);
-        tx.scroll_to_instant(scroll_key(self), 0.0, 0.0);
+        let range = self.wackchatter.range;
+        self.wackchatter.card = link.character.clone().map(|id| CharacterUi::new(id, range));
         self.wackchatter.link = Some(link);
+        tx.scroll_to_instant(scroll_key(self), 0.0, 0.0);
+        self.arrived();
     }
 
     /// A view just came on screen by a link or the nav: it opens at its top,
@@ -1352,7 +1426,7 @@ impl State {
         }
         let range = match self.place() {
             Place::Model { range, .. } | Place::Project { range, .. } | Place::Family { range, .. } => range,
-            Place::Page(_) => self.families.range,
+            Place::Page(_) | Place::Character { .. } => self.families.range,
         };
         self.push_here();
         self.page = Page::Families;
@@ -1379,12 +1453,29 @@ impl State {
         self.arrived();
     }
 
+    /// Open a character's card at the WackChatter page's range.
+    pub fn open_character(&mut self, character: String) {
+        if matches!(self.place(), Place::Character { character: ref c, .. } if *c == character) {
+            return;
+        }
+        self.push_here();
+        self.page = Page::WackChatter;
+        self.wackchatter.hover_hour = None;
+        self.wackchatter.card = Some(CharacterUi::new(character, self.wackchatter.range));
+        self.offset.set(0.0);
+        self.arrived();
+    }
+
     /// Close the card on screen, if any, so its page shows its list next.
     fn leave(&mut self) {
         match self.page {
             Page::Models => self.models.card = None,
             Page::Projects => self.projects.card = None,
             Page::Families => self.families.card = None,
+            Page::WackChatter => {
+                self.wackchatter.card = None;
+                self.wackchatter.hover_hour = None;
+            }
             _ => {}
         }
     }
@@ -1419,6 +1510,12 @@ impl State {
                 self.page = Page::Families;
                 if self.families.card.as_ref().is_none_or(|c| c.family != family) {
                     self.families.card = Some(FamilyCardUi::new(family, range));
+                }
+            }
+            Place::Character { character, range } => {
+                self.page = Page::WackChatter;
+                if self.wackchatter.card.as_ref().is_none_or(|c| c.character != character) {
+                    self.wackchatter.card = Some(CharacterUi::new(character, range));
                 }
             }
         }
@@ -1818,6 +1915,7 @@ pub fn land_wackchatter_library(
                 w.hover_bucket = None;
                 w.hover_hour = None;
                 w.all_cast = false;
+                w.snap = None;
                 w.portraits.clear();
                 w.portrait_key = None;
             }
@@ -1883,6 +1981,37 @@ pub fn land_wackchatter_range(
             true
         }
     }
+}
+
+/// Take in a character card. One read from an older library is ignored; an
+/// identical one changes nothing; hover survives unless its column is gone.
+pub fn land_character(s: &mut State, (character, range, stamp, result): CharacterResult) -> bool {
+    let w = &mut s.wackchatter;
+    if w.library_stamp != stamp {
+        return false;
+    }
+    let card = match result {
+        Ok(card) => card,
+        Err(e) => {
+            if w.error.as_deref() == Some(e.as_str()) {
+                return false;
+            }
+            w.error = Some(e);
+            return true;
+        }
+    };
+    if w.snap.as_deref() == Some(&card) {
+        return false;
+    }
+    if let Some(ui) = w.card.as_mut()
+        && (ui.hover.is_some_and(|h| h >= card.columns().len()) || ui.range != range)
+    {
+        ui.hover = None;
+    }
+    let shown = w.card.as_ref().is_some_and(|ui| ui.character == character);
+    w.snap = Some(Arc::new(card));
+    w.error = None;
+    shown
 }
 
 /// Take in a snapshot (or a failure) from the overview query. Returns whether
@@ -2090,6 +2219,30 @@ fn request_wackchatter(s: &mut State, store: &Arc<Store>, generation: u64) {
     }
 }
 
+/// Ask for the open character's card, once the library it is read from is the
+/// one on screen, and for their portrait at the card's size.
+fn request_character(s: &mut State, store: &Arc<Store>, generation: u64, character: String, range: Range) {
+    let stamp = s.shared.wackchatter_stamp.load(Ordering::SeqCst);
+    let w = &mut s.wackchatter;
+    if w.library_stamp != stamp || w.library.as_ref().is_none_or(|l| l.state != WackLibraryState::Ready) {
+        return;
+    }
+    let (home, store) = (crate::service::home(), Arc::clone(store));
+    w.card_query.request_if_changed(&(character, range, generation, stamp), move |(character, range, _, stamp)| {
+        let result = character_card(&store, &home, &character, range);
+        (character, range, stamp, result)
+    });
+    if let Some(key) = w.card_portrait_key().filter(|k| w.portrait.as_ref().is_none_or(|(have, _)| have != k)) {
+        let home = crate::service::home();
+        w.card_portrait_query.request_if_changed(&key, move |key| {
+            let image = tt_core::wackchatter::current_library_path(&home).and_then(|root| {
+                tt_core::wackchatter::portrait_rgba(&root, &key.1, PORTRAIT.0 * 2, PORTRAIT.1 * 2).ok()
+            });
+            (key, image)
+        });
+    }
+}
+
 /// Load the WackChatter page once, as soon as the app has its data, whatever
 /// page is open. Its first load reads the whole chat library and decodes every
 /// portrait, so one that waited for the click left the page blank. From then on
@@ -2098,7 +2251,7 @@ fn warm_wackchatter(s: &mut State, store: &Arc<Store>, generation: u64) {
     if s.wackchatter.warmed || s.shared.wackchatter_stamp.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let shown = s.place() == Place::Page(Page::WackChatter);
+    let shown = s.page == Page::WackChatter;
     if !shown {
         request_wackchatter(s, store, generation);
     }
@@ -2266,7 +2419,8 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         let had_range = s.wackchatter.range_snap.is_some();
         let from = if shown && had_range { Some(s.figures()) } else { None };
         if land_wackchatter_library(s, stamp, result) {
-            changed |= shown;
+            // A card takes its name, colour and portrait from the library.
+            changed |= s.page == Page::WackChatter;
             if shown && s.wackchatter.range_snap.is_some() && had_range {
                 settle_count(s, true, false, false, from);
             }
@@ -2297,9 +2451,30 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                         .portraits
                         .insert((lib_id.clone(), id, ver), rune::Pixels::from_rgba(w, h, rgba));
                 }
-                changed |= s.place() == Place::Page(Page::WackChatter);
+                changed |= s.page == Page::WackChatter;
             }
             let _ = requested;
+        }
+    }
+    if let Some((key, image)) = s.wackchatter.card_portrait_query.take()
+        && let Some((w, h, rgba)) = image
+    {
+        changed |= s.wackchatter.card_portrait_key().as_ref() == Some(&key);
+        s.wackchatter.portrait = Some((key, rune::Pixels::from_rgba(w, h, rgba)));
+    }
+    if let Some(result) = s.wackchatter.card_query.take() {
+        let shown = matches!(s.place(), Place::Character { ref character, .. } if *character == result.0);
+        let (first, answers) = match s.wackchatter.card_page() {
+            Some(card) => (false, card.range != result.1),
+            None => (true, true),
+        };
+        let from = if shown && !first { Some(s.figures()) } else { None };
+        if land_character(s, result) {
+            changed = true;
+            settle_count(s, shown, first, answers, from);
+            if answers {
+                tx.animated();
+            }
         }
     }
     if let Some((a, b, range, spend, result)) = s.compare.query.take() {
@@ -2502,6 +2677,10 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 }
             }
             Place::Page(Page::WackChatter) => request_wackchatter(s, &store, generation),
+            Place::Character { character, range } => {
+                request_wackchatter(s, &store, generation);
+                request_character(s, &store, generation, character, range);
+            }
         }
         warm_wackchatter(s, &timeline_store, generation);
         if s.place() == Place::Page(Page::WackCode) {

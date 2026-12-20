@@ -82,6 +82,7 @@ pub enum Fact {
     /// Whether it holds a Big 6 seat now: the dot sits above the line if so.
     Big6(bool),
     PeakDay,
+    LongestChat,
 }
 
 /// A record fact's glyph, 28×16: a stroke and a dot in the model's colour.
@@ -92,6 +93,7 @@ pub fn fact(kind: Fact, color: Color) -> El {
         Fact::Streak => ("M2 12 Q8 12 10 8 T18 6", [22.0, 5.0]),
         Fact::Big6(seated) => ("M1 8 H27", [14.0, if seated { 4.0 } else { 12.0 }]),
         Fact::PeakDay => ("M1 13 L6 10 L10 12 L15 4 L19 9 L23 8 L27 10", [15.0, 4.0]),
+        Fact::LongestChat => ("M2 3 H16 M2 8 H25 M2 13 H11", [17.0, 13.0]),
     };
     let shape = disc(Shape::new().stroke_svg_styled(d, 1.5, &round(), color), dot, 3.0, color);
     theme::glow(glyph(shape, 28.0, 16.0, 28.0, 16.0), color, 4.0)

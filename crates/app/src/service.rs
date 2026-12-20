@@ -98,7 +98,8 @@ pub enum Command {
     SetProjectStack { project: String, stack: Vec<String> },
     /// Open WackChatter's verified frontend for this library. Not a store
     /// write: the service hands it to a short worker and reports the result.
-    OpenWackChatter { library: String },
+    /// `character` opens it on them.
+    OpenWackChatter { library: String, character: Option<String> },
 }
 
 /// Write one command. Every failure is the user's to see in the log only:
@@ -420,10 +421,10 @@ fn apply_all(shared: &Arc<Shared>, store: &Arc<Store>, commands: Vec<(u64, Comma
     let mut wrote = false;
     for (seq, command) in commands {
         let result = match &command {
-            Command::OpenWackChatter { library } => {
-                let (shared, home, library) = (Arc::clone(shared), home(), library.clone());
+            Command::OpenWackChatter { library, character } => {
+                let (shared, home, library, character) = (Arc::clone(shared), home(), library.clone(), character.clone());
                 std::thread::spawn(move || {
-                    let result = open_wackchatter(&home, &library);
+                    let result = open_wackchatter(&home, &library, character.as_deref());
                     *shared.open_result.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result));
                     shared.wake();
                 });
@@ -558,8 +559,8 @@ fn start_export(shared: &Arc<Shared>, format: Format) {
     });
 }
 
-fn open_wackchatter(home: &std::path::Path, library: &str) -> Result<(), String> {
-    let url = wackchatter::destination(home, library, None, None)?;
+fn open_wackchatter(home: &std::path::Path, library: &str, character: Option<&str>) -> Result<(), String> {
+    let url = wackchatter::destination(home, library, None, character)?;
     launch_url(&url)
 }
 
@@ -676,7 +677,7 @@ mod tests {
     fn open_wackchatter_is_not_a_store_write() {
         let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
         let shared = Arc::new(Shared::default());
-        let seq = shared.send(Command::OpenWackChatter { library: "no-such-library".into() });
+        let seq = shared.send(Command::OpenWackChatter { library: "no-such-library".into(), character: None });
         apply_all(&shared, &store, shared.wait_commands(Instant::now()));
         assert_eq!(shared.generation.load(Ordering::SeqCst), 0, "opening does not refresh data");
         assert_eq!(shared.applied.load(Ordering::SeqCst), seq);

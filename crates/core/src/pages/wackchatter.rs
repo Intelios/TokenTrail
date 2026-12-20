@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
@@ -139,6 +139,8 @@ pub struct WackFeatureDay {
     pub date: String,
     pub tokens: i64,
     pub estimated: i64,
+    /// What the measured tokens cost, when any of them are priced.
+    pub cost_usd: Option<f64>,
     /// Measured tokens aligned with [`WackChatterRange::features`].
     pub by_feature: Vec<i64>,
 }
@@ -431,7 +433,7 @@ fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
-fn date_days_ago(today: &str, days: i64) -> String {
+pub(super) fn date_days_ago(today: &str, days: i64) -> String {
     today
         .parse::<jiff::civil::Date>()
         .ok()
@@ -440,7 +442,7 @@ fn date_days_ago(today: &str, days: i64) -> String {
         .unwrap_or_else(|| today.to_string())
 }
 
-fn midnight_ms(date: &str) -> i64 {
+pub(super) fn midnight_ms(date: &str) -> i64 {
     format!("{date}T00:00:00Z")
         .parse::<Timestamp>()
         .map(|t| t.as_millisecond())
@@ -657,7 +659,7 @@ fn build_buckets(
     WackBuckets { unit, items, best }
 }
 
-type UsageSummary = (
+pub(super) type UsageSummary = (
     i64,
     i64,
     i64,
@@ -668,9 +670,11 @@ type UsageSummary = (
     bool,
 );
 
-fn source_usage(
+/// The ledger's usage for a library, or for one of its characters.
+pub(super) fn source_usage(
     store: &Store,
     library_id: &str,
+    character: Option<&str>,
     start_ms: Option<i64>,
     now: i64,
 ) -> Result<UsageSummary, String> {
@@ -697,16 +701,18 @@ fn source_usage(
          {TOKENS} AS tokens, u.output_tokens, u.cost_usd \
          FROM event u \
          WHERE u.source_ref = ?1 AND (?2 IS NULL OR u.ts >= ?2) AND u.ts <= ?3 \
-           AND EXISTS (SELECT 1 FROM wackchatter_membership m WHERE m.event_id=u.source_event_id AND m.library_id=?4)"
+           AND EXISTS (SELECT 1 FROM wackchatter_membership m WHERE m.event_id=u.source_event_id AND m.library_id=?4 \
+             AND (?5 IS NULL OR m.character_id=?5))"
     );
     let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
-    let mut rows = stmt.query(params![source, start_ms, now, library_id]).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query(params![source, start_ms, now, library_id, character]).map_err(|e| e.to_string())?;
     let mut calls = 0i64;
     let mut measured_total = 0i64;
     let mut estimated_total = 0i64;
     let mut cost: Option<f64> = None;
     let mut features: HashMap<i64, (i64, i64, i64)> = HashMap::new();
     let mut daily_int: BTreeMap<i32, HashMap<i64, (i64, i64)>> = BTreeMap::new();
+    let mut daily_cost: HashMap<i32, f64> = HashMap::new();
     let mut outcomes = WackOutcomes::default();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let ts: i64 = row.get(0).map_err(|e| e.to_string())?;
@@ -733,6 +739,7 @@ fn source_usage(
         if measured > 0 {
             if let Some(c) = row_cost {
                 *cost.get_or_insert(0.0) += c;
+                *daily_cost.entry(ts_to_day(ts)).or_insert(0.0) += c;
             }
         }
         let f = features.entry(purpose_key).or_insert((0, 0, 0));
@@ -802,7 +809,7 @@ fn source_usage(
                     }
                 }
             }
-            out.push(WackFeatureDay { date: format_day(day), tokens, estimated, by_feature });
+            out.push(WackFeatureDay { date: format_day(day), tokens, estimated, cost_usd: daily_cost.get(&day).copied(), by_feature });
         }
         out
     } else {
@@ -820,40 +827,197 @@ fn source_usage(
     ))
 }
 
-fn build_range(
+/// The library WackChatter points at, when it can be read.
+pub(super) fn readable_library(home: &Path) -> Result<PathBuf, String> {
+    let Some(root) = current_library_path(home) else {
+        return Err("No WackChatter library found.".into());
+    };
+    if !root.join("chats.db").exists() {
+        return Err("This WackChatter library is unavailable. Reconnect its drive or start WackChatter with this library.".into());
+    }
+    Ok(root)
+}
+
+/// Today, and the first day of `range` (`None` for all time), in UTC.
+pub(super) fn window(range: Range, now: i64) -> (String, Option<String>) {
+    let today = utc_date(now);
+    let start = (range != Range::All).then(|| date_days_ago(&today, range.days() - 1));
+    (today, start)
+}
+
+/// Who a message is by: a group's speaker, or the chat's character.
+pub(super) fn speaker_sql(db: &Connection) -> &'static str {
+    if has(db, "messages", "character_id") {
+        "COALESCE(m.character_id,c.character_id)"
+    } else {
+        "c.character_id"
+    }
+}
+
+pub(super) fn kind_sql(db: &Connection) -> &'static str {
+    if has(db, "chats", "kind") { "c.kind" } else { "'direct'" }
+}
+
+/// When the swipe a message shows was sent, in epoch ms.
+pub(super) const SENT_MS: &str = "CAST(strftime('%s',COALESCE(\
+    NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].send_date'),''), \
+    NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].gen_finished'),''))) AS INTEGER)*1000";
+
+/// When messages were sent: the local clock and weekdays of `hour_buckets`
+/// (messages by UTC hour), and the record of `daily` (the range's days) and
+/// `all_daily` (every day), both UTC.
+pub(super) fn when_played(
+    range: Range,
+    today: &str,
+    tz: &TimeZone,
+    hour_buckets: HashMap<i64, i64>,
+    daily: &BTreeMap<String, i64>,
+    all_daily: &BTreeMap<String, i64>,
+) -> WackWhen {
+    // Local wall-clock histogram from UTC hour buckets.
+    let mut hours = [0i64; 24];
+    let mut weekdays = [0i64; 7];
+    let mut dated_messages = 0i64;
+    for (h, n) in hour_buckets {
+        if let Ok(t) = Timestamp::from_millisecond(h * 3_600_000) {
+            let z = t.to_zoned(tz.clone());
+            hours[z.hour().rem_euclid(24) as usize] += n;
+            weekdays[z.weekday().to_monday_zero_offset() as usize] += n;
+            dated_messages += n;
+        }
+    }
+    let (current_streak, longest_streak) = streaks(all_daily, today);
+    let active_days = daily.len() as i64;
+    let range_days = match range {
+        Range::All => all_daily
+            .keys()
+            .next()
+            .and_then(|first| days_between(first, today))
+            .map(|n| n + 1)
+            .unwrap_or(0),
+        _ => range.days(),
+    };
+    let busiest_day = daily
+        .iter()
+        .fold(None::<(String, i64)>, |best, (day, n)| match best {
+            Some((d, v)) if v >= *n => Some((d, v)),
+            _ => Some((day.clone(), *n)),
+        });
+    let peak_hour = if dated_messages > 0 {
+        hours
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| a.cmp(b).then_with(|| j.cmp(i)))
+            .map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    let best_weekday = if dated_messages > 0 {
+        weekdays
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| a.cmp(b).then_with(|| j.cmp(i)))
+            .map(|(i, _)| i as u8)
+    } else {
+        None
+    };
+    let night = (0..6).chain(22..24).map(|h| hours[h]).sum::<i64>();
+    let night_share = if dated_messages > 0 { night as f64 / dated_messages as f64 } else { 0.0 };
+    WackWhen {
+        hours,
+        weekdays,
+        peak_hour,
+        best_weekday,
+        night_share,
+        current_streak,
+        longest_streak,
+        active_days,
+        range_days,
+        busiest_day,
+        dated_messages,
+    }
+}
+
+/// The models behind every reply swipe in range, or behind one character's,
+/// most swipes first, and how many of that character's swipes reasoned first.
+pub(super) fn model_rows(
+    store: &Store,
+    db: &Connection,
+    character: Option<&str>,
+    start_ms: Option<i64>,
+    now: i64,
+) -> Result<(Vec<WackModelRow>, i64), String> {
+    let aliases = store.get_model_aliases().map_err(|e| e.to_string())?;
+    let swipe_ts = "COALESCE(NULLIF(json_extract(s.value,'$.gen_finished'),''), NULLIF(json_extract(s.value,'$.send_date'),''))";
+    let swipe_ms = format!("CAST(strftime('%s',{swipe_ts}) AS INTEGER)*1000");
+    let swipe_pred = "((?1 IS NULL AND (ts_ms IS NULL OR ts_ms <= ?2)) OR (?1 IS NOT NULL AND ts_ms IS NOT NULL AND ts_ms >= ?1 AND ts_ms <= ?2))";
+    let speaker = speaker_sql(db);
+    // Reasoning can be long, so it is read for one character only.
+    let reasoned = "CASE WHEN ?3 IS NOT NULL THEN COALESCE(json_extract(s.value,'$.extra.reasoning'),'')<>'' ELSE 0 END";
+    let mut reasoning_swipes = 0i64;
+    let mut model_acc: BTreeMap<String, ModelAcc> = BTreeMap::new();
+    {
+        let sql = format!(
+            "WITH swipe AS (SELECT {swipe_ms} AS ts_ms, json_extract(s.value,'$.extra.model') AS raw_model, \
+             s.key AS idx, m.swipe_id, COALESCE(json_extract(s.value,'$.extra.token_count'),0) AS tokens, \
+             (julianday(json_extract(s.value,'$.gen_finished'))-julianday(json_extract(s.value,'$.gen_started')))*86400000.0 AS elapsed, {reasoned} AS reasoned \
+             FROM messages m JOIN chats c ON c.id=m.chat_id, json_each(m.swipe_info) s \
+             WHERE m.is_user=0 AND m.is_system=0 AND m.position>0 AND (?3 IS NULL OR {speaker}=?3)) \
+             SELECT ts_ms, raw_model, idx, swipe_id, tokens, elapsed, reasoned FROM swipe WHERE {swipe_pred}"
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![start_ms, now, character]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let ts: Option<i64> = row.get(0).map_err(|e| e.to_string())?;
+            let raw: Option<String> = row.get(1).map_err(|e| e.to_string())?;
+            let idx: i64 = row.get(2).map_err(|e| e.to_string())?;
+            let swipe_id: i64 = row.get(3).map_err(|e| e.to_string())?;
+            let tokens: i64 = row.get(4).map_err(|e| e.to_string())?;
+            let elapsed: Option<f64> = row.get(5).map_err(|e| e.to_string())?;
+            reasoning_swipes += row.get::<_, i64>(6).map_err(|e| e.to_string())?;
+            let model = display_model(raw.as_deref().unwrap_or(""), ts.unwrap_or(0), &aliases);
+            let acc = model_acc.entry(model).or_default();
+            acc.swipes += 1;
+            if idx == swipe_id {
+                acc.kept += 1;
+            }
+            if let Some(ms) = elapsed.filter(|ms| ms.is_finite() && *ms > 0.0) {
+                acc.timed_swipes += 1;
+                acc.total_ms += ms;
+                acc.timed_tokens += tokens;
+            }
+        }
+    }
+    let mut models: Vec<WackModelRow> = model_acc
+        .into_iter()
+        .map(|(model, a)| WackModelRow {
+            model,
+            swipes: a.swipes,
+            kept: a.kept,
+            timed_swipes: a.timed_swipes,
+            total_ms: a.total_ms,
+            timed_tokens: a.timed_tokens,
+        })
+        .collect();
+    models.sort_by(|a, b| b.swipes.cmp(&a.swipes).then_with(|| a.model.cmp(&b.model)));
+    Ok((models, reasoning_swipes))
+}
+
+pub(super) fn range_at(
     store: &Store,
     home: &Path,
     range: Range,
     now: i64,
     tz: &TimeZone,
 ) -> Result<WackChatterRange, String> {
-    let Some(root) = current_library_path(home) else {
-        return Err("No WackChatter library found.".into());
-    };
+    let root = readable_library(home)?;
     let library_id = library_key(&root);
-    if !root.join("chats.db").exists() {
-        return Err("This WackChatter library is unavailable. Reconnect its drive or start WackChatter with this library.".into());
-    }
-    let today = utc_date(now);
-    let start_date = match range {
-        Range::All => None,
-        Range::D7 => Some(date_days_ago(&today, 6)),
-        Range::D30 => Some(date_days_ago(&today, 29)),
-        Range::D90 => Some(date_days_ago(&today, 89)),
-        Range::Y1 => Some(date_days_ago(&today, 364)),
-    };
+    let (today, start_date) = window(range, now);
     let start_ms = start_date.as_deref().map(midnight_ms);
 
     let db = open_readonly(&root.join("chats.db")).map_err(|e| format!("WackChatter library: {e}"))?;
     db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-    let kind = if has(&db, "chats", "kind") { "c.kind" } else { "'direct'" };
-    let speaker = if has(&db, "messages", "character_id") {
-        "COALESCE(m.character_id,c.character_id)"
-    } else {
-        "c.character_id"
-    };
-    let sent_expr = "COALESCE(NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].send_date'),''), NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].gen_finished'),''))";
-    let sent_ms = format!("CAST(strftime('%s',{sent_expr}) AS INTEGER)*1000");
+    let (kind, speaker) = (kind_sql(&db), speaker_sql(&db));
 
     // One single scan of `messages JOIN chats` extracts `sent_ms` once per
     // message and fills range totals, daily/character counts, local hours,
@@ -882,7 +1046,7 @@ fn build_range(
 
     {
         let sql = format!(
-            "SELECT m.chat_id, m.position, m.is_user, c.character_id, {kind}, {speaker}, {sent_ms} \
+            "SELECT m.chat_id, m.position, m.is_user, c.character_id, {kind}, {speaker}, {SENT_MS} \
              FROM messages m JOIN chats c ON c.id=m.chat_id \
              WHERE m.is_system=0 AND (m.is_user=1 OR (m.is_user=0 AND m.position>0))"
         );
@@ -973,19 +1137,6 @@ fn build_range(
     let all_daily: BTreeMap<String, i64> =
         all_daily_int.into_iter().map(|(d, n)| (format_day(d), n)).collect();
 
-    // Local wall-clock histogram from UTC hour buckets.
-    let mut hours = [0i64; 24];
-    let mut weekdays = [0i64; 7];
-    let mut dated_messages = 0i64;
-    for (h, n) in hour_buckets {
-        if let Ok(t) = Timestamp::from_millisecond(h * 3_600_000) {
-            let z = t.to_zoned(tz.clone());
-            hours[z.hour().rem_euclid(24) as usize] += n;
-            weekdays[z.weekday().to_monday_zero_offset() as usize] += n;
-            dated_messages += n;
-        }
-    }
-
     let mut cast: Vec<WackCastActivity> = replies_by_char
         .into_iter()
         .filter(|(_, n)| *n > 0)
@@ -998,110 +1149,13 @@ fn build_range(
         .collect();
     cast.sort_by(|a, b| b.replies.cmp(&a.replies).then_with(|| a.character_id.cmp(&b.character_id)));
 
-    // Model rows from every assistant swipe in range.
-    let aliases = store.get_model_aliases().map_err(|e| e.to_string())?;
-    let swipe_ts = "COALESCE(NULLIF(json_extract(s.value,'$.gen_finished'),''), NULLIF(json_extract(s.value,'$.send_date'),''))";
-    let swipe_ms = format!("CAST(strftime('%s',{swipe_ts}) AS INTEGER)*1000");
-    let swipe_pred = "((?1 IS NULL AND (ts_ms IS NULL OR ts_ms <= ?2)) OR (?1 IS NOT NULL AND ts_ms IS NOT NULL AND ts_ms >= ?1 AND ts_ms <= ?2))";
-    let mut model_acc: BTreeMap<String, ModelAcc> = BTreeMap::new();
-    {
-        let sql = format!(
-            "WITH swipe AS (SELECT {swipe_ms} AS ts_ms, json_extract(s.value,'$.extra.model') AS raw_model, \
-             s.key AS idx, m.swipe_id, COALESCE(json_extract(s.value,'$.extra.token_count'),0) AS tokens, \
-             (julianday(json_extract(s.value,'$.gen_finished'))-julianday(json_extract(s.value,'$.gen_started')))*86400000.0 AS elapsed \
-             FROM messages m, json_each(m.swipe_info) s \
-             WHERE m.is_user=0 AND m.is_system=0 AND m.position>0) \
-             SELECT ts_ms, raw_model, idx, swipe_id, tokens, elapsed FROM swipe WHERE {swipe_pred}"
-        );
-        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![start_ms, now]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let ts: Option<i64> = row.get(0).map_err(|e| e.to_string())?;
-            let raw: Option<String> = row.get(1).map_err(|e| e.to_string())?;
-            let idx: i64 = row.get(2).map_err(|e| e.to_string())?;
-            let swipe_id: i64 = row.get(3).map_err(|e| e.to_string())?;
-            let tokens: i64 = row.get(4).map_err(|e| e.to_string())?;
-            let elapsed: Option<f64> = row.get(5).map_err(|e| e.to_string())?;
-            let model = display_model(raw.as_deref().unwrap_or(""), ts.unwrap_or(0), &aliases);
-            let acc = model_acc.entry(model).or_default();
-            acc.swipes += 1;
-            if idx == swipe_id {
-                acc.kept += 1;
-            }
-            if let Some(ms) = elapsed.filter(|ms| ms.is_finite() && *ms > 0.0) {
-                acc.timed_swipes += 1;
-                acc.total_ms += ms;
-                acc.timed_tokens += tokens;
-            }
-        }
-    }
-    let mut models: Vec<WackModelRow> = model_acc
-        .into_iter()
-        .map(|(model, a)| WackModelRow {
-            model,
-            swipes: a.swipes,
-            kept: a.kept,
-            timed_swipes: a.timed_swipes,
-            total_ms: a.total_ms,
-            timed_tokens: a.timed_tokens,
-        })
-        .collect();
-    models.sort_by(|a, b| b.swipes.cmp(&a.swipes).then_with(|| a.model.cmp(&b.model)));
+    let (models, _) = model_rows(store, &db, None, start_ms, now)?;
     let swipes: i64 = models.iter().map(|m| m.swipes).sum();
-    let (current_streak, longest_streak) = streaks(&all_daily, &today);
-    let active_days = daily.len() as i64;
-    let range_days = match range {
-        Range::All => all_daily
-            .keys()
-            .next()
-            .and_then(|first| days_between(first, &today))
-            .map(|n| n + 1)
-            .unwrap_or(0),
-        _ => range.days(),
-    };
-    let busiest_day = daily
-        .iter()
-        .fold(None::<(String, i64)>, |best, (day, n)| match best {
-            Some((d, v)) if v >= *n => Some((d, v)),
-            _ => Some((day.clone(), *n)),
-        });
-    let peak_hour = if dated_messages > 0 {
-        hours
-            .iter()
-            .enumerate()
-            .max_by(|(i, a), (j, b)| a.cmp(b).then_with(|| j.cmp(i)))
-            .map(|(i, _)| i as u8)
-    } else {
-        None
-    };
-    let best_weekday = if dated_messages > 0 {
-        weekdays
-            .iter()
-            .enumerate()
-            .max_by(|(i, a), (j, b)| a.cmp(b).then_with(|| j.cmp(i)))
-            .map(|(i, _)| i as u8)
-    } else {
-        None
-    };
-    let night = (0..6).chain(22..24).map(|h| hours[h]).sum::<i64>();
-    let night_share = if dated_messages > 0 { night as f64 / dated_messages as f64 } else { 0.0 };
-    let when = WackWhen {
-        hours,
-        weekdays,
-        peak_hour,
-        best_weekday,
-        night_share,
-        current_streak,
-        longest_streak,
-        active_days,
-        range_days,
-        busiest_day,
-        dated_messages,
-    };
+    let when = when_played(range, &today, tz, hour_buckets, &daily, &all_daily);
     let buckets = build_buckets(range, start_date.as_deref(), &today, &daily, &char_daily);
 
     let (tokens, estimated_tokens, generations, cost_usd, features, days, outcomes, has_usage) =
-        source_usage(store, &library_id, start_ms, now)?;
+        source_usage(store, &library_id, None, start_ms, now)?;
 
     Ok(WackChatterRange {
         range,
@@ -1130,7 +1184,7 @@ fn build_range(
 
 /// Build the selected range for the current WackChatter library.
 pub fn wackchatter_range(store: &Store, home: &Path, range: Range) -> Result<WackChatterRange, String> {
-    build_range(store, home, range, aggregate::now_ms(), &TimeZone::system())
+    range_at(store, home, range, aggregate::now_ms(), &TimeZone::system())
 }
 
 #[cfg(test)]
@@ -1140,7 +1194,6 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::path::PathBuf;
 
     fn home(tag: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1275,7 +1328,7 @@ mod tests {
         assert_eq!(l.habits.swipes, 2);
         assert_eq!(l.habits.rerolls, 1);
         let now = "2026-12-18T12:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
-        let r = build_range(&Store::open(&h.join("u.db")).unwrap(), &h, Range::D7, now, &TimeZone::UTC).unwrap();
+        let r = range_at(&Store::open(&h.join("u.db")).unwrap(), &h, Range::D7, now, &TimeZone::UTC).unwrap();
         assert_eq!(r.messages, 2);
         assert_eq!(r.replies, 1);
         assert_eq!(r.swipes, 2);
@@ -1382,7 +1435,7 @@ mod tests {
             )
             .unwrap();
         store.hide_models(&["hidden-model".into()]).unwrap();
-        let r = build_range(&store, &h, Range::D30, now, &TimeZone::UTC).unwrap();
+        let r = range_at(&store, &h, Range::D30, now, &TimeZone::UTC).unwrap();
         assert_eq!(r.tokens, 1_100);
         assert_eq!(r.estimated_tokens, 200);
         assert_eq!(r.generations, 2);
@@ -1411,7 +1464,7 @@ mod tests {
         add_message(&db, "g", "r", 2, false, Some("B.png"), "2026-12-18T10:03:00Z", &["hey"], 10, "m", 1);
         let now = "2026-12-18T12:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
         let store = Store::open(&h.join("u.db")).unwrap();
-        let r = build_range(&store, &h, Range::D7, now, &TimeZone::UTC).unwrap();
+        let r = range_at(&store, &h, Range::D7, now, &TimeZone::UTC).unwrap();
         assert_eq!(r.messages, 4);
         assert_eq!(r.chats, 2);
         assert_eq!(r.groups, 1);

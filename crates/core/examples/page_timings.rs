@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use tt_core::aggregate as agg;
 use tt_core::pages::activity::activity_page;
+use tt_core::pages::character_card::character_card;
 use tt_core::pages::compare::{compare_page, Spend};
 use tt_core::pages::families::families_page;
 use tt_core::pages::family_card::family_card;
@@ -77,6 +78,11 @@ fn main() {
     time("wackchatter_library", || wackchatter_library(&home).map(|_| ()));
     for range in [Range::D7, Range::D30, Range::D90, Range::All] {
         time(&format!("wackchatter_range {}", range.label()), || wackchatter_range(&store, &home, range).map(|_| ()));
+    }
+    if let Some(c) = wackchatter_library(&home).ok().and_then(|l| l.top_character) {
+        for range in [Range::D7, Range::All] {
+            time(&format!("character_card top {}", range.label()), || character_card(&store, &home, &c, range).map(|_| ()));
+        }
     }
     if let Ok(catalog) = agg::measured_model_catalog(&store) {
         if catalog.len() >= 2 {

@@ -302,7 +302,7 @@ fn name_in_card(bytes: &[u8]) -> Option<String> {
         .and_then(Value::as_str)
         .map(String::from)
 }
-fn persona_name(root: &Path, id: Option<&str>) -> String {
+pub(crate) fn persona_name(root: &Path, id: Option<&str>) -> String {
     let Some(id) = id else {
         return "Unknown persona (legacy)".into();
     };

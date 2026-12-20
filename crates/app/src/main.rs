@@ -149,6 +149,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Page(Page::Compare) => pages::compare::view(s, cx),
         Place::Page(Page::WackCode) => pages::wackcode::view(s, cx),
         Place::Page(Page::WackChatter) => pages::wackchatter::view(s, cx),
+        Place::Character { .. } => pages::character_card::view(s, cx),
         Place::Page(Page::Settings) => pages::settings::view(s, cx),
     };
     // Settings fills the window and scrolls its own lists.
@@ -174,7 +175,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Escape goes back where a card was opened from, wherever focus is; on a
     // list it closes the swatches, then clears the search.
     let scroller = scroller.on_escape(|s: &mut State, tx: &mut rune::Tx| match s.place() {
-        Place::Model { .. } | Place::Project { .. } | Place::Family { .. } => {
+        Place::Model { .. } | Place::Project { .. } | Place::Family { .. } | Place::Character { .. } => {
             s.back(tx);
         }
         Place::Page(Page::Compare) if s.compare.choosing.is_some() => {
@@ -567,6 +568,30 @@ const SCENES: &[Scene] = &[
         if let Some((lib, page)) = fixture::live_wackchatter(Range::All) {
             s.wackchatter.library = Some(Arc::new(lib));
             s.wackchatter.range_snap = Some(Arc::new(page));
+            live_portraits(s);
+        }
+    }),
+    ("character", |s| character_scene(s, Range::All, |_| {})),
+    ("character-30d", |s| character_scene(s, Range::D30, |_| {})),
+    ("character-layers", |s| {
+        character_scene(s, Range::All, |ui| {
+            ui.running_total = true;
+            ui.rolling = true;
+            ui.hover = Some(20);
+        })
+    }),
+    ("live-character", |s| {
+        synced(s);
+        s.page = Page::WackChatter;
+        s.wackchatter.range = Range::All;
+        if let Some((lib, page)) = fixture::live_wackchatter(Range::All)
+            && let Some(id) = std::env::var("TT_CHARACTER").ok().or_else(|| lib.top_character.clone())
+        {
+            s.wackchatter.library = Some(Arc::new(lib));
+            s.wackchatter.range_snap = Some(Arc::new(page));
+            live_portraits(s);
+            s.open_character(id.clone());
+            s.wackchatter.snap = fixture::live_character(&id, Range::All).map(Arc::new);
         }
     }),
     ("compare", |s| {
@@ -660,6 +685,30 @@ fn wackchatter_scene(s: &mut State) {
     s.wackchatter.library = Some(Arc::new(lib));
     s.wackchatter.range_snap = Some(Arc::new(page));
     s.wackchatter.library_stamp = 1;
+}
+
+/// The fixture's second character's card, opened from the page.
+fn character_scene(s: &mut State, range: Range, tweak: fn(&mut state::CharacterUi)) {
+    wackchatter_scene(s);
+    s.wackchatter.range = range;
+    let card = fixture::character_card_for(1, range);
+    s.open_character(card.character.clone());
+    if let Some(ui) = s.wackchatter.card.as_mut() {
+        tweak(ui);
+    }
+    s.wackchatter.snap = Some(Arc::new(card));
+}
+
+/// The portraits of the library on this machine.
+fn live_portraits(s: &mut State) {
+    let Some(lib) = s.wackchatter.library.clone() else { return };
+    let Some(root) = tt_core::wackchatter::current_library_path(&service::home()) else { return };
+    for ch in &lib.characters {
+        if let Ok((w, h, rgba)) = tt_core::wackchatter::portrait_rgba(&root, &ch.id, 464, 696) {
+            let key = (lib.id.clone(), ch.id.clone(), ch.portrait_version);
+            s.wackchatter.portraits.insert(key, rune::Pixels::from_rgba(w, h, rgba));
+        }
+    }
 }
 
 type SettingsPages = (
@@ -2594,7 +2643,7 @@ mod tests {
         click(&mut rt, "wackchatter/open");
         assert!(matches!(
             rt.state.shared.queued().last(),
-            Some(Command::OpenWackChatter { library }) if library == "fixture-library"
+            Some(Command::OpenWackChatter { library, character: None }) if library == "fixture-library"
         ));
         let seq = rt.state.wackchatter.open_seq;
         *rt.state.shared.open_result.lock().unwrap() = Some((seq, Err("Start WackChatter with this library to open it.".into())));
@@ -2669,7 +2718,7 @@ mod tests {
         assert_eq!(rt.state.wackchatter.link, Some(want));
         assert!(rt.state.history.is_empty(), "a link opens the page fresh");
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("wackchatter").is_some(), "the Stats page is on screen");
+        assert!(rt.find("wackchatter").is_some(), "the Stats page is on screen, saying why it has no card");
 
         // The nav word leaves the link behind when the page is chosen again.
         click(&mut rt, "nav/wackchatter");
@@ -2718,9 +2767,101 @@ mod tests {
             state::open_url(s, "tokentrail://wackchatter?library=fixture-library&character=Oriel.png", tx)
         });
         rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.state.place(), state::Place::Character { ref character, .. } if character == "Oriel.png"));
+        let colors = crate::pages::wackchatter::palette(&rt.state).unwrap().colors();
+        assert!(colors.contains(&rune::Color::srgb(0xe6c46e)), "the linked character tints their card");
+
+        // Back has nowhere else to go but their library.
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
         assert!(rt.find("wackchatter/stats").is_some(), "the matching library shows its stats");
-        let [_, aura, _] = crate::pages::wackchatter::palette(&rt.state).unwrap().colors();
-        assert_eq!(aura, rune::Color::srgb(0xe6c46e), "the linked character tints the page");
+    }
+
+    /// Their card, as the query would land it.
+    fn land_character(rt: &mut Runtime<State>, i: usize, range: Range) {
+        let card = fixture::character_card_for(i, range);
+        rt.update(|s, _| {
+            let id = card.character.clone();
+            assert!(state::land_character(s, (id, range, 1, Ok(card))), "the open card took it in");
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn a_portrait_opens_its_characters_card_and_back_returns_to_the_cast() {
+        let mut rt = wackchatter_runtime();
+        click_in_view(&mut rt, "wackchatter/show-all");
+        settle(&mut rt);
+        click_in_view(&mut rt, "wackchatter/card/Captain Ito.png");
+        assert_eq!(
+            rt.state.place(),
+            state::Place::Character { character: "Captain Ito.png".into(), range: Range::All },
+            "at the page's range"
+        );
+        assert!(rt.find("wackchatter/cast").is_none());
+        land_character(&mut rt, 1, Range::All);
+        for key in ["character/portrait", "character/numbers", "character/daily", "wackchatter/models", "character/personas"] {
+            assert!(rt.find(key).is_some(), "{key} is on the card");
+        }
+
+        // WackChatter opens on them.
+        click(&mut rt, "wackchatter/open");
+        assert!(matches!(
+            rt.state.shared.queued().last(),
+            Some(Command::OpenWackChatter { character: Some(id), .. }) if id == "Captain Ito.png"
+        ));
+
+        click(&mut rt, "character/back");
+        settle(&mut rt);
+        assert_eq!(rt.state.place(), state::Place::Page(Page::WackChatter));
+        assert!(rt.state.wackchatter.all_cast, "the cast is as it was left");
+
+        // The first of them is the tall card; Escape and the nav word leave too.
+        click_in_view(&mut rt, "wackchatter/top-card/Seraphine Vale.png");
+        assert!(rt.state.wackchatter.card.is_some());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.wackchatter.card.is_none());
+        rt.update(|s, _| s.open_character("Nyx.png".into()));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "nav/wackchatter");
+        assert!(rt.state.wackchatter.card.is_none());
+    }
+
+    #[test]
+    fn a_character_card_keeps_its_hover_until_the_range_moves_and_ignores_old_libraries() {
+        let mut rt = wackchatter_runtime();
+        rt.update(|s, _| s.open_character("Captain Ito.png".into()));
+        land_character(&mut rt, 1, Range::All);
+        rt.update(|s, _| s.wackchatter.card.as_mut().unwrap().hover = Some(5));
+
+        let card = fixture::character_card_for(1, Range::All);
+        let land = |s: &mut State, stamp, card: &tt_core::pages::character_card::CharacterCard| {
+            state::land_character(s, (card.character.clone(), card.range, stamp, Ok(card.clone())))
+        };
+        assert!(!land(&mut rt.state, 1, &card), "an identical card changes nothing");
+        let more = tt_core::pages::character_card::CharacterCard { replies: card.replies + 1, ..card };
+        assert!(!land(&mut rt.state, 9, &more), "nor does one from a library no longer on screen");
+        assert!(land(&mut rt.state, 1, &more));
+        assert_eq!(rt.state.wackchatter.card.as_ref().unwrap().hover, Some(5));
+
+        // A range picked on the card is the page's too.
+        click(&mut rt, "character/range/30d");
+        assert_eq!(rt.state.wackchatter.range, Range::D30);
+        assert!(rt.find("character/numbers").is_some(), "the old figures stay up meanwhile");
+        rt.update(|s, _| s.wackchatter.card.as_mut().unwrap().hover = Some(5));
+        land_character(&mut rt, 1, Range::D30);
+        assert_eq!(rt.state.wackchatter.card_page().unwrap().range, Range::D30);
+    }
+
+    #[test]
+    fn a_character_the_library_has_never_met_says_so() {
+        let mut rt = wackchatter_runtime();
+        rt.update(|s, _| s.open_character("Stranger.png".into()));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("character/message").is_some());
+        click(&mut rt, "character/back");
+        assert!(rt.find("wackchatter/stats").is_some());
     }
 
     // ── the moving colour ───────────────────────────────────────────────

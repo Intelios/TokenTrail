@@ -22,6 +22,7 @@ use tt_core::pages::sources::{sources_page, Harness, Kept, Place, SourcesPage, T
 use tt_core::pages::project_card::{self, project_card, CardModel, CardSession, ProjectCard};
 use tt_core::pages::projects::{projects_page, ProjectDay, ProjectRow, ProjectsPage};
 use tt_core::pages::trends::{trends_page, History, TrendsPage};
+use tt_core::pages::character_card::{character_card, CardPersona, CharacterCard};
 use tt_core::pages::wackchatter::{
     BucketUnit, WackBucket, WackBuckets, WackCastActivity, WackCharacter, WackChatterLibrary,
     WackChatterRange, WackFeature, WackFeatureDay, WackHabits, WackLibraryState, WackModelRow,
@@ -1608,13 +1609,13 @@ pub fn wackchatter() -> (WackChatterLibrary, WackChatterRange) {
     for d in 0..days_n {
         let date = fixture_date(days_n - 1 - d);
         if (140..=146).contains(&d) {
-            days.push(WackFeatureDay { date, tokens: 0, estimated: 0, by_feature: vec![0; features.len()] });
+            days.push(WackFeatureDay { date, tokens: 0, estimated: 0, cost_usd: None, by_feature: vec![0; features.len()] });
             continue;
         }
         if rng.next() < if d % 7 == 0 || d % 7 == 6 { 0.12 } else { 0.16 } {
             quiet_runs += 1;
             if quiet_runs < 2 {
-                days.push(WackFeatureDay { date, tokens: 0, estimated: 0, by_feature: vec![0; features.len()] });
+                days.push(WackFeatureDay { date, tokens: 0, estimated: 0, cost_usd: None, by_feature: vec![0; features.len()] });
                 continue;
             }
         }
@@ -1641,6 +1642,7 @@ pub fn wackchatter() -> (WackChatterLibrary, WackChatterRange) {
             date,
             tokens: day_total,
             estimated: if d < 95 { day_total / 25 } else { day_total / 200 },
+            cost_usd: Some(day_total as f64 / 1_000_000.0 * 0.94),
             by_feature: by,
         });
     }
@@ -1757,6 +1759,65 @@ pub fn wackchatter() -> (WackChatterLibrary, WackChatterRange) {
         when,
     };
     (lib, page)
+}
+
+/// A card for the fixture library's `i`th character: the page's figures, cut
+/// down to one of them.
+pub fn character_card_for(i: usize, range: Range) -> CharacterCard {
+    let (lib, page) = wackchatter();
+    let mut rng = Lcg(77 + i as u64);
+    let who = &page.cast[i];
+    let len = match range {
+        Range::All => 160,
+        r => r.days() as usize,
+    };
+    let days: Vec<CardDay> = (0..len)
+        .map(|d| {
+            let idle = (60..75).contains(&d) || rng.next() < 0.25;
+            let calls = if idle { 0 } else { (4.0 + rng.next() * rng.next() * 70.0) as i64 };
+            let tokens = calls * 31_000;
+            CardDay { date: fixture_date(len - 1 - d), tokens, calls, cost_usd: (calls > 0).then_some(tokens as f64 / 1e6 * 0.94) }
+        })
+        .collect();
+    let replies: i64 = days.iter().map(|d| d.calls).sum();
+    let part = |n: i64| n * replies / page.replies;
+    let features: Vec<WackFeature> = page
+        .features
+        .iter()
+        .take(4)
+        .map(|f| WackFeature { name: f.name.clone(), tokens: part(f.tokens), estimated: 0, calls: part(f.calls) })
+        .collect();
+    let tokens = features.iter().map(|f| f.tokens).sum();
+    CharacterCard {
+        character: who.character_id.clone(),
+        range,
+        rank: Some(i + 1),
+        cast: page.cast.len(),
+        share: 0.083,
+        replies,
+        user_messages: replies - 14,
+        chats: who.chats,
+        groups: 2,
+        longest_chat: 412,
+        tokens,
+        estimated_tokens: 0,
+        cost_usd: Some(tokens as f64 / 1e6 * 0.94),
+        peak: days.iter().enumerate().max_by_key(|(_, d)| d.calls).map(|(i, _)| i),
+        days,
+        last_ts: Some(1_797_430_000_000),
+        when: page.when,
+        habits: WackHabits { user_messages: replies - 14, replies, rerolled_replies: replies / 5, rerolls: replies / 3, swipes: replies * 4 / 3, reasoning_swipes: replies / 2, ..lib.habits },
+        models: page.models,
+        personas: [("Wren Calloway", 0.7), ("Wren Calloway · winter coat", 0.22), ("No persona", 0.08)]
+            .map(|(name, part)| CardPersona { name: name.into(), messages: (replies as f64 * part) as i64 })
+            .into(),
+        features,
+    }
+}
+
+/// The current library's card for a character, for `live-character`.
+pub fn live_character(character: &str, range: Range) -> Option<CharacterCard> {
+    character_card(&live_store()?, &dirs::home_dir()?, character, range).ok()
 }
 
 // ── settings ────────────────────────────────────────────────────────────

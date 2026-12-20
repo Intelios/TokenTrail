@@ -2,6 +2,7 @@
 //! (`PartialEq`), so the UI can swap it in only when something really changed.
 
 pub mod activity;
+pub mod character_card;
 pub mod compare;
 pub mod families;
 pub mod family;
@@ -102,6 +103,7 @@ pub struct CardDay {
     /// `YYYY-MM-DD`, UTC.
     pub date: String,
     pub tokens: i64,
+    /// Model calls; on a character's card, their replies.
     pub calls: i64,
     pub cost_usd: Option<f64>,
 }

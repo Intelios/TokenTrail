@@ -1,5 +1,5 @@
-//! A card's daily tokens (a model's or a project's): TT1's columns in its
-//! colour (`widgets/columns.rs`), with two layers off by default: the running
+//! A card's days (a model's or a project's tokens, a character's replies):
+//! TT1's columns in its colour (`widgets/columns.rs`), with two layers off by default: the running
 //! total (on its own right axis, with milestone marks) and the 7-day average.
 
 use rune::{Align, Color, El, LineCap, Path, Shape, canvas, col, el, row, text};
@@ -18,9 +18,72 @@ pub struct Layers {
     pub rolling: bool,
 }
 
+/// What a chart's columns count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Tokens,
+    Replies,
+}
+
+impl Unit {
+    fn of(self, d: &CardDay) -> i64 {
+        match self {
+            Unit::Tokens => d.tokens,
+            Unit::Replies => d.calls,
+        }
+    }
+
+    fn short(self, n: i64) -> String {
+        match self {
+            Unit::Tokens => format::tokens(n),
+            Unit::Replies => format::grouped(n),
+        }
+    }
+
+    fn exact(self, n: i64) -> String {
+        match self {
+            Unit::Tokens => format!("{} tokens", format::tokens_exact(n)),
+            Unit::Replies => format!("{} {}", format::grouped(n), if n == 1 { "reply" } else { "replies" }),
+        }
+    }
+
+    fn none(self) -> &'static str {
+        match self {
+            Unit::Tokens => "no usage",
+            Unit::Replies => "no replies",
+        }
+    }
+
+    /// The totals worth marking as the running total passes them.
+    fn tiers(self) -> &'static [(f64, &'static str)] {
+        match self {
+            Unit::Tokens => &[
+                (1e8, "100m"),
+                (5e8, "500m"),
+                (1e9, "1b"),
+                (2e9, "2b"),
+                (5e9, "5b"),
+                (1e10, "10b"),
+                (2e10, "20b"),
+                (5e10, "50b"),
+            ],
+            Unit::Replies => &[
+                (100.0, "100"),
+                (500.0, "500"),
+                (1e3, "1,000"),
+                (2.5e3, "2,500"),
+                (5e3, "5,000"),
+                (1e4, "10,000"),
+                (1e5, "100,000"),
+            ],
+        }
+    }
+}
+
 /// What a card's chart draws.
 pub struct Series<'a> {
     pub days: &'a [CardDay],
+    pub unit: Unit,
     pub columns: Vec<Column>,
     pub peak: Option<usize>,
     pub range: Range,
@@ -40,13 +103,13 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
             .h(H)
             .mt(26.0)
             .center()
-            .child(text("no usage in this range").font(theme::LABEL).color(theme::dim()));
+            .child(text(format!("{} in this range", card.unit.none())).font(theme::LABEL).color(theme::dim()));
     }
     let dates: Vec<String> = days.iter().map(|d| d.date.clone()).collect();
 
     // The layers run over the calendar, idle days counted as the zeros they
     // are, and are read at each column's last day.
-    let pts: Vec<f64> = days.iter().map(|d| d.tokens as f64).collect();
+    let pts: Vec<f64> = days.iter().map(|d| card.unit.of(d) as f64).collect();
     let rolls: Vec<f64> = (0..days.len())
         .map(|i| {
             let a = i.saturating_sub(6);
@@ -125,7 +188,7 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
         && let Some(k) = geo.of_day(p)
     {
         let fx = geo.center(k) / VW;
-        let label = text(format!("peak · {}", format::tokens(days[p].tokens)))
+        let label = text(format!("peak · {}", card.unit.short(card.unit.of(&days[p]))))
             .key("daily/peak")
             .font(theme::MONO_XS)
             .color(Color::WHITE)
@@ -164,19 +227,11 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
 fn milestones(card: &Series, geo: &Geometry, cum: &[f64]) -> Vec<(usize, String)> {
     let Some(last) = geo.cols.len().checked_sub(1) else { return Vec::new() };
     if card.range != Range::All {
-        return vec![(last, format::tokens(cum[geo.last_day(last)] as i64))];
+        return vec![(last, card.unit.short(cum[geo.last_day(last)] as i64))];
     }
-    let tiers: [(f64, &str); 8] = [
-        (1e8, "100m"),
-        (5e8, "500m"),
-        (1e9, "1b"),
-        (2e9, "2b"),
-        (5e9, "5b"),
-        (1e10, "10b"),
-        (2e10, "20b"),
-        (5e10, "50b"),
-    ];
-    let mut marks: Vec<(usize, String)> = tiers
+    let mut marks: Vec<(usize, String)> = card
+        .unit
+        .tiers()
         .iter()
         .filter_map(|(t, l)| {
             let i = cum.iter().position(|v| v >= t)?;
@@ -188,8 +243,8 @@ fn milestones(card: &Series, geo: &Geometry, cum: &[f64]) -> Vec<(usize, String)
     marks
 }
 
-/// A day's box, as TT1 kept it: the date, the day's tokens, a project's
-/// models, what it cost. Nothing else, so it stays clean.
+/// A day's box, as TT1 kept it: the date, what the day came to, a project's
+/// models, a reply's tokens, what it cost. Nothing else, so it stays clean.
 fn tooltip(card: &Series, geo: &Geometry, k: usize) -> El {
     let w: f32 = if card.detail.is_some() { 220.0 } else { 196.0 };
     let tip = columns::tip("daily", w);
@@ -199,27 +254,32 @@ fn tooltip(card: &Series, geo: &Geometry, k: usize) -> El {
             let to = &card.days[first + days - 1].date;
             tip.child(text(format!("{} – {}", format::short_date(from), format::short_date(to))).font(theme::LABEL).color(theme::dim()))
                 .child(text(format!("{days} quiet days")).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0).mb(9.0))
-                .child(text("no usage").font(theme::LABEL).color(theme::soft()))
+                .child(text(card.unit.none()).font(theme::LABEL).color(theme::soft()))
         }
         Column::Day(i) => {
             let d = &card.days[i];
             let tip = tip.child(text(format::day_label(&d.date)).font(theme::LABEL).color(theme::dim()));
-            if d.tokens <= 0 {
-                return columns::place(tip.child(text("no usage").font(theme::SMALL_STAT).color(theme::bright()).mt(5.0)), geo, k, w);
+            let n = card.unit.of(d);
+            if n <= 0 {
+                return columns::place(tip.child(text(card.unit.none()).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0)), geo, k, w);
             }
             let mut lines = col().gap(5.0);
             if let Some(detail) = card.detail {
                 lines = lines.child(detail(i).mb(4.0));
             }
-            lines = lines.child(
+            let line = |label: &str, value: String| {
                 row()
-                    .key("daily/tip/est. cost")
+                    .key(format!("daily/tip/{label}"))
                     .justify_between()
                     .gap(14.0)
-                    .child(text("est. cost").font(theme::LABEL).color(theme::soft()))
-                    .child(text(format::cost(d.cost_usd)).font(theme::MONO_SM).color(theme::text())),
-            );
-            tip.child(text(format!("{} tokens", format::tokens_exact(d.tokens))).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0).mb(9.0))
+                    .child(text(label.to_string()).font(theme::LABEL).color(theme::soft()))
+                    .child(text(value).font(theme::MONO_SM).color(theme::text()))
+            };
+            if card.unit == Unit::Replies {
+                lines = lines.child(line("tokens", format::tokens(d.tokens)));
+            }
+            lines = lines.child(line("est. cost", format::cost(d.cost_usd)));
+            tip.child(text(card.unit.exact(n)).font(theme::SMALL_STAT).color(theme::bright()).mt(5.0).mb(9.0))
                 .child(lines)
         }
     };

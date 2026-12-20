@@ -285,6 +285,7 @@ fn daily(ui: &CardUi, card: &ModelCard, color: Color, text_color: Color) -> El {
         .child(daily_bars::view(
             &Series {
                 days: &card.days,
+                unit: daily_bars::Unit::Tokens,
                 columns: card.columns(),
                 peak: card.peak,
                 range: card.range,
