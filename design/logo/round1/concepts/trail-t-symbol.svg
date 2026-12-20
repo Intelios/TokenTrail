@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Trail T — TokenTrail symbol</title>
+  <g id="symbol" fill="#0b0b0b">
+    <rect x="108" y="44" width="52" height="168" rx="14"/>
+    <rect x="108" y="44" width="124" height="48" rx="14"/>
+    <circle cx="76" cy="68" r="19"/>
+    <circle cx="32" cy="68" r="12"/>
+  </g>
+</svg>
