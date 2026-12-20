@@ -63,6 +63,8 @@ Download TokenTrail from the [Releases](../../releases) page. Not every release 
 - **macOS** (Apple Silicon, macOS 13 or later): open the `.dmg` and drag TokenTrail to Applications. The app isn't notarized, so macOS may block the first launch: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 - **Windows** (64-bit): run the `-setup.exe`. It installs for your user and opens TokenTrail. If SmartScreen appears, choose **More info › Run anyway**.
 
+**Windows support in TokenTrail 2 is experimental.** It may work correctly, but it has not yet undergone thorough testing on Windows. For a proven Windows experience, use `tokentrail-1-legacy` or an earlier release.
+
 TokenTrail then syncs in the background every 30 seconds while it is open.
 
 ### Coming from TokenTrail 1
