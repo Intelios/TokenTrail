@@ -93,9 +93,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         format!("{} visible models · pick two to build a matchup", page.catalog.len())
     };
     let (_, window_h) = cx.window_size();
-    // The board starts at a height that fits 820 pt; extra window height goes
+    // The board starts at a height that fits 800 pt; extra window height goes
     // into the race and detail panel instead of collecting under the page.
-    let chart_h = (window_h - 632.0).clamp(188.0, 560.0);
+    let chart_h = (window_h - 611.0).clamp(188.0, 560.0);
     let mut body = col().key("compare").w_full();
     body = body.child(rise(head(s, &sub), 0));
     if let Some(e) = &c.error {

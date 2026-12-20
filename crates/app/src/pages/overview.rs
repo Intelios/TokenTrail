@@ -13,9 +13,9 @@ use crate::widgets::{bars, daily_stack, ring, work_grid};
 
 /// Everything on the overview besides the chart's plot, in points: the header
 /// and hero above it, the margin and date axis around it, the legend under it
-/// and the three lower sections. An 820 pt window fits whole with the chart at
+/// and the three lower sections. An 800 pt window fits whole with the chart at
 /// its smallest height; extra window height grows the daily columns, as TT1's did.
-const OUTSIDE_CHART: f32 = 542.0;
+const OUTSIDE_CHART: f32 = 521.0;
 const MIN_CHART: f32 = 278.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {

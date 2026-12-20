@@ -12,6 +12,20 @@ use crate::service::Status;
 use crate::state::{Page, State};
 use crate::theme::{self, GUTTER};
 
+/// The header's height. Everything in it, the macOS traffic lights included,
+/// is centred on the line halfway down.
+const HEADER_H: f32 = 48.0;
+/// The height of a header item's text, and the room under it down to the bar.
+const HEADER_TEXT_H: f32 = 20.0;
+const HEADER_TEXT_PB: f32 = (HEADER_H - HEADER_TEXT_H) / 2.0;
+/// The close button's top-left: on the header's line, as far in as it is down.
+pub const TRAFFIC_LIGHTS: (f32, f32) = {
+    let inset = (HEADER_H - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
+    (inset, inset)
+};
+/// From the last traffic light to the brand.
+const BRAND_GAP: f32 = 20.0;
+
 /// A figure that counts where it stands (`State::counted`): its settled
 /// value, drawn invisibly, holds the width, and the count is drawn over it
 /// from the same left edge, so nothing beside it moves while it runs.
@@ -69,22 +83,28 @@ fn palette(s: &State) -> Option<Palette> {
 
 fn header(s: &State, cx: &mut Cx<State>) -> El {
     let brand = row()
+        .key("brand")
         .items_center()
         .gap(10.0)
-        .pt(6.0)
-        .pb(16.0)
+        .h(HEADER_TEXT_H)
+        .mb(HEADER_TEXT_PB)
         .child(theme::glow(dot(6.0, theme::bright()), Color::WHITE.alpha(0.7), 10.0))
         .child(text("tokentrail").font(theme::BRAND).color(theme::bright()));
 
     // At the narrowest the words close up and the sync keeps only its dot, so
     // settings stays on screen.
-    let narrow = cx.window_size().0 < 1160.0;
+    let narrow = cx.window_size().0 < NARROW;
+    let pad = header_pad(narrow);
+    // The brand starts past the traffic lights, or on the page's own edge
+    // where there are none: full screen and Windows.
+    let lights = cx.titlebar_inset();
+    let lead = if lights > 0.0 { lights + BRAND_GAP } else { GUTTER };
     let nav = row().gap(if narrow { 2.0 } else { 10.0 }).children(Page::ALL.map(|page| {
         header_nav_word(
             format!("nav/{}", page.label()),
             page.label(),
             s.page == page,
-            theme::NAV,
+            pad,
             move |s: &mut State, tx: &mut Tx| s.go(page, tx),
         )
     }));
@@ -95,22 +115,23 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
         // System Settings says. The nav words keep their own presses.
         .window_drag()
         .w_full()
-        .px(GUTTER)
-        .pt(28.0)
+        .h(HEADER_H)
+        .pl(lead)
+        .pr(GUTTER)
         .items_end()
         .justify_between()
         .child(row().items_end().gap(if narrow { 24.0 } else { 40.0 }).child(brand).child(nav))
         .child(
             row()
                 .items_end()
-                .mr(-8.0)
+                .mr(-pad)
                 .gap(if narrow { 4.0 } else { 14.0 })
-                .child(sync_indicator(s, narrow).pt(6.0).pb(16.0))
+                .child(sync_indicator(s, narrow).h(HEADER_TEXT_H).mb(HEADER_TEXT_PB))
                 .child(header_nav_word(
                     "nav/settings".into(),
                     Page::Settings.label(),
                     s.page == Page::Settings,
-                    theme::NAV,
+                    pad,
                     |s: &mut State, tx: &mut Tx| s.go(Page::Settings, tx),
                 )),
         );
@@ -120,6 +141,14 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
     header
 }
 
+/// Below this width the header closes up.
+const NARROW: f32 = 1200.0;
+
+/// The padding either side of a header word.
+fn header_pad(narrow: bool) -> f32 {
+    if narrow { 5.0 } else { 8.0 }
+}
+
 /// The one lit bar under the active header word. It is positioned over the
 /// active word's laid-out rect and animates its frame, so changing pages
 /// slides the bar from the old word to the new one.
@@ -127,7 +156,7 @@ fn header_nav_bar(s: &State, cx: &Cx<State>) -> Option<El> {
     const BAR_H: f32 = 2.0;
     let header = cx.layout("header")?;
     let word = cx.layout(&format!("nav/{}", s.page.label()))?;
-    let (pad, _) = nav_pad(theme::NAV);
+    let pad = header_pad(cx.window_size().0 < NARROW);
     let w = (word[2] - pad * 2.0).max(0.0);
     let x = word[0] - header[0] + pad;
     let y = word[1] - header[1] + word[3] - BAR_H;
@@ -165,7 +194,7 @@ fn sync_indicator(s: &State, narrow: bool) -> El {
     };
     let mark = theme::glow(dot(5.0, color), color, 8.0);
     if narrow {
-        return row().key("sync").items_center().h(37.0).help(label).child(mark);
+        return row().key("sync").items_center().help(label).child(mark);
     }
     row()
         .key("sync")
@@ -212,22 +241,22 @@ fn header_nav_word(
     key: String,
     label: &str,
     on: bool,
-    font: TextStyle,
+    pad: f32,
     pick: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let (pad, small) = nav_pad(font);
     col()
         .key(key)
         .px(pad)
-        .pt(if small { 4.0 } else { 6.0 })
-        .pb(if small { 10.0 } else { 16.0 })
+        // The strip above the words stays free to drag the window by.
+        .pt(2.0)
+        .pb(HEADER_TEXT_PB)
         .items_center()
         .cursor(Cursor::Pointer)
         .motion(motion::NAV_COLOR)
         .role("tab")
         .label(label.to_string())
         .on_press(pick)
-        .child(nav_text(label, on, font))
+        .child(row().h(HEADER_TEXT_H).items_center().child(nav_text(label, on, theme::NAV)))
 }
 
 /// A nav word with something small after it (a count), over the same bar.

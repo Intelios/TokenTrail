@@ -102,7 +102,11 @@ fn main() {
     // (`shell::header`). Left to AppKit, a double-click on the bar zoomed
     // twice, AppKit's own and Rune's, and the window sprang straight back.
     spec.with_init(move || State::with_prefs(shared, prefs))
-        .chrome(rune::Chrome { drag_regions: true, ..rune::Chrome::DEFAULT })
+        .chrome(rune::Chrome {
+            drag_regions: true,
+            traffic_lights: Some(shell::TRAFFIC_LIGHTS),
+            ..rune::Chrome::DEFAULT
+        })
         .compositor(aurora::Aurora::default())
         .on_open_url(state::open_url)
         .on_window_geometry(|s: &mut State, geometry, _| s.note_window_geometry(geometry))
@@ -1667,7 +1671,7 @@ mod tests {
             rt.frame(1.0 / 60.0);
         };
 
-        let (bar_x, bar_y) = (300.0, 12.0);
+        let (bar_x, bar_y) = (300.0, 8.0);
         click(&mut rt, bar_x, bar_y);
         assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag));
         click(&mut rt, bar_x, bar_y);
@@ -1681,6 +1685,36 @@ mod tests {
 
         click(&mut rt, 620.0, 400.0);
         assert_eq!(rt.take_titlebar_action(), None);
+    }
+
+    /// The brand, the nav and the sync sit on the traffic lights' line, clear
+    /// of them, and nothing in the header runs into its neighbour at any width.
+    #[test]
+    fn the_header_shares_the_traffic_lights_line() {
+        let chrome = rune::Chrome { traffic_lights: Some(shell::TRAFFIC_LIGHTS), ..rune::Chrome::DEFAULT };
+        let line = shell::TRAFFIC_LIGHTS.1 + rune::Chrome::TRAFFIC_LIGHT / 2.0;
+        for width in [940.0, 1199.0, 1200.0, 1240.0] {
+            let mut rt = overview_runtime((width, 820.0));
+            let plain = rect_of(&rt, "brand")[0];
+            assert_eq!(plain, theme::GUTTER, "no lights, so the brand is on the page's edge");
+            rt.set_titlebar_inset(chrome.titlebar_inset());
+            rt.frame(1.0 / 60.0);
+            settle(&mut rt);
+
+            let mid = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            let [brand, sync] = ["brand", "sync"].map(|key| rect_of(&rt, key));
+            assert!((mid(brand) - line).abs() < 0.5 && (mid(sync) - line).abs() < 0.5, "{brand:?} {sync:?}");
+            assert!(brand[0] >= chrome.titlebar_inset() + 12.0, "the brand clears the lights: {brand:?}");
+
+            let words = Page::ALL.map(|page| rect_of(&rt, &format!("nav/{}", page.label())));
+            let settings = rect_of(&rt, "nav/settings");
+            let mut end = brand[0] + brand[2];
+            for r in words.into_iter().chain([sync, settings]) {
+                assert!(r[0] >= end - 0.5, "{r:?} starts before {end} at {width}");
+                end = r[0] + r[2];
+            }
+            assert!(end <= width, "settings stays on screen at {width}: {end}");
+        }
     }
 
     fn activity_runtime() -> Runtime<State> {
