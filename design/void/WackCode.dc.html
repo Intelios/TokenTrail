@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void · wackcode</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+a{color:#9a9a9a}a:hover{color:#fff}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+h2{margin:0;font-size:13px;font-weight:400;color:#8a8a8a}
+h2 .n{margin-left:6px;font-family:'Geist Mono',monospace;color:#b5b5b5}
+.lg{display:inline-flex;align-items:center;gap:7px;background:none;border:0;padding:2px 0;font:400 12px/1 Geist,sans-serif;color:#9a9a9a;cursor:pointer;transition:opacity .2s,color .2s}
+.lg:hover{color:#fff}
+.lg i{width:7px;height:7px;border-radius:50%;flex:none}
+.dc{flex:1 1 0;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;cursor:crosshair}
+.stk{display:flex;flex-direction:column;gap:1px;border-radius:3px 3px 1px 1px;overflow:hidden}
+.stk span{display:block;flex:none}
+.dc:hover .stk{filter:brightness(1.3)}
+.qc{flex:2.4 1 0;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;padding-bottom:4px;box-sizing:border-box;border-radius:8px;background:linear-gradient(180deg,transparent,rgba(255,255,255,.035));font:400 10px/1.2 'Geist Mono',monospace;color:#808080;cursor:crosshair}
+.rb{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 54px 70px;align-items:center;gap:12px;height:31px}
+.rk{display:grid;place-items:center;width:22px;height:22px;border-radius:7px;font:600 11px/1 'Geist Mono',monospace}
+.rb .nm{font-size:13px;color:#ececec;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rb .tr{height:6px;border-radius:3px;background:rgba(255,255,255,.04);overflow:visible}
+.rb .tr span{display:block;height:100%;border-radius:3px}
+.rb .v{text-align:right;font:500 13px/1 'Geist Mono',monospace;color:#fff}
+.rb .s{text-align:right;font:400 11px/1 'Geist Mono',monospace;color:#808080;white-space:nowrap}
+.mr{display:grid;grid-template-columns:8px minmax(0,1fr) 56px 36px;align-items:center;gap:10px;height:26px;font-size:13px;color:#d6d6d6}
+.mr i{width:7px;height:7px;border-radius:50%}
+.mr .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mr b{font:500 12px/1 'Geist Mono',monospace;color:#fff;text-align:right}
+.mr u{text-decoration:none;font:400 11px/1 'Geist Mono',monospace;color:#808080;text-align:right}
+.grid{display:grid;grid-template-columns:20% 12% 18% 7% 8% 9% 8% 7% 6% 5%;align-items:center}
+.grid>*{padding:0 10px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gh{position:sticky;top:0;z-index:2;background:#000;padding-bottom:10px;font:400 12px/1 Geist,sans-serif;color:#808080}
+.crow{height:40px;border-radius:12px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a;cursor:pointer}
+.crow:hover{background:rgba(255,255,255,.04)}
+.crow[data-open="1"]{background:rgba(0,194,194,.07)}
+.chev{display:inline-block;width:10px;margin-right:6px;color:#808080;transition:transform .2s}
+.crow[data-open="1"] .chev{transform:rotate(90deg);color:#00c2c2}
+.cp{background:none;border:0;padding:0 0 0 8px;font:400 11px/1 Geist,sans-serif;color:#808080;cursor:pointer;opacity:0}
+.crow:hover .cp{opacity:1}
+.cp:hover{color:#fff}
+.tl{position:relative;margin:4px 0 14px 26px;padding:6px 0 6px 22px;max-height:300px;overflow-y:auto;scrollbar-width:none;-webkit-mask-image:linear-gradient(180deg,#000 88%,transparent);mask-image:linear-gradient(180deg,#000 88%,transparent)}
+.tl::-webkit-scrollbar{display:none}
+.tc{position:relative;display:grid;grid-template-columns:70px 150px 104px minmax(0,1fr) 64px 60px 80px;align-items:center;height:26px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a}
+.tc>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tc .dot{position:absolute;left:-19px;top:50%;width:7px;height:7px;margin-top:-3.5px;border-radius:50%}
+.scroll{scrollbar-width:none}.scroll::-webkit-scrollbar{display:none}
+.frost{padding:12px 14px;border-radius:14px;background:rgba(14,14,14,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 44px 8px rgba(0,0,0,.9);pointer-events:none;white-space:nowrap}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar,.lg,.chev{transition:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:radial-gradient(70% 560px at 10% 0%,rgba(0,194,194,.13),transparent 70%),#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0;flex-wrap:wrap">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px;flex-wrap:wrap">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9"><button class="vn" data-on="{{n.on}}" onClick="{{n.pick}}">{{n.label}}<span class="bar"></span></button></sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:22px;padding:6px 0 16px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>synced 14:02</span>
+      <a href="#" style="text-decoration:none">settings</a>
+    </div>
+  </header>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:20px 40px;flex-wrap:wrap;padding:34px 56px 0">
+    <div>
+      <h1 style="display:flex;align-items:center;gap:16px;margin:0;font:200 64px/1 Geist,sans-serif;letter-spacing:-0.045em;color:#fff;text-shadow:0 0 36px rgba(0,194,194,.55)"><span aria-hidden="true" style="flex:none;width:14px;height:14px;border-radius:50%;background:#00c2c2;box-shadow:0 0 18px 4px #00c2c2"></span>wackcode</h1>
+      <div style="margin-top:14px;font-size:14px;color:#9a9a9a">{{sub}}</div>
+    </div>
+    <div role="group" aria-label="Range" style="display:flex;gap:18px;padding-bottom:2px"><sc-for list="{{ranges}}" as="r" hint-placeholder-count="4"><button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button></sc-for></div>
+  </section>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;flex-wrap:wrap;padding:38px 56px 0">
+    <div style="display:flex;align-items:flex-end;gap:28px">
+      <div>
+        <div style="font:200 68px/.9 Geist,sans-serif;letter-spacing:-0.05em;color:#fff">{{tokNum}}<span style="margin-left:6px;font-size:30px;font-weight:300;letter-spacing:0;color:#9a9a9a">{{tokUnit}}</span></div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">wackcode tokens · {{rangeLabel}}</div>
+      </div>
+      <svg width="220" height="44" viewBox="0 0 220 44" aria-hidden="true" style="flex:none;margin-bottom:22px;overflow:visible;filter:drop-shadow(0 0 5px #00c2c2)"><path d="{{spark}}" fill="none" stroke="#00c2c2" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"></path></svg>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{cost}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">est. cost · {{perM}}</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{chats}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">chats · {{calls}} model calls</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#7cf0b4">{{succ}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">success · {{failed}} failed · {{cancelled}} cancelled</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#6fb0ff">{{subPct}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">sub-agents · {{subTok}} in {{subCalls}} child calls</div>
+    </div>
+  </section>
+
+  <section aria-label="Daily tokens by purpose" style="padding:46px 56px 0">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px 24px;flex-wrap:wrap">
+      <h2>daily tokens by purpose<span class="n">{{actDays}} active days</span></h2>
+      <div role="group" aria-label="Purposes" style="display:flex;gap:6px 18px;flex-wrap:wrap">
+        <sc-for list="{{legend}}" as="l" hint-placeholder-count="9"><button class="lg" style="opacity:{{l.op}}" onClick="{{l.pick}}" aria-pressed="{{l.pressed}}"><i style="background:{{l.c}};box-shadow:0 0 6px {{l.c}}"></i>{{l.label}}</button></sc-for>
+      </div>
+    </div>
+    <div style="display:flex;gap:12px;margin-top:20px">
+      <div aria-hidden="true" style="flex:none;width:40px;height:210px;display:flex;flex-direction:column;justify-content:space-between;text-align:right;font:400 11px/1 'Geist Mono',monospace;color:#808080;transform:translateY(-5px)">
+        <sc-for list="{{yl}}" as="l" hint-placeholder-count="4"><span>{{l}}</span></sc-for>
+      </div>
+      <div style="position:relative;flex:1;min-width:0;height:210px" onMouseLeave="{{unhov}}">
+        <div aria-hidden="true" style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none">
+          <span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px"></span>
+        </div>
+        <div style="position:absolute;inset:0;display:flex;align-items:stretch;gap:{{gap}}px">
+          <sc-for list="{{cols}}" as="c" hint-placeholder-count="60">
+            <sc-if value="{{c.quiet}}" hint-placeholder-val="{{ false }}"><div class="qc" onMouseEnter="{{c.hover}}"><span>{{c.qd}}</span><span>quiet</span></div></sc-if>
+            <sc-if value="{{c.day}}" hint-placeholder-val="{{ true }}"><div class="dc" onMouseEnter="{{c.hover}}"><div class="stk"><sc-for list="{{c.segs}}" as="s" hint-placeholder-count="3"><span style="height:{{s.h}}px;background:{{s.c}}"></span></sc-for></div></div></sc-if>
+          </sc-for>
+        </div>
+        <sc-if value="{{showTip}}" hint-placeholder-val="{{ false }}">
+          <div class="frost" style="position:absolute;top:0;z-index:5;min-width:190px;{{tip.pos}}">
+            <div style="font-size:12px;color:#8a8a8a">{{tip.date}}</div>
+            <div style="margin:5px 0 10px;font:300 22px/1 Geist,sans-serif;color:#fff">{{tip.tot}}</div>
+            <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:#c4c4c4">
+              <sc-for list="{{tip.rows}}" as="x" hint-placeholder-count="4">
+                <div style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="flex:none;width:6px;height:6px;border-radius:50%;background:{{x.c}};box-shadow:0 0 6px {{x.c}}"></span><span style="flex:1">{{x.label}}</span><span style="margin-left:18px;font-family:'Geist Mono',monospace;color:#fff">{{x.v}}</span></div>
+              </sc-for>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+    <div aria-hidden="true" style="position:relative;height:14px;margin:10px 0 0 52px;font:400 11px/1 'Geist Mono',monospace;color:#808080">
+      <sc-for list="{{xl}}" as="l" hint-placeholder-count="5"><span style="position:absolute;left:{{l.x}}%;transform:translateX(-50%);white-space:nowrap">{{l.t}}</span></sc-for>
+    </div>
+  </section>
+
+  <section style="display:flex;gap:40px 56px;flex-wrap:wrap;padding:48px 56px 0">
+    <div style="flex:1.2 1 340px;min-width:0">
+      <h2 style="margin-bottom:12px">work mix<span class="n">{{mixN}} purposes</span></h2>
+      <sc-for list="{{mix}}" as="p" hint-placeholder-count="9">
+        <div>
+        <div class="rb" style="opacity:{{p.op}}">
+          <span class="rk" style="background:{{p.c}};color:{{p.tc}};box-shadow:0 0 12px -2px {{p.c}}">{{p.rank}}</span>
+          <span class="nm">{{p.label}}</span>
+          <span class="tr"><span style="width:{{p.w}}%;background:{{p.c}};box-shadow:0 0 10px -1px {{p.c}}"></span></span>
+          <span class="v">{{p.tok}}</span>
+          <span class="s">{{p.calls}}</span>
+        </div>
+        </div>
+      </sc-for>
+    </div>
+    <div style="flex:1.2 1 340px;min-width:0">
+      <h2 style="margin-bottom:12px">models<span class="n">{{modN}} used</span></h2>
+      <sc-for list="{{mods}}" as="p" hint-placeholder-count="6">
+        <div>
+        <div class="rb">
+          <span class="rk" style="background:{{p.c}};color:{{p.tc}};box-shadow:0 0 12px -2px {{p.c}}">{{p.rank}}</span>
+          <span class="nm" style="color:{{p.txt}}">{{p.label}}</span>
+          <span class="tr"><span style="width:{{p.w}}%;background:{{p.c}};box-shadow:0 0 10px -1px {{p.c}}"></span></span>
+          <span class="v">{{p.tok}}</span>
+          <span class="s">{{p.calls}}</span>
+        </div>
+        </div>
+      </sc-for>
+    </div>
+    <div style="flex:1 1 260px;min-width:0;display:flex;flex-direction:column;gap:30px">
+      <div>
+        <h2 style="margin-bottom:14px">modes</h2>
+        <div aria-hidden="true" style="display:flex;gap:3px;height:6px;margin-bottom:12px">
+          <sc-for list="{{modes}}" as="m" hint-placeholder-count="2"><span style="flex:none;width:{{m.w}}%;border-radius:3px;background:{{m.c}};box-shadow:0 0 12px -2px {{m.c}}"></span></sc-for>
+        </div>
+        <sc-for list="{{modes}}" as="m" hint-placeholder-count="2"><div class="mr"><i style="background:{{m.c}};box-shadow:0 0 6px {{m.c}}"></i><span class="nm">{{m.label}}</span><b>{{m.tok}}</b><u>{{m.pct}}</u></div></sc-for>
+      </div>
+      <div>
+        <h2 style="margin-bottom:8px">providers</h2>
+        <sc-for list="{{provs}}" as="m" hint-placeholder-count="4"><div class="mr"><i style="background:{{m.c}};box-shadow:0 0 6px {{m.c}}"></i><span class="nm">{{m.label}}</span><b>{{m.tok}}</b><u>{{m.pct}}</u></div></sc-for>
+      </div>
+      <div>
+        <h2 style="margin-bottom:8px">projects</h2>
+        <sc-for list="{{projs}}" as="m" hint-placeholder-count="4"><div class="mr"><i style="background:{{m.c}};box-shadow:0 0 6px {{m.c}}"></i><span class="nm">{{m.label}}</span><b>{{m.tok}}</b><u>{{m.pct}}</u></div></sc-for>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="Chats" style="padding:48px 56px 56px">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px 24px;flex-wrap:wrap;margin-bottom:14px">
+      <h2>chats<span class="n">{{chats}}</span></h2>
+      <span style="font-size:12px;color:#808080">open a chat for its call timeline</span>
+    </div>
+    <div class="scroll" style="height:440px;overflow-y:auto;-webkit-mask-image:linear-gradient(180deg,#000 88%,transparent);mask-image:linear-gradient(180deg,#000 88%,transparent)">
+      <div class="grid gh">
+        <span>chat</span><span>project</span><span>models</span><span style="text-align:right">calls</span><span style="text-align:right">sub-agents</span><span style="text-align:right">tokens</span><span style="text-align:right">est. cost</span><span style="text-align:right">success</span><span style="text-align:right">started</span><span style="text-align:right">span</span>
+      </div>
+      <sc-for list="{{rows}}" as="s" hint-placeholder-count="12">
+        <div>
+          <div class="grid crow" data-open="{{s.open}}" onClick="{{s.toggle}}">
+            <span><span class="chev" aria-hidden="true">›</span><span style="display:inline-flex;align-items:center;gap:6px;margin-right:10px;font-family:Geist,sans-serif;color:{{s.mc}}"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:{{s.mc}};box-shadow:0 0 6px {{s.mc}}"></span>{{s.mode}}</span><span style="color:#c4c4c4">{{s.id}}</span><button class="cp" onClick="{{s.copy}}">{{s.copyLbl}}</button></span>
+            <span style="font-family:Geist,sans-serif;color:#d6d6d6"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:{{s.pc}}"></span>{{s.project}}</span>
+            <span style="font-family:Geist,sans-serif;color:#c4c4c4">{{s.models}}</span>
+            <span style="text-align:right">{{s.calls}}</span>
+            <span style="text-align:right">{{s.subs}}</span>
+            <span style="text-align:right;font-size:14px;font-weight:500;color:#fff">{{s.tok}}</span>
+            <span style="text-align:right">{{s.cost}}</span>
+            <span style="text-align:right;color:{{s.sc}}">{{s.succ}}</span>
+            <span style="text-align:right">{{s.start}}</span>
+            <span style="text-align:right">{{s.span}}</span>
+          </div>
+          <sc-if value="{{s.isOpen}}" hint-placeholder-val="{{ false }}">
+            <div class="tl">
+              <span aria-hidden="true" style="position:absolute;left:6px;top:0;bottom:0;width:1px;background:linear-gradient(180deg,transparent,rgba(0,194,194,.6) 6%,rgba(0,194,194,.6) 94%,transparent);box-shadow:0 0 8px rgba(0,194,194,.6)"></span>
+              <sc-for list="{{s.tl}}" as="t" hint-placeholder-count="10">
+                <div class="tc">
+                  <span class="dot" aria-hidden="true" style="background:{{t.c}};box-shadow:0 0 8px {{t.c}}"></span>
+                  <span>{{t.time}}</span>
+                  <span style="font-family:Geist,sans-serif;color:{{t.c}}">{{t.purpose}}</span>
+                  <span style="color:#6fb0ff">{{t.who}}</span>
+                  <span style="font-family:Geist,sans-serif;color:#c4c4c4">{{t.model}}</span>
+                  <span style="text-align:right;color:#fff">{{t.tok}}</span>
+                  <span style="text-align:right">{{t.dur}}</span>
+                  <span style="text-align:right;color:{{t.oc}}">{{t.out}}</span>
+                </div>
+              </sc-for>
+              <sc-if value="{{s.moreOn}}" hint-placeholder-val="{{ false }}"><div style="height:26px;display:flex;align-items:center;font-size:12px;color:#808080">{{s.more}}</div></sc-if>
+            </div>
+          </sc-if>
+        </div>
+      </sc-for>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1640}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'wackcode', range: 'all', iso: null, hov: null, open: {}, copied: null }; }
+  data() {
+    if (this._d) return this._d;
+    let seed = 9001;
+    const r = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const N = 120, end = Date.UTC(2026, 11, 17);
+    // model: [$ per million, provider, first day, last day]
+    const MODELS = { 'gpt 6.3 astra': [0.19, 'openai', 78, 119], 'claude opus 5.5': [0.34, 'anthropic', 0, 119], 'glm 5.3 flash': [0.02, 'z.ai', 30, 119], 'deepseek v4 pro': [0.04, 'deepseek', 0, 119], 'kimi k3.1 pro': [0.06, 'openrouter', 52, 119], 'gpt 6.2 sol': [0.15, 'openai', 0, 92], 'claude haiku 5.5': [0.03, 'anthropic', 0, 119] };
+    const MAIN = [['gpt 6.3 astra', 0.38], ['claude opus 5.5', 0.34], ['gpt 6.2 sol', 0.3], ['glm 5.3 flash', 0.1], ['deepseek v4 pro', 0.08], ['kimi k3.1 pro', 0.07]];
+    const PROJ = [['wackcode', 0.42], ['tokentrail', 0.24], ['wackchatter', 0.12], ['tokentrail-2', 0.1], ['site', 0.06], ['unknown', 0.06]];
+    const pickW = (arr) => { const t = arr.reduce((a, x) => a + x[1], 0); let x = r() * t; for (const [k, w] of arr) { x -= w; if (x <= 0) return k; } return arr[arr.length - 1][0]; };
+    const hexId = (len) => { let s = ''; for (let i = 0; i < len; i++) s += Math.floor(r() * 16).toString(16); return s; };
+    const chats = [];
+    for (let d = 0; d < N; d++) {
+      const dow = new Date(end - (N - 1 - d) * 864e5).getUTCDay(), we = dow === 0 || dow === 6;
+      if ((d >= 66 && d <= 71) || r() < (we ? 0.32 : 0.05)) continue;
+      const g = 0.5 + 0.5 * d / (N - 1), k = 1 + Math.floor(r() * (we ? 3 : 6) * g + 0.5);
+      for (let j = 0; j < k; j++) {
+        const mode = d >= 70 && r() < 0.22 ? 'chat' : 'code';
+        const main = pickW(MAIN.filter(([m]) => d >= MODELS[m][2] && d <= MODELS[m][3]));
+        const hk = MODELS[main][1] === 'anthropic' ? 'claude haiku 5.5' : 'glm 5.3 flash';
+        const tok = (mode === 'chat' ? 0.18 : 0.7) * (0.25 + r() * r() * 4.5) * g;
+        const subs = mode === 'code' && r() < 0.42 ? 1 + Math.floor(r() * 4) : 0;
+        const subModel = subs ? (r() < 0.5 ? main : hk) : null;
+        const P = {};
+        P.subagent = subs ? tok * (0.18 + r() * 0.3) : 0;
+        P.compaction = tok > 1.1 ? tok * 0.07 : 0;
+        P.title = 0.004;
+        if (mode === 'code') {
+          if (r() < 0.25) P.branch_summary = 0.02 + r() * 0.02;
+          if (r() < 0.3) P.goal_verification = 0.015 + r() * 0.02;
+          if (r() < 0.35) P.commit_message = 0.006;
+          if (r() < 0.18) P.step_summary = 0.01 + r() * 0.01;
+        }
+        Object.keys(P).forEach((q) => { if (!(P[q] > 0)) delete P[q]; });
+        const rest = Object.values(P).reduce((a, b) => a + b, 0);
+        P[mode] = Math.max(0.02, tok - rest);
+        const C = {};
+        Object.entries(P).forEach(([p, v]) => { if (v <= 0) return; C[p] = p === 'code' ? 1 + Math.round(v * 1e6 / 34000) : p === 'chat' ? 1 + Math.round(v * 1e6 / 18000) : p === 'subagent' ? Math.max(subs * 2, Math.round(v * 1e6 / 26000)) : p === 'step_summary' ? 2 + Math.floor(r() * 3) : p === 'goal_verification' ? 1 + Math.floor(r() * 2) : 1; });
+        const calls = Object.values(C).reduce((a, b) => a + b, 0);
+        const failed = r() < 0.18 ? 1 + Math.floor(r() * 2) : 0, cancelled = r() < 0.12 ? 1 : 0;
+        const models = [main]; if (subModel && subModel !== main) models.push(subModel); models.push(hk);
+        const cost = Object.entries(P).reduce((a, [p, v]) => a + v * MODELS[['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary'].includes(p) ? hk : p === 'subagent' ? subModel : main][0], 0);
+        chats.push({ d, mode, main, hk, subModel, P, C, calls, subs, failed, cancelled, models, cost, tok: Object.values(P).reduce((a, b) => a + b, 0), project: pickW(PROJ), hour: 8 + Math.floor(r() * 15), min: Math.floor(r() * 60), span: 2 + Math.floor(r() * r() * 190), id: hexId(16), seed: Math.floor(r() * 1e9) });
+      }
+    }
+    return (this._d = { chats, N, end, MODELS });
+  }
+  renderVals() {
+    const { chats, N, end, MODELS } = this.data();
+    const { tab, range, iso, hov, open, copied } = this.state;
+    const M = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const WD = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const day = (d) => new Date(end - (N - 1 - d) * 864e5);
+    const dl = (d) => { const x = day(d); return x.getUTCDate() + ' ' + M[x.getUTCMonth()]; };
+    const fmt = (v) => v >= 1000 ? (v / 1000).toFixed(2) + 'b' : v >= 100 ? v.toFixed(0) + 'm' : v >= 1 ? v.toFixed(1) + 'm' : v > 0 ? Math.max(1, Math.round(v * 1000)) + 'k' : '0';
+    const ax = (v) => v >= 1000 ? +(v / 1000).toFixed(2) + 'b' : v >= 1 ? +v.toFixed(1) + 'm' : +(v * 1000).toFixed(0) + 'k';
+    const money = (x) => x >= 100 ? '$' + Math.round(x).toLocaleString('en-US') : '$' + x.toFixed(2);
+    const pad = (x) => String(x).padStart(2, '0');
+    const lum = (h) => { const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const tcOf = (c) => lum(c) > 0.179 ? '#0a0a0a' : '#ffffff';
+    const ORDER = ['code', 'chat', 'subagent', 'compaction', 'title', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary'];
+    const LBL = { code: 'code', chat: 'chat', subagent: 'sub-agents', compaction: 'compaction', title: 'titles', branch_summary: 'branch summaries', goal_verification: 'goal verification', commit_message: 'commit messages', step_summary: 'step summaries' };
+    const PC = { code: '#00c2c2', chat: '#ffb000', subagent: '#3d8eff', compaction: '#7c5cff', title: '#c8e600', branch_summary: '#ff1f6f', goal_verification: '#ff4d00', commit_message: '#8a8578', step_summary: '#c45fb0' };
+    const FAM = { claude: ['#D97757', '#e8906f'], gpt: ['#10A37F', '#2fc79d'], deepseek: ['#4D6BFE', '#7d93ff'], kimi: ['#007CFF', '#4aa0ff'], glm: ['#8a8576', '#aaa597'] };
+    const PROVC = { openai: '#10A37F', anthropic: '#D97757', 'z.ai': '#aaa597', deepseek: '#4D6BFE', openrouter: '#9a9ab0' };
+    const PRJC = { wackcode: '#00c2c2', tokentrail: '#ff4d00', wackchatter: '#c8e600', 'tokentrail-2': '#D97757', site: '#4796E3', unknown: '#6a6a6a' };
+    const n = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : N, s0 = N - n;
+    const cs = chats.filter((c) => c.d >= s0);
+    const T = cs.reduce((a, c) => a + c.tok, 0) || 0.000001;
+    const calls = cs.reduce((a, c) => a + c.calls, 0), failed = cs.reduce((a, c) => a + c.failed, 0), cancelled = cs.reduce((a, c) => a + c.cancelled, 0);
+    const cost = cs.reduce((a, c) => a + c.cost, 0);
+    const subT = cs.reduce((a, c) => a + (c.P.subagent || 0), 0), subC = cs.reduce((a, c) => a + (c.C.subagent || 0), 0);
+
+    // purposes and daily
+    const byP = {}, byPC = {}, daily = {};
+    cs.forEach((c) => Object.entries(c.P).forEach(([p, v]) => { byP[p] = (byP[p] || 0) + v; byPC[p] = (byPC[p] || 0) + (c.C[p] || 0); const dd = daily[c.d] || (daily[c.d] = {}); dd[p] = (dd[p] || 0) + v; }));
+    const purposes = ORDER.filter((p) => byP[p] > 0);
+    const isoOn = iso && byP[iso] ? iso : null;
+    const raw = []; let idle = 0, started = false;
+    for (let d = s0; d < N; d++) {
+      const t = daily[d] ? Object.values(daily[d]).reduce((a, b) => a + b, 0) : 0;
+      if (t <= 0) { if (started) idle++; continue; }
+      if (idle) { if (idle >= 3) raw.push({ quiet: true, a: d - idle, days: idle }); else for (let x = d - idle; x < d; x++) raw.push({ d: x, t: 0 }); idle = 0; }
+      started = true; raw.push({ d, t });
+    }
+    const mxv = Math.max(0.001, ...raw.filter((x) => !x.quiet).map((x) => x.t)), mag = Math.pow(10, Math.floor(Math.log10(mxv)));
+    const step = [0.1, 0.125, 0.15, 0.2, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 5, 7.5, 10].map((x) => x * mag).find((s) => s * 3 >= mxv * 1.05) || mag, top = step * 3, H = 210;
+    const units = raw.map((x) => (x.quiet ? 2.4 : 1)), U = Math.max(1, units.reduce((a, b) => a + b, 0));
+    let acc = 0; const mid = raw.map((_, i) => { const m = (acc + units[i] / 2) / U * 100; acc += units[i]; return m; });
+    const cols = raw.map((x, i) => {
+      const hover = () => { if (this.state.hov !== i) this.setState({ hov: i }); };
+      if (x.quiet) return { quiet: true, day: false, qd: x.days + 'd', segs: [], hover };
+      const dd = daily[x.d] || {};
+      const segs = purposes.map((p) => ({ h: (dd[p] || 0) / top * H, c: isoOn && isoOn !== p ? 'rgba(255,255,255,.09)' : PC[p] })).filter((s) => s.h >= 0.4).map((s) => ({ h: s.h.toFixed(1), c: s.c })).reverse();
+      return { quiet: false, day: true, qd: '', segs, hover };
+    });
+    const xl = [];
+    raw.forEach((x, i) => {
+      if (x.quiet) return;
+      const dt = day(x.d);
+      if (n <= 7) xl.push({ x: mid[i].toFixed(2), t: dl(x.d) });
+      else if (n <= 30) { if (dt.getUTCDay() === 1) xl.push({ x: mid[i].toFixed(2), t: dl(x.d) }); }
+      else { const pv = raw.slice(0, i).reverse().find((y) => !y.quiet); if (!pv || day(pv.d).getUTCMonth() !== dt.getUTCMonth()) xl.push({ x: mid[i].toFixed(2), t: M[dt.getUTCMonth()] }); }
+    });
+    const showTip = hov != null && hov < raw.length;
+    let tip = { pos: '', date: '', tot: '', rows: [] };
+    if (showTip) {
+      const x = raw[hov], hx = mid[hov];
+      const pos = hx > 60 ? 'right:calc(' + (100 - hx).toFixed(2) + '% + 18px)' : 'left:calc(' + hx.toFixed(2) + '% + 18px)';
+      if (x.quiet) tip = { pos, date: dl(x.a) + ' – ' + dl(x.a + x.days - 1), tot: x.days + ' quiet days', rows: [] };
+      else { const dd = daily[x.d] || {}; tip = { pos, date: WD[day(x.d).getUTCDay()] + ' ' + dl(x.d), tot: fmt(x.t) + ' tokens', rows: purposes.filter((p) => dd[p] > 0).sort((a, b) => dd[b] - dd[a]).map((p) => ({ label: LBL[p], c: PC[p], v: fmt(dd[p]) })) }; }
+    }
+    // sparkline of calendar days in range
+    const spk = []; for (let d = s0; d < N; d++) spk.push(daily[d] ? Object.values(daily[d]).reduce((a, b) => a + b, 0) : 0);
+    const smax = Math.max(0.001, ...spk);
+    const spark = spk.map((v, i) => (i ? 'L' : 'M') + (spk.length < 2 ? 110 : i / (spk.length - 1) * 220).toFixed(1) + ',' + (42 - v / smax * 40).toFixed(1)).join(' ');
+
+    // breakdowns
+    const pmax = Math.max(...purposes.map((p) => byP[p]));
+    const mix = purposes.slice().sort((a, b) => byP[b] - byP[a]).map((p, i) => ({ rank: i + 1, label: LBL[p], c: PC[p], tc: tcOf(PC[p]), w: Math.max(1.5, byP[p] / pmax * 100).toFixed(1), tok: fmt(byP[p]), calls: (byPC[p] || 0).toLocaleString('en-US') + ' calls', op: isoOn && isoOn !== p ? '.3' : '1' }));
+    const mt = {}, mc = {};
+    cs.forEach((c) => Object.entries(c.P).forEach(([p, v]) => { const m = ['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary'].includes(p) ? c.hk : p === 'subagent' ? c.subModel : c.main; mt[m] = (mt[m] || 0) + v; mc[m] = (mc[m] || 0) + (c.C[p] || 0); }));
+    const ml = Object.keys(mt).sort((a, b) => mt[b] - mt[a]);
+    const mods = ml.slice(0, 6).map((m, i) => { const [c, txt] = FAM[m.split(' ')[0]]; return { rank: i + 1, label: m, c, txt, tc: tcOf(c), w: Math.max(1.5, mt[m] / mt[ml[0]] * 100).toFixed(1), tok: fmt(mt[m]), calls: mc[m].toLocaleString('en-US') + ' calls' }; });
+    const modeT = {}; cs.forEach((c) => { modeT[c.mode] = (modeT[c.mode] || 0) + c.tok; });
+    const modes = ['code', 'chat'].filter((m) => modeT[m]).map((m) => ({ label: m, c: PC[m], tok: fmt(modeT[m]), pct: Math.round(modeT[m] / T * 100) + '%', w: (modeT[m] / T * 100 - 0.5).toFixed(2) }));
+    const pv = {}; Object.entries(mt).forEach(([m, v]) => { const p = MODELS[m][1]; pv[p] = (pv[p] || 0) + v; });
+    const provs = Object.keys(pv).sort((a, b) => pv[b] - pv[a]).slice(0, 4).map((p) => ({ label: p, c: PROVC[p], tok: fmt(pv[p]), pct: Math.round(pv[p] / T * 100) + '%' }));
+    const pj = {}; cs.forEach((c) => { pj[c.project] = (pj[c.project] || 0) + c.tok; });
+    const projs = Object.keys(pj).sort((a, b) => pj[b] - pj[a]).slice(0, 4).map((p) => ({ label: p, c: PRJC[p], tok: fmt(pj[p]), pct: Math.round(pj[p] / T * 100) + '%' }));
+
+    // chats, newest first; an open chat lays out its calls from its own seed
+    const short = (m) => m.replace(/^claude /, '');
+    const timeline = (c) => {
+      let s = c.seed;
+      const rr = () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; };
+      const hk = c.hk, out = [];
+      const subIds = Array.from({ length: c.subs }, () => { let z = ''; for (let i = 0; i < 8; i++) z += Math.floor(rr() * 16).toString(16); return z; });
+      const seq = [];
+      seq.push('title');
+      const mainN = c.C[c.mode] || 1, subN = c.C.subagent || 0;
+      let subLeft = subN, si = 0;
+      for (let i = 0; i < mainN; i++) {
+        seq.push(c.mode);
+        if (subLeft && rr() < subN / mainN + 0.15) { const burst = Math.min(subLeft, 2 + Math.floor(rr() * 5)); for (let b = 0; b < burst; b++) seq.push('sub:' + subIds[si % subIds.length]); subLeft -= burst; si++; }
+        if (c.C.compaction && i === Math.floor(mainN * 0.6)) seq.push('compaction');
+        if (c.C.step_summary && rr() < c.C.step_summary / mainN) seq.push('step_summary');
+      }
+      while (subLeft-- > 0) seq.push('sub:' + subIds[si++ % Math.max(1, subIds.length)]);
+      ['branch_summary', 'goal_verification', 'commit_message'].forEach((p) => { for (let k = 0; k < (c.C[p] || 0); k++) seq.push(p); });
+      const per = (p) => (c.P[p] || 0) / Math.max(1, c.C[p] || 1);
+      let t = c.hour * 3600 + c.min * 60;
+      const bad = new Set(); for (let k = 0; k < c.failed + c.cancelled; k++) bad.add(1 + Math.floor(rr() * (seq.length - 1)));
+      let bi = 0;
+      seq.forEach((q, i) => {
+        const isSub = q.startsWith('sub:'), p = isSub ? 'subagent' : q;
+        const dur = p === 'title' || p === 'commit_message' ? 1 + rr() * 2 : isSub ? 6 + rr() * 50 : p === 'compaction' ? 8 + rr() * 12 : 3 + rr() * 35;
+        let o = 'completed', oc = '#808080';
+        if (bad.has(i)) { o = bi < c.failed ? 'failed' : 'cancelled'; oc = o === 'failed' ? '#ff6b81' : '#ffb000'; bi++; }
+        const sec = Math.floor(t) % 86400;
+        out.push({ time: pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor(sec / 60) % 60) + ':' + pad(sec % 60), purpose: LBL[p], c: PC[p], who: isSub ? '└ ' + q.slice(4) : '', model: short(isSub ? c.subModel : ['title', 'compaction', 'branch_summary', 'goal_verification', 'commit_message', 'step_summary'].includes(p) ? hk : c.main), tok: fmt(per(p) * (0.6 + rr() * 0.8)), dur: dur < 60 ? dur.toFixed(1) + 's' : Math.floor(dur / 60) + 'm ' + pad(Math.round(dur % 60)) + 's', out: o === 'completed' ? '' : o, oc });
+        t += dur + rr() * (isSub ? 2 : 40);
+      });
+      return out;
+    };
+    const rows = cs.slice().sort((a, b) => b.d - a.d || b.hour * 60 + b.min - (a.hour * 60 + a.min)).map((c) => {
+      const isOpen = !!open[c.id], tl = isOpen ? timeline(c) : [];
+      const ok = c.calls - c.failed - c.cancelled;
+      return {
+        id: c.id.slice(0, 8), mode: c.mode, mc: PC[c.mode], open: isOpen ? '1' : '0', isOpen,
+        toggle: () => this.setState({ open: { ...this.state.open, [c.id]: !this.state.open[c.id] } }),
+        copy: (e) => { if (e && e.stopPropagation) e.stopPropagation(); this.setState({ copied: c.id }); }, copyLbl: copied === c.id ? 'copied' : 'copy',
+        project: c.project, pc: PRJC[c.project], models: c.models.map(short).join(' · '),
+        calls: c.calls.toLocaleString('en-US'), subs: c.subs ? String(c.subs) : '—', tok: fmt(c.tok), cost: money(c.cost),
+        succ: c.failed || c.cancelled ? Math.round(ok / c.calls * 100) + '%' : '100%', sc: c.failed ? '#ff8fa0' : c.cancelled ? '#ffc94d' : '#8a8a8a',
+        start: (c.d >= N - 1 ? 'today' : c.d === N - 2 ? 'yday' : dl(c.d)) + ' ' + pad(c.d >= N - 1 ? Math.min(c.hour, 13) : c.hour) + ':' + pad(c.min),
+        span: c.span >= 60 ? Math.floor(c.span / 60) + 'h ' + pad(c.span % 60) + 'm' : c.span + 'm',
+        tl: tl.slice(0, 60), moreOn: tl.length > 60, more: '+' + (tl.length - 60) + ' more calls'
+      };
+    });
+    const actDays = new Set(cs.map((c) => c.d)).size;
+    return {
+      nav: ['overview', 'models', 'compare', 'families', 'trends', 'projects', 'activity', 'wackcode', 'wackchatter'].map((l) => ({ label: l, on: l === tab ? '1' : '0', pick: () => this.setState({ tab: l }) })),
+      ranges: ['7d', '30d', '90d', 'all'].map((l) => ({ label: l, on: l === range ? '1' : '0', pick: () => this.setState({ range: l, hov: null }) })),
+      rangeLabel: range === 'all' ? 'all time' : 'last ' + n + ' days',
+      sub: cs.length.toLocaleString('en-US') + ' chats · ' + calls.toLocaleString('en-US') + ' calls · ' + (range === 'all' ? 'all time' : 'last ' + n + ' days'),
+      tokNum: T >= 1000 ? (T / 1000).toFixed(2) : T >= 100 ? T.toFixed(0) : T.toFixed(1), tokUnit: T >= 1000 ? 'b' : 'm', spark,
+      cost: money(cost), perM: '$' + (cost / T).toFixed(2) + ' per million',
+      chats: cs.length.toLocaleString('en-US'), calls: calls.toLocaleString('en-US'),
+      succ: (calls ? (calls - failed - cancelled) / calls * 100 : 100).toFixed(1) + '%', failed: failed.toLocaleString('en-US'), cancelled: cancelled.toLocaleString('en-US'),
+      subPct: Math.round(subT / T * 100) + '%', subTok: fmt(subT), subCalls: subC.toLocaleString('en-US'),
+      actDays, legend: purposes.map((p) => ({ label: LBL[p], c: PC[p], op: isoOn && isoOn !== p ? '.4' : '1', pressed: isoOn === p ? 'true' : 'false', pick: () => this.setState({ iso: this.state.iso === p ? null : p }) })),
+      yl: [3, 2, 1, 0].map((j) => (j ? ax(step * j) : '0')), gap: raw.length > 60 ? 2 : raw.length > 20 ? 4 : 12,
+      cols, xl: xl.filter((l) => +l.x > 2 && +l.x < 97), showTip, tip, unhov: () => this.setState({ hov: null }),
+      mix, mixN: mix.length, mods, modN: ml.length, modes, provs, projs, rows
+    };
+  }
+}
+</script>
+</body>
+</html>

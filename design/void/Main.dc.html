@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void — overview</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500&amp;family=Geist+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+a{color:#9a9a9a}a:hover{color:#fff}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+.hc{flex:1 1 0;height:100%;cursor:crosshair}
+.mv{transition:left .18s ease-out,top .18s ease-out,right .18s ease-out}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar,.mv{transition:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0;flex-wrap:wrap">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px;flex-wrap:wrap">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9">
+          <button class="vn" data-on="{{n.on}}" onClick="{{n.pick}}">{{n.label}}<span class="bar"></span></button>
+        </sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:22px;padding:6px 0 16px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>synced 14:02</span>
+      <a href="#" style="text-decoration:none">settings</a>
+    </div>
+  </header>
+
+  <section style="display:flex;justify-content:space-between;align-items:flex-end;gap:40px 56px;padding:60px 56px 8px;flex-wrap:wrap">
+    <div>
+      <div style="display:flex;align-items:center;gap:28px;font-size:13px;color:#8a8a8a">
+        <span>tokens · {{rangeLabel}}</span>
+        <div role="group" aria-label="Range" style="display:flex;gap:18px">
+          <sc-for list="{{ranges}}" as="r" hint-placeholder-count="4">
+            <button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button>
+          </sc-for>
+        </div>
+      </div>
+      <div style="display:flex;align-items:baseline;margin-top:10px;font-weight:200;font-size:132px;line-height:.92;letter-spacing:-0.055em;color:#fff;text-shadow:0 0 48px rgba(255,255,255,.16)">
+        {{totalNum}}<span style="font-size:52px;font-weight:300;letter-spacing:0;color:#8a8a8a;margin-left:10px">{{totalUnit}}</span>
+      </div>
+      <div style="margin-top:16px;font-size:14px;color:{{deltaColor}}">{{delta}}</div>
+    </div>
+    <div style="display:flex;gap:28px 56px;flex-wrap:wrap;padding-bottom:6px">
+      <div>
+        <div style="font:300 38px/1 Geist,sans-serif;letter-spacing:-0.03em;color:#fff">{{cost}}</div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">est. cost · api-equivalent</div>
+      </div>
+      <div>
+        <div style="font:300 38px/1 Geist,sans-serif;letter-spacing:-0.03em;color:#fff">{{requests}}</div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">requests</div>
+      </div>
+      <div>
+        <div style="font:300 38px/1 Geist,sans-serif;letter-spacing:-0.03em;color:#fff">68%</div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">cache served</div>
+      </div>
+      <div>
+        <div style="font:300 38px/1 Geist,sans-serif;letter-spacing:-0.03em;color:#fff">23d</div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">streak</div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="Daily tokens by harness" style="position:relative;margin-top:20px;height:300px;-webkit-mask-image:linear-gradient(90deg,transparent,#000 7%,#000 93%,transparent);mask-image:linear-gradient(90deg,transparent,#000 7%,#000 93%,transparent)">
+    <svg viewBox="0 0 1280 260" preserveAspectRatio="none" aria-hidden="true" style="position:absolute;left:0;top:0;width:100%;height:260px;overflow:visible">
+      <defs>
+        <linearGradient id="gt" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".2"></stop><stop offset="1" stop-color="#fff" stop-opacity="0"></stop></linearGradient>
+        <filter id="glow" x="-5%" y="-40%" width="110%" height="180%"><feGaussianBlur stdDeviation="4" result="b"></feGaussianBlur><feMerge><feMergeNode in="b"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge></filter>
+      </defs>
+      <path d="{{ch.area}}" fill="url(#gt)"></path>
+      <path d="{{ch.zc}}" fill="none" stroke="#a08bff" stroke-width="1.4" vector-effect="non-scaling-stroke" filter="url(#glow)" opacity=".9"></path>
+      <path d="{{ch.gm}}" fill="none" stroke="#62a8ff" stroke-width="1.4" vector-effect="non-scaling-stroke" filter="url(#glow)" opacity=".9"></path>
+      <path d="{{ch.oc}}" fill="none" stroke="#ff5c93" stroke-width="1.4" vector-effect="non-scaling-stroke" filter="url(#glow)" opacity=".9"></path>
+      <path d="{{ch.cx}}" fill="none" stroke="#34d6a6" stroke-width="1.5" vector-effect="non-scaling-stroke" filter="url(#glow)" opacity=".95"></path>
+      <path d="{{ch.cc}}" fill="none" stroke="#e8896a" stroke-width="1.6" vector-effect="non-scaling-stroke" filter="url(#glow)"></path>
+      <path d="{{ch.total}}" fill="none" stroke="#fff" stroke-width="2" vector-effect="non-scaling-stroke" filter="url(#glow)"></path>
+    </svg>
+    <div aria-hidden="true" class="mv" style="position:absolute;top:0;height:260px;width:1px;left:{{hx}}%;background:linear-gradient(180deg,transparent,rgba(255,255,255,.55) 30%,rgba(255,255,255,.08))"></div>
+    <sc-for list="{{dots}}" as="d" hint-placeholder-count="6">
+      <div aria-hidden="true" class="mv" style="position:absolute;left:{{hx}}%;top:{{d.top}}px;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:{{d.color}};box-shadow:0 0 12px 2px {{d.color}}"></div>
+    </sc-for>
+    <div class="mv" style="position:absolute;top:18px;{{tipPos}};min-width:200px;padding:16px 18px;border-radius:16px;background:rgba(14,14,14,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 60px 10px rgba(0,0,0,.9)">
+      <div style="font-size:12px;color:#8a8a8a">{{tip.date}}</div>
+      <div style="margin:6px 0 12px;font:300 28px/1 Geist,sans-serif;letter-spacing:-0.02em;color:#fff">{{tip.total}}</div>
+      <div style="display:flex;flex-direction:column;gap:7px">
+        <sc-for list="{{tip.rows}}" as="t" hint-placeholder-count="5">
+          <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#b5b5b5">
+            <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:{{t.color}};box-shadow:0 0 8px {{t.color}}"></span>
+            <span style="flex:1">{{t.label}}</span>
+            <span style="font-family:'Geist Mono',monospace;color:#e6e6e6">{{t.val}}</span>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+    <div style="position:absolute;top:0;height:260px;left:{{ovL}}%;right:{{ovL}}%;display:flex">
+      <sc-for list="{{cols}}" as="c" hint-placeholder-count="30">
+        <div class="hc" onMouseEnter="{{c.hover}}"></div>
+      </sc-for>
+    </div>
+    <div aria-hidden="true" style="position:absolute;left:0;right:0;bottom:4px;display:flex;justify-content:space-between;padding:0 3.1%;font:400 12px/1 'Geist Mono',monospace;color:#808080">
+      <sc-for list="{{xl}}" as="l" hint-placeholder-count="6"><span>{{l}}</span></sc-for>
+    </div>
+  </section>
+
+  <div style="display:flex;gap:10px 26px;flex-wrap:wrap;padding:14px 56px 0;font-size:12px;color:#8a8a8a">
+    <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:14px;height:2px;border-radius:2px;background:#fff;box-shadow:0 0 8px #fff"></span>all</span>
+    <sc-for list="{{legend}}" as="g" hint-placeholder-count="5">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:{{g.color}};box-shadow:0 0 8px {{g.color}}"></span>{{g.label}}</span>
+    </sc-for>
+  </div>
+
+  <section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:56px 72px;padding:64px 56px 72px">
+    <div>
+      <h2 style="margin:0 0 22px;font-size:13px;font-weight:400;color:#8a8a8a">top models</h2>
+      <div style="display:flex;flex-direction:column;gap:18px">
+        <sc-for list="{{models}}" as="m" hint-placeholder-count="5">
+          <div>
+            <div style="display:flex;justify-content:space-between;gap:12px;font-size:14px;color:#e6e6e6"><span>{{m.name}}</span><span style="font-family:'Geist Mono',monospace;font-size:13px;color:#9a9a9a">{{m.val}}</span></div>
+            <div style="margin-top:9px;height:3px;border-radius:3px;width:{{m.w}}%;background:linear-gradient(90deg,{{m.color}},transparent);box-shadow:0 0 14px -2px {{m.color}}"></div>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+
+    <div>
+      <h2 style="margin:0 0 22px;font-size:13px;font-weight:400;color:#8a8a8a">harnesses</h2>
+      <div style="display:flex;align-items:center;gap:32px;flex-wrap:wrap">
+        <div style="position:relative;width:168px;height:168px;flex:none">
+          <svg viewBox="0 0 168 168" width="168" height="168" aria-hidden="true">
+            <defs><filter id="rg" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="3" result="b"></feGaussianBlur><feMerge><feMergeNode in="b"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge></filter></defs>
+            <circle cx="84" cy="84" r="64" fill="none" stroke="#e8896a" stroke-width="7" stroke-linecap="round" stroke-dasharray="{{ring.cc.da}}" stroke-dashoffset="{{ring.cc.off}}" transform="rotate(-90 84 84)" filter="url(#rg)"></circle>
+            <circle cx="84" cy="84" r="64" fill="none" stroke="#34d6a6" stroke-width="7" stroke-linecap="round" stroke-dasharray="{{ring.cx.da}}" stroke-dashoffset="{{ring.cx.off}}" transform="rotate(-90 84 84)" filter="url(#rg)"></circle>
+            <circle cx="84" cy="84" r="64" fill="none" stroke="#ff5c93" stroke-width="7" stroke-linecap="round" stroke-dasharray="{{ring.oc.da}}" stroke-dashoffset="{{ring.oc.off}}" transform="rotate(-90 84 84)" filter="url(#rg)"></circle>
+            <circle cx="84" cy="84" r="64" fill="none" stroke="#62a8ff" stroke-width="7" stroke-linecap="round" stroke-dasharray="{{ring.gm.da}}" stroke-dashoffset="{{ring.gm.off}}" transform="rotate(-90 84 84)" filter="url(#rg)"></circle>
+            <circle cx="84" cy="84" r="64" fill="none" stroke="#a08bff" stroke-width="7" stroke-linecap="round" stroke-dasharray="{{ring.zc.da}}" stroke-dashoffset="{{ring.zc.off}}" transform="rotate(-90 84 84)" filter="url(#rg)"></circle>
+          </svg>
+          <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center">
+            <div style="font:200 44px/1 Geist,sans-serif;color:#fff">5</div>
+            <div style="margin-top:6px;font-size:12px;color:#8a8a8a">active</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px;flex:1;min-width:120px">
+          <sc-for list="{{legend}}" as="g" hint-placeholder-count="5">
+            <div style="display:flex;justify-content:space-between;gap:12px;font-size:13px;color:#b5b5b5"><span>{{g.label}}</span><span style="font-family:'Geist Mono',monospace;color:#e6e6e6">{{g.pct}}</span></div>
+          </sc-for>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <h2 style="margin:0 0 22px;font-size:13px;font-weight:400;color:#8a8a8a">when you work</h2>
+      <div style="display:flex;flex-direction:column;gap:7px">
+        <sc-for list="{{rhythm}}" as="row" hint-placeholder-count="7">
+          <div style="display:flex;align-items:center;gap:10px">
+            <span style="width:26px;font:400 11px/1 'Geist Mono',monospace;color:#808080">{{row.label}}</span>
+            <div style="flex:1;display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px">
+              <sc-for list="{{row.cells}}" as="c" hint-placeholder-count="24">
+                <span aria-hidden="true" style="justify-self:center;width:7px;height:7px;border-radius:50%;background:#fff;opacity:{{c.o}};box-shadow:{{c.sh}}"></span>
+              </sc-for>
+            </div>
+          </div>
+        </sc-for>
+        <div style="display:flex;justify-content:space-between;padding-left:36px;margin-top:4px;font:400 11px/1 'Geist Mono',monospace;color:#808080"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>
+      </div>
+      <p style="margin:20px 0 0;font-size:13px;color:#8a8a8a">busiest · weekday evenings, 21:00–23:00</p>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1070}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'overview', range: '30d', hover: null }; }
+  data() {
+    if (this._d) return this._d;
+    let seed = 20261217;
+    const r = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const src = [
+      { k: 'cc', label: 'claude code', color: '#e8896a', base: 38, ph: 0.3, start: 0 },
+      { k: 'cx', label: 'codex', color: '#34d6a6', base: 16, ph: 1.7, start: 40 },
+      { k: 'oc', label: 'opencode', color: '#ff5c93', base: 6.5, ph: 2.9, start: 0 },
+      { k: 'gm', label: 'gemini cli', color: '#62a8ff', base: 4.2, ph: 4.1, start: 0 },
+      { k: 'zc', label: 'zcode', color: '#a08bff', base: 3.1, ph: 5.3, start: 210 }
+    ];
+    const end = Date.UTC(2026, 11, 17);
+    const days = [];
+    for (let d = 0; d < 365; d++) {
+      const t = end - (364 - d) * 864e5, dow = new Date(t).getUTCDay();
+      const wk = (dow === 0 || dow === 6) ? 0.42 : 1, g = 0.4 + 0.6 * (d / 364), v = {};
+      src.forEach((s) => { v[s.k] = d < s.start ? 0 : s.base * g * wk * (1 + 0.28 * Math.sin(d / 8.5 + s.ph)) * (0.65 + 0.7 * r()); });
+      days.push({ t, v });
+    }
+    const rh = [];
+    const hw = (h) => 0.8 * Math.exp(-((h - 11) ** 2) / 6) + Math.exp(-((h - 15.5) ** 2) / 5) + 1.05 * Math.exp(-((h - 22) ** 2) / 3) + (h < 2 ? 0.4 : 0);
+    ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].forEach((l, di) => {
+      rh.push({ label: l, cells: Array.from({ length: 24 }, (_, h) => {
+        const o = Math.min(1, Math.max(0.09, hw(h) * (di >= 5 ? 0.45 : 1) * (0.7 + 0.5 * r())));
+        return { o: o.toFixed(2), sh: o > 0.78 ? '0 0 8px 1px rgba(255,255,255,.75)' : 'none' };
+      }) });
+    });
+    return (this._d = { src, days, rh });
+  }
+  renderVals() {
+    const { src, days, rh } = this.data();
+    const { tab, range } = this.state;
+    const sum = (p) => src.reduce((a, s) => a + p.v[s.k], 0);
+    const M = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const W = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const fmt = (m) => m >= 1000 ? (m / 1000).toFixed(2) + 'b' : m >= 100 ? m.toFixed(0) + 'm' : m.toFixed(1) + 'm';
+    let pts, prev = null, label, weekly = false;
+    if (range === '1y') {
+      weekly = true; pts = [];
+      for (let w = 0; w < 52; w++) {
+        const ch = days.slice(365 - (52 - w) * 7, 365 - (51 - w) * 7), v = {};
+        src.forEach((s) => { v[s.k] = ch.reduce((a, c) => a + c.v[s.k], 0); });
+        pts.push({ t: ch[0].t, v });
+      }
+      label = 'last 12 months';
+    } else {
+      const n = range === '7d' ? 7 : range === '90d' ? 90 : 30;
+      pts = days.slice(365 - n); prev = days.slice(365 - 2 * n, 365 - n); label = 'last ' + n + ' days';
+    }
+    const n = pts.length, tots = pts.map(sum), total = tots.reduce((a, b) => a + b, 0);
+    let delta, up;
+    if (prev) { const pv = prev.reduce((a, p) => a + sum(p), 0), pc = (total / pv - 1) * 100; up = pc >= 0; delta = (up ? '↑ ' : '↓ ') + Math.abs(pc).toFixed(1) + '% vs the previous ' + n + ' days'; }
+    else { const a = tots.slice(0, 4).reduce((x, y) => x + y, 0), b = tots.slice(-4).reduce((x, y) => x + y, 0); up = true; delta = '↑ ' + (b / a).toFixed(1) + '× since january'; }
+    const Wd = 1280, H = 260, top = 34, max = Math.max(...tots) * 1.06;
+    const x = (i) => 40 + i * 1200 / (n - 1), y = (v) => H - 6 - (v / max) * (H - top - 6);
+    const smooth = (ps) => {
+      let d = 'M' + ps[0][0].toFixed(1) + ',' + ps[0][1].toFixed(1);
+      for (let i = 0; i < ps.length - 1; i++) {
+        const p0 = ps[i - 1] || ps[i], p1 = ps[i], p2 = ps[i + 1], p3 = ps[i + 2] || p2;
+        d += ' C' + (p1[0] + (p2[0] - p0[0]) / 6).toFixed(1) + ',' + (p1[1] + (p2[1] - p0[1]) / 6).toFixed(1) + ' ' + (p2[0] - (p3[0] - p1[0]) / 6).toFixed(1) + ',' + (p2[1] - (p3[1] - p1[1]) / 6).toFixed(1) + ' ' + p2[0].toFixed(1) + ',' + p2[1].toFixed(1);
+      }
+      return d;
+    };
+    const line = (vals) => { const ps = vals.map((v, i) => [x(i), y(v)]); return smooth([[0, ps[0][1]], ...ps, [Wd, ps[ps.length - 1][1]]]); };
+    const ch = { total: line(tots) };
+    ch.area = ch.total + ' L' + Wd + ',' + H + ' L0,' + H + ' Z';
+    src.forEach((s) => { ch[s.k] = line(pts.map((p) => p.v[s.k])); });
+    const hi = this.state.hover == null || this.state.hover >= n ? n - 4 : this.state.hover;
+    const hx = x(hi) / Wd * 100, hp = pts[hi], hd = new Date(hp.t);
+    const dots = [{ color: '#ffffff', top: y(tots[hi]).toFixed(1) }].concat(src.map((s) => ({ color: s.color, top: y(hp.v[s.k]).toFixed(1) })));
+    const tip = {
+      date: (weekly ? 'week of ' : W[hd.getUTCDay()] + ' ') + hd.getUTCDate() + ' ' + M[hd.getUTCMonth()],
+      total: fmt(tots[hi]) + ' tokens',
+      rows: src.map((s) => ({ label: s.label, color: s.color, v: hp.v[s.k], val: fmt(hp.v[s.k]) })).sort((a, b) => b.v - a.v)
+    };
+    const step = 1200 / (n - 1), ovL = (40 - step / 2) / Wd * 100;
+    const nl = 6, xl = Array.from({ length: nl }, (_, j) => { const d = new Date(pts[Math.round(j * (n - 1) / (nl - 1))].t); return d.getUTCDate() + ' ' + M[d.getUTCMonth()]; });
+    const sums = src.map((s) => pts.reduce((a, p) => a + p.v[s.k], 0));
+    const C = 2 * Math.PI * 64, ring = {};
+    let acc = 0;
+    src.forEach((s, i) => { const share = sums[i] / total, len = Math.max(0.5, share * C - 9); ring[s.k] = { da: len.toFixed(1) + ' ' + (C - len).toFixed(1), off: (-acc * C).toFixed(1) }; acc += share; });
+    const mdl = [['claude opus 5.5', 0.38, '#e8896a'], ['gpt 6.3 astra', 0.21, '#34d6a6'], ['claude fable 5.2', 0.15, '#f2b58c'], ['claude sonnet 5.5', 0.11, '#d9a090'], ['gemini 4 argon', 0.07, '#62a8ff']];
+    return {
+      nav: ['overview', 'models', 'compare', 'families', 'trends', 'projects', 'activity', 'wackcode', 'wackchatter'].map((l) => ({ label: l, on: l === tab ? '1' : '0', pick: () => this.setState({ tab: l }) })),
+      ranges: ['7d', '30d', '90d', '1y'].map((l) => ({ label: l, on: l === range ? '1' : '0', pick: () => this.setState({ range: l, hover: null }) })),
+      rangeLabel: label,
+      totalNum: total >= 1000 ? (total / 1000).toFixed(2) : total.toFixed(0),
+      totalUnit: total >= 1000 ? 'b' : 'm',
+      delta, deltaColor: up ? '#8fe8bc' : '#ffa3b4',
+      cost: '$' + (total * 0.2243).toLocaleString('en-US', { maximumFractionDigits: 0 }),
+      requests: Math.round(total * 1e6 / 38200).toLocaleString('en-US'),
+      ch, hx: hx.toFixed(2), dots, tip,
+      tipPos: hx > 60 ? 'right:calc(' + (100 - hx).toFixed(2) + '% + 22px)' : 'left:calc(' + hx.toFixed(2) + '% + 22px)',
+      ovL: ovL.toFixed(3),
+      cols: pts.map((_, i) => ({ hover: () => { if (this.state.hover !== i) this.setState({ hover: i }); } })),
+      xl,
+      legend: src.map((s, i) => ({ label: s.label, color: s.color, pct: Math.round(sums[i] / total * 100) + '%' })),
+      ring,
+      models: mdl.map(([name, sh, color]) => ({ name, color, val: fmt(total * sh), w: (sh / 0.38 * 100).toFixed(1) })),
+      rhythm: rh
+    };
+  }
+}
+</script>
+</body>
+</html>

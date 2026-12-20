@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void · families</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+a{color:#9a9a9a}a:hover{color:#fff}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+h2{margin:0;font-size:13px;font-weight:400;color:#8a8a8a}
+h2 .n{margin-left:8px;color:#808080}
+.seg{flex:none;display:flex;align-items:center;min-width:0;padding:0 12px;box-sizing:border-box;font:600 13px/1 Geist,sans-serif;white-space:nowrap;cursor:default;transition:opacity .25s,filter .25s}
+.seg:first-child{box-shadow:none !important}
+.seg:hover{filter:brightness(1.12)}
+.fr{display:grid;grid-template-columns:26px minmax(0,1.5fr) 150px 92px 84px 104px minmax(0,1fr) 46px 18px;align-items:center;gap:16px;padding:0 14px;height:62px;border-radius:16px;cursor:pointer;transition:background-color .2s}
+.fr:hover,.fr[data-open="1"]{background:rgba(255,255,255,.035)}
+.fr>*{min-width:0}
+.fh{display:grid;grid-template-columns:26px minmax(0,1.5fr) 150px 92px 84px 104px minmax(0,1fr) 46px 18px;gap:16px;padding:0 14px 12px;font:400 12px/1 Geist,sans-serif;color:#808080}
+.chip{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;font:600 12px/1 'Geist Mono',monospace}
+.num{text-align:right;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a;white-space:nowrap}
+.trk{height:6px;border-radius:3px;background:rgba(255,255,255,.04)}
+.trk span{display:block;height:100%;border-radius:3px}
+.chev{font-size:11px;color:#808080;transition:transform .25s}
+.chev[data-open="1"]{transform:rotate(180deg);color:#fff}
+.lr{display:grid;grid-template-columns:minmax(0,190px) minmax(0,1fr) 176px 70px 64px 66px 74px;align-items:center;gap:16px;height:34px;padding:0 14px;border-radius:12px;cursor:pointer}
+.lr:hover{background:rgba(255,255,255,.04)}
+.lr>*{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.strip{position:relative;height:14px;display:flex;align-items:center;gap:1px}
+.strip i{flex:1 1 0;min-width:0;height:100%;border-radius:2px}
+.act{background:none;border:0;padding:0;font:400 12px/1 Geist,sans-serif;color:#9a9a9a;cursor:pointer}
+.act:hover{color:#fff}
+.frost{padding:12px 14px;border-radius:14px;background:rgba(14,14,14,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 44px 8px rgba(0,0,0,.9);pointer-events:none;white-space:nowrap}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar,.seg,.fr,.chev{transition:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:radial-gradient(70% 560px at 10% 0%,{{wash}},transparent 70%),#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0;flex-wrap:wrap">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px;flex-wrap:wrap">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9"><button class="vn" data-on="{{n.on}}" onClick="{{n.pick}}">{{n.label}}<span class="bar"></span></button></sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:22px;padding:6px 0 16px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>synced 14:02</span>
+      <a href="#" style="text-decoration:none">settings</a>
+    </div>
+  </header>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:20px 40px;flex-wrap:wrap;padding:34px 56px 0">
+    <div>
+      <h1 style="margin:0;font:200 64px/1 Geist,sans-serif;letter-spacing:-0.045em;color:#fff">families</h1>
+      <div style="margin-top:14px;font-size:14px;color:#9a9a9a">{{sub}}</div>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:14px 40px;flex-wrap:wrap;padding-bottom:2px">
+      <div role="group" aria-label="Measure" style="display:flex;gap:18px"><sc-for list="{{metrics}}" as="m" hint-placeholder-count="3"><button class="vn sm" data-on="{{m.on}}" onClick="{{m.pick}}">{{m.label}}<span class="bar"></span></button></sc-for></div>
+      <div role="group" aria-label="Range" style="display:flex;gap:18px"><sc-for list="{{ranges}}" as="r" hint-placeholder-count="4"><button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button></sc-for></div>
+    </div>
+  </section>
+
+  <section style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px 40px;flex-wrap:wrap;padding:34px 56px 0">
+    <div>
+      <div style="display:flex;align-items:center;gap:10px;font:300 28px/1 Geist,sans-serif;color:{{st.topC}}">
+        <svg width="22" height="18" viewBox="0 0 22 18" aria-hidden="true" style="flex:none;filter:drop-shadow(0 0 6px {{st.topC}})"><path d="M2 15 L4 4 L8.5 9 L11 2 L13.5 9 L18 4 L20 15 Z" fill="{{st.topC}}"></path></svg>{{st.top}}
+      </div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">top family · {{st.topShare}}</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:{{st.costlyC}}">{{st.costly}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">costliest · {{st.costlyV}}</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.cost}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">est. cost · {{st.perM}}</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.perDay}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">tokens a day · {{st.act}} active days</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:{{st.newC}}">{{st.newest}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">newest family · since {{st.newSince}}</div>
+    </div>
+  </section>
+
+  <section aria-label="Share by family" style="padding:44px 56px 0">
+    <h2>{{shareTitle}}<span class="n">{{shareSub}}</span></h2>
+    <div style="position:relative;margin-top:20px" onMouseLeave="{{unhf}}">
+      <div style="display:flex;height:46px;border-radius:8px;overflow:hidden;box-shadow:0 0 48px -14px {{glowTop}}">
+        <sc-for list="{{segs}}" as="g" hint-placeholder-count="7">
+          <div class="seg" onMouseEnter="{{g.enter}}" style="width:{{g.w}}%;background:{{g.fill}};color:{{g.tc}};opacity:{{g.op}};box-shadow:inset 1px 0 0 rgba(0,0,0,.7)"><span style="overflow:hidden;text-overflow:ellipsis">{{g.label}}</span></div>
+        </sc-for>
+      </div>
+      <sc-if value="{{showSeg}}" hint-placeholder-val="{{ false }}">
+        <div class="frost" style="position:absolute;bottom:58px;z-index:5;{{stip.pos}}">
+          <div style="font-size:12px;color:{{stip.tc}}">{{stip.name}}</div>
+          <div style="margin:5px 0 8px;font:300 22px/1 Geist,sans-serif;color:#fff">{{stip.pct}}<span style="margin-left:8px;font-size:13px;color:#8a8a8a">of {{metricWord}}</span></div>
+          <div style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:#9a9a9a">
+            <div style="display:flex;justify-content:space-between;gap:24px"><span>tokens</span><span style="font-family:'Geist Mono',monospace;color:#e6e6e6">{{stip.tok}}</span></div>
+            <div style="display:flex;justify-content:space-between;gap:24px"><span>est. cost</span><span style="font-family:'Geist Mono',monospace;color:#e6e6e6">{{stip.cost}}</span></div>
+            <div style="display:flex;justify-content:space-between;gap:24px"><span>calls</span><span style="font-family:'Geist Mono',monospace;color:#e6e6e6">{{stip.calls}}</span></div>
+          </div>
+        </div>
+      </sc-if>
+      <div style="display:flex;justify-content:space-between;gap:16px 24px;flex-wrap:wrap;margin-top:24px">
+        <sc-for list="{{segs}}" as="g" hint-placeholder-count="7">
+          <div onMouseEnter="{{g.enter}}" style="min-width:0;opacity:{{g.op}};transition:opacity .25s;cursor:default">
+            <div style="font:200 44px/.9 Geist,sans-serif;letter-spacing:-0.04em;color:#fff;text-shadow:0 0 26px {{g.c}}">{{g.pct}}</div>
+            <div style="display:flex;align-items:center;gap:7px;margin-top:10px;font-size:13px;color:{{g.ft}};white-space:nowrap"><span aria-hidden="true" style="flex:none;width:7px;height:7px;border-radius:50%;background:{{g.fill}};box-shadow:0 0 8px {{g.c}}"></span>{{g.name}}</div>
+            <div style="margin-top:6px;font:400 12px/1 'Geist Mono',monospace;color:#808080">{{g.v}}</div>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="Families" style="padding:46px 42px 60px">
+    <div class="fh"><span></span><span>family</span><span>{{trendHd}}</span><span style="text-align:right">tokens</span><span style="text-align:right">est. cost</span><span style="text-align:right">calls</span><span>share of {{metricWord}}</span><span style="text-align:right"></span><span></span></div>
+    <sc-for list="{{fams}}" as="f" hint-placeholder-count="7">
+      <div>
+        <div class="fr" data-open="{{f.open}}" onClick="{{f.toggle}}" onMouseEnter="{{f.enter}}" onMouseLeave="{{f.leave}}">
+          <span class="chip" style="background:{{f.fill}};color:{{f.chipT}};box-shadow:0 0 14px -2px {{f.c}}">{{f.rank}}</span>
+          <div style="min-width:0">
+            <div style="display:flex;align-items:baseline;gap:10px;white-space:nowrap"><span style="font:400 16px/1 Geist,sans-serif;color:{{f.tc}}">{{f.name}}</span><span style="font-size:12px;color:#808080">{{f.models}}</span></div>
+            <div style="margin-top:7px;font-size:11px;color:#808080;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{f.via}}</div>
+          </div>
+          <svg width="150" height="28" viewBox="0 0 150 28" aria-hidden="true" style="display:block;overflow:visible"><defs><linearGradient id="{{f.sgid}}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{{f.c}}" stop-opacity=".45"></stop><stop offset="1" stop-color="{{f.c}}" stop-opacity="0"></stop></linearGradient></defs><path d="{{f.area}}" fill="url(#{{f.sgid}})"></path><path d="{{f.line}}" fill="none" stroke="{{f.c}}" stroke-width="1.4" stroke-linejoin="round" style="filter:drop-shadow(0 0 3px {{f.c}})"></path></svg>
+          <span class="num" style="font-size:13px;font-weight:500;color:#fff">{{f.tok}}</span>
+          <span class="num">{{f.cost}}</span>
+          <span class="num">{{f.calls}}</span>
+          <span class="trk"><span style="width:{{f.w}}%;background:{{f.fill}};box-shadow:0 0 10px -1px {{f.c}}"></span></span>
+          <span class="num" style="font-size:13px;color:#fff">{{f.pct}}</span>
+          <span class="chev" data-open="{{f.open}}" aria-hidden="true">▾</span>
+        </div>
+        <sc-if value="{{f.isOpen}}" hint-placeholder-val="{{ false }}">
+          <div style="padding:14px 0 18px 56px">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px 24px;flex-wrap:wrap;padding:0 14px 12px">
+              <div style="font-size:12px;color:#8a8a8a">{{f.story}}</div>
+              <button class="act">open the {{f.name}} card →</button>
+            </div>
+            <div class="lr" style="height:22px;cursor:default;font:400 12px/1 Geist,sans-serif;color:#808080;background:none"><span>model</span><span style="display:flex;justify-content:space-between"><span>{{f.from}}</span><span>{{f.to}}</span></span><span>harnesses</span><span style="text-align:right">tokens</span><span style="text-align:right">est. cost</span><span style="text-align:right">in family</span><span style="text-align:right">last used</span></div>
+            <sc-for list="{{f.mods}}" as="m" hint-placeholder-count="6">
+              <div class="lr">
+                <span style="display:flex;align-items:center;gap:8px;font:400 13px/1 Geist,sans-serif;color:{{m.txt}}">{{m.name}}<sc-if value="{{m.now}}" hint-placeholder-val="{{ false }}"><span style="flex:none;font:500 10px/1 'Geist Mono',monospace;color:#000;background:#fff;border-radius:5px;padding:3px 5px;box-shadow:0 0 10px rgba(255,255,255,.6)">now</span></sc-if></span>
+                <div class="strip"><sc-for list="{{m.cells}}" as="c" hint-placeholder-count="60"><i style="background:{{c}}"></i></sc-for></div>
+                <span style="font-size:12px;color:#9a9a9a">{{m.via}}</span>
+                <span class="num" style="color:#fff;font-weight:500">{{m.tok}}</span>
+                <span class="num">{{m.cost}}</span>
+                <span class="num" style="color:#c4c4c4">{{m.pct}}</span>
+                <span class="num" style="color:{{m.lc}}">{{m.last}}</span>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+      </div>
+    </sc-for>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1430}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'families', range: 'all', metric: 'tokens', open: { claude: true }, hf: null, hs: null }; }
+  data() {
+    if (this._d) return this._d;
+    let seed = 4242;
+    const r = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const N = 420, end = Date.UTC(2026, 11, 17);
+    // name, colour, start day, fade day (0 = still in use), level, $ per million, harness split
+    const defs = [
+      ['gpt 6 sol', '#3fa585', 0, 60, 0.9, 0.15, [['codex', 1]]],
+      ['claude sonnet 5', '#c98a72', 0, 140, 1.0, 0.14, [['claude code', 0.8], ['wackchatter', 0.2]]],
+      ['gemini 3.7 flash', '#6aaaf0', 0, 110, 0.35, 0.02, [['gemini cli', 1]]],
+      ['kimi k2.7 code', '#7cc0ff', 10, 170, 0.3, 0.05, [['opencode', 1]]],
+      ['gpt 6.1 sol', '#3dbb95', 55, 190, 1.0, 0.15, [['codex', 0.85], ['devin', 0.15]]],
+      ['claude fable 5.1', '#e3a07f', 70, 260, 0.8, 0.12, [['claude code', 0.6], ['wackchatter', 0.4]]],
+      ['deepseek v4 flash', '#9aabff', 90, 230, 0.3, 0.02, [['opencode', 0.5], ['deepseek harness', 0.5]]],
+      ['gemini 3.8 flash', '#8fc2ff', 105, 300, 0.4, 0.02, [['gemini cli', 0.6], ['antigravity', 0.4]]],
+      ['claude opus 5.5', '#e8805a', 135, 0, 1.6, 0.34, [['claude code', 0.75], ['opencode', 0.1], ['wackcode', 0.15]]],
+      ['claude sonnet 5.5', '#d9a48f', 150, 0, 0.6, 0.14, [['claude code', 0.7], ['zcode', 0.3]]],
+      ['kimi k3', '#3d9bff', 170, 330, 0.3, 0.06, [['opencode', 1]]],
+      ['gpt 6.2 sol', '#7fe0c0', 185, 345, 1.0, 0.15, [['codex', 0.9], ['wackcode', 0.1]]],
+      ['claude haiku 5.5', '#ecc7b2', 200, 0, 0.15, 0.03, [['claude code', 0.5], ['wackchatter', 0.5]]],
+      ['deepseek v4 pro', '#6f88ff', 230, 0, 0.35, 0.04, [['opencode', 0.6], ['deepseek harness', 0.4]]],
+      ['claude fable 5.2', '#f5b08a', 255, 0, 0.8, 0.12, [['claude code', 0.5], ['wackchatter', 0.5]]],
+      ['gemini 4 argon', '#8d95e0', 290, 0, 0.45, 0.11, [['gemini cli', 0.5], ['antigravity', 0.5]]],
+      ['glm 5.3 flash', '#aaa597', 300, 0, 0.2, 0.02, [['zcode', 1]]],
+      ['kimi k3.1 pro', '#5aaeff', 330, 0, 0.2, 0.06, [['opencode', 1]]],
+      ['gpt 6.3 astra', '#19c995', 335, 0, 1.3, 0.19, [['codex', 0.85], ['wackcode', 0.15]]],
+      ['grok 4.7', '#e8e8e8', 370, 0, 0.12, 0.16, [['opencode', 1]]]
+    ];
+    const lum = (h) => { const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const FAM = { claude: ['#D97757', null, '#e5896a'], gpt: ['#10A37F', null, '#2ec49b'], gemini: ['#9177C7', ['#4796E3', '#9177C7', '#CA6673'], '#8fa6f0'], deepseek: ['#4D6BFE', null, '#7d93ff'], kimi: ['#007CFF', null, '#4aa0ff'], glm: ['#6e6a5e', null, '#aaa597'], grok: ['#d4d4d4', null, '#e8e8e8'] };
+    const ms = defs.map(([name, c, start, fade, lv, rate, via], i) => {
+      const ph = r() * 6, daily = [];
+      for (let d = 0; d < N; d++) {
+        const dow = new Date(end - (N - 1 - d) * 864e5).getUTCDay(), wk = (dow === 0 || dow === 6) ? 0.5 : 1;
+        const g = 0.35 + 0.65 * d / (N - 1);
+        let life = d < start ? 0 : Math.min(1, (d - start + 1) / 10);
+        if (fade && d > fade) life *= Math.exp(-(d - fade) / 14);
+        if (life < 0.01) life = 0;
+        daily.push(14 * lv * g * wk * life * (0.55 + 0.9 * r()) * (1 + 0.3 * Math.sin(d / 9 + ph)));
+      }
+      const [fc, stops, ft] = FAM[name.split(' ')[0]];
+      return { name, c, start, rate, via, daily, i, tc: lum(c) > 0.179 ? '#0a0a0a' : '#ffffff', fc, stops, ft };
+    });
+
+    // days off: two holidays, quiet weekends, the odd weekday; plus a few genuine record days
+    let s3 = 1357;
+    const r3 = () => { s3 = (s3 * 16807) % 2147483647; return (s3 - 1) / 2147483646; };
+    const off = new Set();
+    for (let d = 58; d <= 66; d++) off.add(d);
+    for (let d = 262; d <= 268; d++) off.add(d);
+    for (let d = 0; d < N - 10; d++) { const dow = new Date(end - (N - 1 - d) * 864e5).getUTCDay(); if (r3() < ((dow === 0 || dow === 6) ? 0.24 : 0.04)) off.add(d); }
+    off.add(N - 10);
+    const SPK = [['claude sonnet 5', 92, 41.2], ['gpt 6.1 sol', 160, 39.5], ['claude fable 5.2', 300, 36.1], ['gpt 6.3 astra', 389, 44.6], ['gemini 4 argon', 405, 33.0]];
+    SPK.forEach(([, d]) => off.delete(d));
+    ms.forEach((m) => off.forEach((d) => { m.daily[d] = 0; }));
+    SPK.forEach(([nm, d, v]) => { const m = ms.find((x) => x.name === nm); if (m) m.daily[d] = v; });
+
+    const TPC = { claude: 38000, gpt: 46000, gemini: 60000, kimi: 52000, deepseek: 47000, glm: 70000, grok: 35000 };
+    ms.forEach((m) => { m.fam = m.name.split(' ')[0]; m.calls = m.daily.map((v) => v * 1e6 / TPC[m.fam]); });
+    return (this._d = { ms, N, end });
+  }
+  renderVals() {
+    const { ms, N, end } = this.data();
+    const { tab, range, metric, open, hf, hs } = this.state;
+    const M = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const day = (d) => new Date(end - (N - 1 - d) * 864e5);
+    const dl = (d) => { const x = day(d); return x.getUTCDate() + ' ' + M[x.getUTCMonth()]; };
+    const dly = (d) => dl(d) + ' ' + day(d).getUTCFullYear();
+    const fmt = (v) => v >= 1000 ? (v / 1000).toFixed(2) + 'b' : v >= 100 ? v.toFixed(0) + 'm' : v >= 1 ? v.toFixed(1) + 'm' : v > 0 ? Math.max(1, Math.round(v * 1000)) + 'k' : '0';
+    const num = (x) => Math.round(x).toLocaleString('en-US');
+    const kn = (x) => x >= 1e6 ? (x / 1e6).toFixed(2) + 'm' : x >= 1e4 ? (x / 1e3).toFixed(1) + 'k' : num(x);
+    const money = (x) => x >= 100 ? '$' + Math.round(x).toLocaleString('en-US') : '$' + x.toFixed(2);
+    const lum = (h) => { const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const n = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : N, s0 = N - n;
+    const MAKER = { claude: 'anthropic', gpt: 'openai', gemini: 'google', deepseek: 'deepseek', kimi: 'moonshot', glm: 'z.ai', grok: 'xai' };
+    const val = (m, d) => metric === 'cost' ? m.daily[d] * m.rate : metric === 'calls' ? m.calls[d] : m.daily[d];
+    const fmtV = (v) => metric === 'cost' ? money(v) : metric === 'calls' ? num(v) : fmt(v);
+
+    // families in this window
+    const fams = {};
+    ms.forEach((m) => {
+      let tok = 0, cost = 0, calls = 0, v = 0, last = -1, first = -1;
+      for (let d = s0; d < N; d++) { if (m.daily[d] > 0.005) { if (first < 0) first = d; last = d; } tok += m.daily[d]; cost += m.daily[d] * m.rate; calls += m.calls[d]; v += val(m, d); }
+      const f = fams[m.fam] || (fams[m.fam] = { key: m.fam, fc: m.fc, stops: m.stops, ft: m.ft, tok: 0, cost: 0, calls: 0, v: 0, mods: [], via: {} });
+      f.tok += tok; f.cost += cost; f.calls += calls; f.v += v;
+      if (tok > 0.01) { f.mods.push({ m, tok, cost, calls, v, first, last }); m.via.forEach(([h, w]) => { f.via[h] = (f.via[h] || 0) + tok * w; }); }
+    });
+    const list = Object.values(fams).filter((f) => f.tok > 0.01).sort((a, b) => b.v - a.v);
+    const tot = list.reduce((a, f) => a + f.v, 0) || 1;
+    const totTok = list.reduce((a, f) => a + f.tok, 0), totCost = list.reduce((a, f) => a + f.cost, 0), totCalls = list.reduce((a, f) => a + f.calls, 0);
+    const fill = (f) => f.stops ? 'linear-gradient(90deg,' + f.stops.join(',') + ')' : f.fc;
+    const glow = (f) => f.stops ? '#9177C7' : f.fc;
+    const firstUse = (f) => Math.min(...ms.filter((m) => m.fam === f.key).map((m) => m.daily.findIndex((v) => v > 0.005)).filter((d) => d >= 0));
+    let act = 0; for (let d = s0; d < N; d++) if (ms.some((m) => m.daily[d] > 0.005)) act++;
+    const top = list[0], costly = list.slice().sort((a, b) => b.cost - a.cost)[0];
+    const newest = Object.values(fams).filter((f) => f.tok > 0.01).sort((a, b) => firstUse(b) - firstUse(a))[0];
+    const mWord = metric === 'cost' ? 'est. cost' : metric;
+    const st = {
+      top: top.key, topC: top.ft, topShare: (top.v / tot * 100).toFixed(1) + '% of ' + mWord,
+      costly: costly.key, costlyC: costly.ft, costlyV: money(costly.cost),
+      cost: money(totCost), perM: '$' + (totTok ? totCost / totTok : 0).toFixed(2) + ' per million',
+      perDay: fmt(totTok / Math.max(1, act)), act: num(act),
+      newest: newest.key, newC: newest.ft, newSince: dly(firstUse(newest))
+    };
+
+    // share of the chosen measure, as one joined bar
+    const hfOn = hf && fams[hf] ? hf : null;
+    let acc = 0;
+    const segs = list.map((f) => {
+      const sh = f.v / tot, x0 = acc; acc += sh;
+      const pct = sh < 0.005 ? '<1%' : (sh * 100).toFixed(sh < 0.1 ? 1 : 0) + '%';
+      return { key: f.key, sh, x0, name: f.key, c: glow(f), fill: fill(f), ft: f.ft, tc: f.stops || lum(f.fc) <= 0.179 ? '#ffffff' : '#0a0a0a',
+        w: (sh * 100).toFixed(3), label: sh >= 0.09 ? f.key + '  ' + pct : sh >= 0.035 ? pct : '', pct, v: fmtV(f.v) + (metric === 'tokens' ? ' tokens' : metric === 'calls' ? ' calls' : ''),
+        op: hfOn && hfOn !== f.key ? '.25' : '1', enter: () => { if (this.state.hs !== f.key) this.setState({ hf: f.key, hs: f.key }); } };
+    });
+    const showSeg = !!(hs && hfOn === hs);
+    let stip = { pos: '', name: '', tc: '', pct: '', tok: '', cost: '', calls: '' };
+    if (showSeg) { const g = segs.find((x) => x.key === hs), f = fams[hs], mid = (g.x0 + g.sh / 2) * 100; stip = { pos: mid > 60 ? 'right:' + Math.max(0, 100 - mid - 6).toFixed(2) + '%' : 'left:' + Math.max(0, mid - 6).toFixed(2) + '%', name: f.key + ' · ' + f.mods.length + (f.mods.length === 1 ? ' model' : ' models'), tc: f.ft, pct: g.pct, tok: fmt(f.tok), cost: money(f.cost), calls: num(f.calls) }; }
+
+    // the family rows, each opening onto its line of models
+    const vmax = Math.max(...list.map((f) => f.v));
+    const cellsN = n <= 30 ? n : n <= 90 ? 45 : 60;
+    const cellB = []; for (let j = 0; j < cellsN; j++) { const a = s0 + Math.floor(j * n / cellsN), b = s0 + Math.floor((j + 1) * n / cellsN) - 1; cellB.push([a, Math.max(a, b)]); }
+    const famRows = list.map((f, fi) => {
+      const c = glow(f), isOpen = !!open[f.key];
+      // the row's own trend, in the chosen measure
+      const pts = []; const per = Math.max(1, Math.ceil(n / 40));
+      for (let d = s0; d < N; d += per) { let v = 0; f.mods.forEach(({ m }) => { for (let k = d; k < Math.min(N, d + per); k++) v += val(m, k); }); pts.push(v); }
+      const pm = Math.max(1e-9, ...pts);
+      const P = pts.map((v, i) => [pts.length > 1 ? i / (pts.length - 1) * 150 : 75, 26 - v / pm * 23]);
+      const line = P.map(([x, y], i) => (i ? 'L' : 'M') + x.toFixed(1) + ',' + y.toFixed(1)).join(' ');
+      const via = Object.entries(f.via).sort((a, b) => b[1] - a[1]).map(([h]) => h);
+      const mods = f.mods.slice().sort((a, b) => a.first - b.first || b.tok - a.tok);
+      // "now": the member that carried the family over the last fortnight
+      let nowK = null, nowV = 0; mods.forEach((x) => { let v = 0; for (let d = N - 14; d < N; d++) v += x.m.daily[d]; if (v > nowV) { nowV = v; nowK = x.m.name; } });
+      const cmax = Math.max(1e-9, ...mods.flatMap((x) => cellB.map(([a, b]) => { let v = 0; for (let d = a; d <= b; d++) v += x.m.daily[d]; return v / (b - a + 1); })));
+      const tint = (x, a) => { const h = Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, '0'); return x + h; };
+      const mrows = mods.map((x) => {
+        const mc = x.m.stops ? '#9177C7' : x.m.fc;
+        const cells = cellB.map(([a, b]) => { let v = 0; for (let d = a; d <= b; d++) v += x.m.daily[d]; v /= (b - a + 1); return v <= 0.005 ? 'rgba(255,255,255,.035)' : tint(mc, 0.16 + 0.84 * Math.pow(v / cmax, 0.7)); });
+        const lastAgo = N - 1 - x.last;
+        return { name: x.m.name, txt: f.ft, now: x.m.name === nowK, cells, via: x.m.via.map(([h]) => h).join(' · '), tok: fmt(x.tok), cost: money(x.cost), pct: f.tok && x.tok / f.tok < 0.005 ? '<1%' : (f.tok ? x.tok / f.tok * 100 : 0).toFixed(0) + '%', last: lastAgo <= 0 ? 'today' : lastAgo === 1 ? 'yesterday' : lastAgo < 30 ? lastAgo + 'd ago' : day(x.last).getUTCFullYear() === day(N - 1).getUTCFullYear() ? dl(x.last) : M[day(x.last).getUTCMonth()] + ' ' + day(x.last).getUTCFullYear(), lc: lastAgo <= 1 ? '#7cf0b4' : '#8a8a8a' };
+      });
+      const gens = mods.length;
+      const story = 'first used ' + dly(firstUse(f)) + (nowK ? (gens > 1 ? ' · mostly ' + nowK.split(' ').slice(1).join(' ') + ' now' : ' · only ' + nowK) : '');
+      return {
+        key: f.key, name: f.key, rank: fi + 1, fill: fill(f), c, tc: f.ft, chipT: f.stops || lum(f.fc) <= 0.179 ? '#ffffff' : '#0a0a0a',
+        models: gens + (gens === 1 ? ' model' : ' models') + ' · ' + MAKER[f.key], via: via.join(' · '),
+        sgid: 'fs-' + f.key, line, area: line + ' L150,28 L0,28 Z',
+        tok: fmt(f.tok), cost: money(f.cost), calls: kn(f.calls), w: Math.max(1.5, f.v / vmax * 100).toFixed(1), pct: f.v / tot < 0.005 ? '<1%' : (f.v / tot * 100).toFixed(0) + '%',
+        open: isOpen ? '1' : '0', isOpen, story, from: dly(s0), to: 'today', mods: mrows,
+        toggle: () => this.setState({ open: { ...this.state.open, [f.key]: !this.state.open[f.key] } }),
+        enter: () => { if (this.state.hf !== f.key) this.setState({ hf: f.key }); },
+        leave: () => this.setState({ hf: null })
+      };
+    });
+    const rl = range === 'all' ? 'all time' : 'last ' + n + ' days';
+    return {
+      wash: (top.stops ? '#9177C7' : top.fc) + '24',
+      nav: ['overview', 'models', 'compare', 'families', 'trends', 'projects', 'activity', 'wackcode', 'wackchatter'].map((l) => ({ label: l, on: l === tab ? '1' : '0', pick: () => this.setState({ tab: l }) })),
+      ranges: ['7d', '30d', '90d', 'all'].map((l) => ({ label: l, on: l === range ? '1' : '0', pick: () => this.setState({ range: l }) })),
+      metrics: [['tokens', 'tokens'], ['cost', 'est. cost'], ['calls', 'calls']].map(([k, l]) => ({ label: l, on: k === metric ? '1' : '0', pick: () => this.setState({ metric: k }) })),
+      sub: list.length + ' families · ' + list.reduce((a, f) => a + f.mods.length, 0) + ' models · ' + num(totCalls) + ' calls · ' + rl,
+      st, shareTitle: 'who gets your ' + (metric === 'cost' ? 'spend' : metric), shareSub: rl,
+      segs, glowTop: glow(top), showSeg, stip, unhf: () => this.setState({ hf: null, hs: null }),
+      trendHd: metric === 'tokens' ? 'tokens over time' : metric === 'cost' ? 'spend over time' : 'calls over time', metricWord: mWord,
+      fams: famRows
+    };
+  }
+}
+</script>
+</body>
+</html>

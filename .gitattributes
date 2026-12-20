@@ -1,0 +1,2 @@
+# Byte offsets into these are tested, so Windows checkouts keep their line endings.
+crates/core/fixtures/** -text

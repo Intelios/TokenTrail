@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>void · wackchatter</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@200;300;400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#000}
+a{color:#9a9a9a}a:hover{color:#fff}
+.vn{position:relative;background:none;border:0;margin:0;padding:6px 0 16px;font:400 14px/1 Geist,system-ui,sans-serif;color:#7d7d7d;cursor:pointer;transition:color .3s,text-shadow .3s}
+.vn:hover{color:#c4c4c4}
+.vn[data-on="1"]{color:#fff;text-shadow:0 0 14px rgba(255,255,255,.6)}
+.vn .bar{position:absolute;left:-8px;right:-8px;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#fff 30%,#fff 70%,transparent);box-shadow:0 0 14px 1px rgba(255,255,255,.55);opacity:0;transform:scaleX(.2);transition:opacity .35s,transform .45s cubic-bezier(.2,.8,.2,1)}
+.vn[data-on="1"] .bar{opacity:1;transform:scaleX(1)}
+.vn.sm{font-size:13px;padding:4px 0 10px}
+.vn.sm .bar{left:-4px;right:-4px}
+h2{margin:0;font-size:13px;font-weight:400;color:#8a8a8a}
+h2 .n{margin-left:8px;color:#808080}
+.card{position:relative;flex:none;aspect-ratio:2/3;border-radius:14px;overflow:hidden;cursor:pointer;transition:transform .25s,box-shadow .25s}
+.card:hover{transform:translateY(-4px)}
+.card .shade{position:absolute;inset:0;background:linear-gradient(180deg,transparent 45%,rgba(0,0,0,.55) 70%,rgba(0,0,0,.92))}
+.card .meta{position:absolute;left:12px;right:12px;bottom:12px}
+.card .rk{position:absolute;left:11px;top:10px;font:500 11px/1 'Geist Mono',monospace;color:rgba(255,255,255,.75)}
+.lg{display:inline-flex;align-items:center;gap:7px;background:none;border:0;padding:2px 0;font:400 12px/1 Geist,sans-serif;color:#9a9a9a;cursor:pointer;transition:opacity .2s,color .2s}
+.lg:hover{color:#fff}
+.lg i{width:7px;height:7px;border-radius:50%;flex:none}
+.dc{flex:1 1 0;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;cursor:crosshair}
+.stk{display:flex;flex-direction:column;gap:1px;border-radius:2px 2px 1px 1px;overflow:hidden}
+.stk span{display:block;flex:none}
+.dc:hover .stk{filter:brightness(1.3)}
+.qc{flex:2.4 1 0;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;padding-bottom:4px;box-sizing:border-box;border-radius:8px;background:linear-gradient(180deg,transparent,rgba(255,255,255,.035));font:400 10px/1.2 'Geist Mono',monospace;color:#808080;cursor:crosshair}
+.mcol{flex:1 1 0;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;cursor:crosshair}
+.mcol:hover .mb{filter:brightness(1.3)}
+.rw{display:grid;align-items:center;gap:12px;height:34px;font:400 12px/1 'Geist Mono',monospace;color:#8a8a8a}
+.rw>*{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rw.h{height:22px;font:400 12px/1 Geist,sans-serif;color:#808080}
+.chip{display:grid;place-items:center;width:22px;height:22px;border-radius:7px;font:600 11px/1 'Geist Mono',monospace}
+.trk{height:6px;border-radius:3px;background:rgba(255,255,255,.04)}
+.trk span{display:block;height:100%;border-radius:3px}
+.frost{padding:12px 14px;border-radius:14px;background:rgba(14,14,14,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 44px 8px rgba(0,0,0,.9);pointer-events:none;white-space:nowrap}
+.bub{padding:12px 16px;border-radius:18px;font:400 13px/1.4 Geist,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.act{background:none;border:0;padding:0;font:400 13px/1 Geist,sans-serif;color:#9a9a9a;cursor:pointer}
+.act:hover{color:#fff}
+@media (prefers-reduced-motion: reduce){.vn,.vn .bar,.card,.lg{transition:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:radial-gradient(70% 560px at 10% 0%,rgba(194,238,74,.10),transparent 70%),radial-gradient(50% 480px at 85% 10%,{{wash}},transparent 70%),#000;color:#e6e6e6;font-family:Geist,system-ui,sans-serif;overflow:hidden">
+
+  <header style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding:28px 56px 0;flex-wrap:wrap">
+    <div style="display:flex;align-items:flex-end;gap:20px 48px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;padding:6px 0 16px;font:500 15px/1 Geist,sans-serif;letter-spacing:-0.01em;color:#fff">
+        <span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:#fff;box-shadow:0 0 10px 2px rgba(255,255,255,.7)"></span>tokentrail
+      </div>
+      <nav aria-label="Sections" style="display:flex;gap:6px 26px;flex-wrap:wrap">
+        <sc-for list="{{nav}}" as="n" hint-placeholder-count="9"><button class="vn" data-on="{{n.on}}" onClick="{{n.pick}}">{{n.label}}<span class="bar"></span></button></sc-for>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:22px;padding:6px 0 16px;font-size:13px;color:#7d7d7d">
+      <span style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:5px;height:5px;border-radius:50%;background:#7cf0b4;box-shadow:0 0 8px #7cf0b4"></span>synced 14:02</span>
+      <a href="#" style="text-decoration:none">settings</a>
+    </div>
+  </header>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:20px 40px;flex-wrap:wrap;padding:34px 56px 0">
+    <div>
+      <h1 style="display:flex;align-items:center;gap:16px;margin:0;font:200 64px/1 Geist,sans-serif;letter-spacing:-0.045em;color:#fff;text-shadow:0 0 36px rgba(194,238,74,.45)"><span aria-hidden="true" style="flex:none;width:14px;height:14px;border-radius:50%;background:#c2ee4a;box-shadow:0 0 18px 4px #c2ee4a"></span>wackchatter</h1>
+      <div style="display:flex;align-items:baseline;gap:8px 22px;flex-wrap:wrap;margin-top:14px;font-size:14px;color:#9a9a9a">
+        <span>{{sub}}</span>
+        <button class="act">open wackchatter ↗</button>
+      </div>
+    </div>
+    <div role="group" aria-label="Range" style="display:flex;gap:18px;padding-bottom:2px"><sc-for list="{{ranges}}" as="r" hint-placeholder-count="4"><button class="vn sm" data-on="{{r.on}}" onClick="{{r.pick}}">{{r.label}}<span class="bar"></span></button></sc-for></div>
+  </section>
+
+  <section style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px 40px;flex-wrap:wrap;padding:38px 56px 0">
+    <div style="display:flex;align-items:flex-end;gap:22px">
+      <div>
+        <div style="font:200 68px/.9 Geist,sans-serif;letter-spacing:-0.05em;color:#fff">{{st.tok}}</div>
+        <div style="margin-top:10px;font-size:12px;color:#8a8a8a">tokens · {{st.gens}} generations<span style="color:#6a6a6a"> · +{{st.est}} estimated</span></div>
+      </div>
+      <svg width="200" height="44" viewBox="0 0 200 44" aria-hidden="true" style="flex:none;margin-bottom:26px;overflow:visible;filter:drop-shadow(0 0 6px rgba(194,238,74,.7))"><path d="{{spark}}" fill="none" stroke="#c2ee4a" stroke-width="1.6" stroke-linejoin="round"></path></svg>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.msgs}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">messages · {{st.you}} from you</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.chats}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">chats · {{st.groups}} group</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.swipes}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">swipes · {{st.replies}} replies</div>
+    </div>
+    <div>
+      <div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{st.cost}}</div>
+      <div style="margin-top:9px;font-size:12px;color:#8a8a8a">est. cost · {{st.perM}}</div>
+    </div>
+  </section>
+
+  <section aria-label="Who you spend time with" style="padding:50px 56px 0">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px 24px;flex-wrap:wrap">
+      <h2>who you spend time with<span class="n">{{castN}} characters</span></h2>
+      <button class="act" onClick="{{toggleCast}}" style="font-size:12px">{{castLbl}}</button>
+    </div>
+    <div style="display:flex;align-items:flex-start;gap:16px;margin-top:20px">
+      <sc-if value="{{hasTop}}" hint-placeholder-val="{{ true }}">
+        <div class="card" style="width:216px;background:{{top.bg}};box-shadow:0 0 60px -14px {{top.aura}}">
+          <svg viewBox="0 0 100 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%"><circle cx="50" cy="58" r="19" fill="{{top.aura}}" fill-opacity=".6"></circle><path d="M13 150 C13 112 30 90 50 90 C70 90 87 112 87 150 Z" fill="{{top.aura}}" fill-opacity=".45"></path></svg>
+          <span class="shade"></span>
+          <span class="rk" style="font-size:12px;color:#fff;text-shadow:0 0 10px {{top.aura}}">#1</span>
+          <div class="meta" style="left:14px;right:14px;bottom:14px">
+            <div style="font:300 22px/1.1 Geist,sans-serif;color:#fff;letter-spacing:-0.02em">{{top.name}}</div>
+            <div style="margin-top:8px;font:400 11px/1 'Geist Mono',monospace;color:#e0e0e0">{{top.replies}} replies · {{top.chats}} chats</div>
+            <div style="margin-top:6px;font-size:11px;color:#a8a8a8">together since {{top.since}}</div>
+            <svg width="188" height="24" viewBox="0 0 188 24" aria-hidden="true" style="display:block;margin-top:10px;overflow:visible;filter:drop-shadow(0 0 4px {{top.aura}})"><path d="{{top.spark}}" fill="none" stroke="{{top.aura}}" stroke-width="1.6" stroke-linejoin="round"></path></svg>
+          </div>
+        </div>
+      </sc-if>
+      <div style="flex:1;min-width:0;display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:16px">
+        <sc-for list="{{cast}}" as="c" hint-placeholder-count="16">
+          <div class="card" style="width:100%;background:{{c.bg}};box-shadow:0 0 34px -16px {{c.aura}}">
+            <svg viewBox="0 0 100 150" preserveAspectRatio="xMidYMax slice" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%"><circle cx="50" cy="58" r="19" fill="{{c.aura}}" fill-opacity=".55"></circle><path d="M13 150 C13 112 30 90 50 90 C70 90 87 112 87 150 Z" fill="{{c.aura}}" fill-opacity=".4"></path></svg>
+            <span class="shade"></span>
+            <span class="rk">{{c.rank}}</span>
+            <div class="meta" style="left:9px;right:9px;bottom:9px">
+              <div style="font:400 12px/1.15 Geist,sans-serif;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{c.name}}</div>
+              <div style="margin-top:5px;font:400 10.5px/1 'Geist Mono',monospace;color:#c4c4c4">{{c.replies}}</div>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+  </section>
+
+  <section aria-label="Month by month" style="padding:48px 56px 0">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px 24px;flex-wrap:wrap">
+      <h2>{{bk.title}}<span class="n">messages, and who you talked to most</span></h2>
+      <div style="font-size:12px;color:#8a8a8a">{{bk.bestK}} · <span style="color:#fff">{{bk.bestL}}</span> · <span style="font:500 13px/1 'Geist Mono',monospace;color:#fff">{{bk.bestV}}</span></div>
+    </div>
+    <div style="position:relative;display:flex;align-items:stretch;gap:{{bk.gap}}px;height:150px;margin-top:18px" onMouseLeave="{{bkOut}}">
+      <sc-for list="{{bk.items}}" as="b" hint-placeholder-count="14">
+        <div class="mcol" onMouseEnter="{{b.hover}}">
+          <span style="margin-bottom:7px;font:400 11px/1 'Geist Mono',monospace;color:{{b.lc}};white-space:nowrap">{{b.tot}}</span>
+          <div style="position:relative;width:100%;max-width:60px;height:{{b.wh}}px">
+            <sc-if value="{{b.ghost}}" hint-placeholder-val="{{ false }}"><div aria-hidden="true" style="position:absolute;inset:0;border-radius:9px 9px 3px 3px;background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.03) 70%,transparent)"></div></sc-if>
+            <div class="mb" style="position:absolute;left:0;right:0;bottom:0;height:{{b.h}}px;border-radius:9px 9px 3px 3px;background:linear-gradient(180deg,{{b.top}},{{b.c}}88 45%,{{b.c}}14);opacity:{{b.op}};box-shadow:0 -4px 24px -8px {{b.c}}"></div>
+          </div>
+        </div>
+      </sc-for>
+      <sc-if value="{{showBk}}" hint-placeholder-val="{{ false }}">
+        <div class="frost" style="position:absolute;top:0;z-index:5;{{btip.pos}}">
+          <div style="font-size:12px;color:#8a8a8a">{{btip.title}}</div>
+          <div style="margin:5px 0 10px;font:300 22px/1 Geist,sans-serif;color:#fff">{{btip.tot}}</div>
+          <div style="display:flex;flex-direction:column;gap:6px;font-size:12px">
+            <sc-for list="{{btip.top}}" as="x" hint-placeholder-count="3"><div style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:{{x.c}};box-shadow:0 0 6px {{x.c}}"></span><span style="flex:1;color:{{x.c}}">{{x.name}}</span><span style="margin-left:18px;font-family:'Geist Mono',monospace;color:#e6e6e6">{{x.v}}</span></div></sc-for>
+          </div>
+        </div>
+      </sc-if>
+    </div>
+    <div style="display:flex;gap:{{bk.gap}}px;margin-top:10px">
+      <sc-for list="{{bk.items}}" as="b" hint-placeholder-count="14">
+        <div style="flex:1 1 0;min-width:0;text-align:center">
+          <div style="font-size:12px;color:{{b.mc}};white-space:nowrap">{{b.label}}</div>
+          <div style="display:flex;align-items:center;justify-content:center;gap:5px;margin-top:6px;font-size:11px;color:{{b.c}};white-space:nowrap;overflow:hidden"><span aria-hidden="true" style="flex:none;width:6px;height:6px;border-radius:50%;background:{{b.c}};box-shadow:0 0 6px {{b.c}}"></span><span style="overflow:hidden;text-overflow:ellipsis">{{b.who}}</span></div>
+        </div>
+      </sc-for>
+    </div>
+  </section>
+
+  <section aria-label="The work behind your stories" style="padding:50px 56px 0">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px 24px;flex-wrap:wrap">
+      <h2>the work behind your stories<span class="n">tokens a day, by feature</span></h2>
+      <div role="group" aria-label="Features" style="display:flex;gap:6px 18px;flex-wrap:wrap">
+        <sc-for list="{{legend}}" as="l" hint-placeholder-count="9"><button class="lg" style="opacity:{{l.op}}" onClick="{{l.pick}}" aria-pressed="{{l.pressed}}"><i style="background:{{l.c}};box-shadow:0 0 6px {{l.c}}"></i>{{l.label}}</button></sc-for>
+      </div>
+    </div>
+    <div style="display:flex;gap:12px;margin-top:20px">
+      <div aria-hidden="true" style="flex:none;width:40px;height:190px;display:flex;flex-direction:column;justify-content:space-between;text-align:right;font:400 11px/1 'Geist Mono',monospace;color:#808080;transform:translateY(-5px)">
+        <sc-for list="{{yl}}" as="l" hint-placeholder-count="4"><span>{{l}}</span></sc-for>
+      </div>
+      <div style="position:relative;flex:1;min-width:0;height:190px" onMouseLeave="{{unhov}}">
+        <div aria-hidden="true" style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none">
+          <span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.06) 10%,rgba(255,255,255,.06) 90%,transparent)"></span><span style="height:1px"></span>
+        </div>
+        <div style="position:absolute;inset:0;display:flex;align-items:stretch;gap:{{gap}}px">
+          <sc-for list="{{cols}}" as="c" hint-placeholder-count="60">
+            <sc-if value="{{c.quiet}}" hint-placeholder-val="{{ false }}"><div class="qc" onMouseEnter="{{c.hover}}"><span>{{c.qd}}</span></div></sc-if>
+            <sc-if value="{{c.day}}" hint-placeholder-val="{{ true }}"><div class="dc" onMouseEnter="{{c.hover}}"><div class="stk"><sc-for list="{{c.segs}}" as="s" hint-placeholder-count="3"><span style="height:{{s.h}}px;background:{{s.c}}"></span></sc-for></div></div></sc-if>
+          </sc-for>
+        </div>
+        <sc-if value="{{showTip}}" hint-placeholder-val="{{ false }}">
+          <div class="frost" style="position:absolute;top:0;z-index:5;min-width:190px;{{tip.pos}}">
+            <div style="font-size:12px;color:#8a8a8a">{{tip.date}}</div>
+            <div style="margin:5px 0 10px;font:300 22px/1 Geist,sans-serif;color:#fff">{{tip.tot}}</div>
+            <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:#c4c4c4">
+              <sc-for list="{{tip.rows}}" as="x" hint-placeholder-count="4"><div style="display:flex;align-items:center;gap:8px"><span aria-hidden="true" style="flex:none;width:6px;height:6px;border-radius:50%;background:{{x.c}};box-shadow:0 0 6px {{x.c}}"></span><span style="flex:1">{{x.label}}</span><span style="margin-left:18px;font-family:'Geist Mono',monospace;color:#fff">{{x.v}}</span></div></sc-for>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </div>
+    <div aria-hidden="true" style="position:relative;height:14px;margin:10px 0 0 52px;font:400 11px/1 'Geist Mono',monospace;color:#808080">
+      <sc-for list="{{xl}}" as="l" hint-placeholder-count="6"><span style="position:absolute;left:{{l.x}}%;transform:translateX(-50%);white-space:nowrap">{{l.t}}</span></sc-for>
+    </div>
+  </section>
+
+  <section style="display:flex;gap:40px 56px;flex-wrap:wrap;padding:46px 56px 0">
+    <div style="flex:1.45 1 560px;min-width:0">
+      <h2 style="margin-bottom:12px">who's doing the writing<span class="n">{{modN}} models</span></h2>
+      <div class="rw h" style="grid-template-columns:22px minmax(0,1.3fr) minmax(0,1fr) 62px 54px 60px 58px"><span></span><span>model</span><span>share of swipes</span><span style="text-align:right">swipes</span><span style="text-align:right">kept</span><span style="text-align:right">latency</span><span style="text-align:right">speed</span></div>
+      <sc-for list="{{mods}}" as="m" hint-placeholder-count="6">
+        <div class="rw" style="grid-template-columns:22px minmax(0,1.3fr) minmax(0,1fr) 62px 54px 60px 58px">
+          <span class="chip" style="background:{{m.fill}};color:{{m.tc}};box-shadow:0 0 12px -2px {{m.c}}">{{m.rank}}</span>
+          <span style="font:400 13px/1 Geist,sans-serif;color:{{m.txt}}">{{m.name}}</span>
+          <span class="trk"><span style="width:{{m.w}}%;background:{{m.fill}};box-shadow:0 0 10px -1px {{m.c}}"></span></span>
+          <span style="text-align:right;font-size:13px;font-weight:500;color:#fff">{{m.swipes}}</span>
+          <span style="text-align:right;color:{{m.kc}}">{{m.kept}}</span>
+          <span style="text-align:right">{{m.lat}}</span>
+          <span style="text-align:right">{{m.tps}}</span>
+        </div>
+      </sc-for>
+    </div>
+    <div style="flex:1 1 360px;min-width:0">
+      <h2 style="margin-bottom:12px">what the calls were for<span class="n">{{featN}} features</span></h2>
+      <sc-for list="{{feats}}" as="p" hint-placeholder-count="9">
+        <div class="rw" style="grid-template-columns:8px minmax(0,1fr) minmax(0,.9fr) 52px 74px;height:30px;opacity:{{p.op}}">
+          <span style="width:7px;height:7px;border-radius:50%;background:{{p.c}};box-shadow:0 0 6px {{p.c}}"></span>
+          <span style="font:400 13px/1 Geist,sans-serif;color:#ececec">{{p.label}}</span>
+          <span class="trk"><span style="width:{{p.w}}%;background:{{p.c}};box-shadow:0 0 10px -1px {{p.c}}"></span></span>
+          <span style="text-align:right;font-weight:500;color:#fff">{{p.tok}}</span>
+          <span style="text-align:right;font-size:11px;color:#808080">{{p.calls}}</span>
+        </div>
+      </sc-for>
+      <div style="display:flex;align-items:baseline;gap:8px 20px;flex-wrap:wrap;margin-top:18px;font-size:12px;color:#8a8a8a">
+        <span><span style="font:300 22px/1 Geist,sans-serif;color:#7cf0b4">{{oc.ok}}</span> completed</span>
+        <span><span style="font-family:'Geist Mono',monospace;color:#ffb000">{{oc.cancelled}}</span> cancelled</span>
+        <span><span style="font-family:'Geist Mono',monospace;color:#ff6b81">{{oc.failed}}</span> failed</span>
+      </div>
+    </div>
+  </section>
+
+  <section style="display:flex;gap:40px 64px;flex-wrap:wrap;padding:50px 56px 60px">
+    <div style="flex:1.2 1 520px;min-width:0">
+      <h2>when you play</h2>
+      <div style="margin-top:14px;font:300 26px/1.2 Geist,sans-serif;letter-spacing:-0.02em;color:#fff">mostly on <span style="color:#c2ee4a;text-shadow:0 0 14px rgba(194,238,74,.5)">{{when.wd}}</span>, around <span style="color:#6fb0ff;text-shadow:0 0 14px rgba(61,142,255,.6)">{{when.peak}}</span><span style="margin-left:10px;font-size:14px;color:#9a9a9a">{{when.night}} between 22:00 and 06:00</span></div>
+      <div style="position:relative;margin-top:22px" onMouseLeave="{{hOut}}">
+        <div style="display:flex;align-items:flex-end;gap:4px;height:150px">
+          <sc-for list="{{hours}}" as="h" hint-placeholder-count="24"><div style="flex:1 1 0;height:100%;display:flex;align-items:flex-end;cursor:crosshair" onMouseEnter="{{h.hover}}"><div style="width:100%;height:{{h.h}}%;min-height:2px;border-radius:5px 5px 1px 1px;background:linear-gradient(180deg,{{h.top}},{{h.c}}22);box-shadow:0 -2px 16px -5px {{h.c}};opacity:{{h.op}};transition:opacity .2s"></div></div></sc-for>
+        </div>
+        <div aria-hidden="true" style="display:flex;gap:4px;margin-top:8px;font:400 11px/1 'Geist Mono',monospace;color:#808080"><sc-for list="{{hours}}" as="h" hint-placeholder-count="24"><span style="flex:1 1 0;text-align:center;color:{{h.lc}}">{{h.l}}</span></sc-for></div>
+        <sc-if value="{{showH}}" hint-placeholder-val="{{ false }}">
+          <div class="frost" style="position:absolute;top:0;z-index:5;{{htip.pos}}">
+            <div style="font-size:12px;color:#8a8a8a">{{htip.title}}</div>
+            <div style="margin-top:5px;font:300 22px/1 Geist,sans-serif;color:#fff">{{htip.v}}</div>
+            <div style="margin-top:6px;font-size:12px;color:#9a9a9a">{{htip.share}}</div>
+          </div>
+        </sc-if>
+      </div>
+      <div style="display:flex;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;margin-top:24px">
+        <sc-for list="{{when.stats}}" as="x" hint-placeholder-count="4"><div><div style="font:300 22px/1 Geist,sans-serif;color:#fff">{{x.v}}</div><div style="margin-top:7px;font-size:12px;color:#8a8a8a">{{x.k}}</div></div></sc-for>
+      </div>
+    </div>
+    <div style="flex:1 1 440px;min-width:0">
+      <h2>how you play</h2>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:18px">
+        <div style="display:flex;justify-content:flex-end"><div class="bub" style="width:{{hp.youW}}%;min-width:180px;background:rgba(194,238,74,.14);color:#e2f7a6;border-bottom-right-radius:6px">you · {{hp.you}} characters</div></div>
+        <div style="display:flex"><div class="bub" style="width:{{hp.themW}}%;background:linear-gradient(90deg,{{hp.aura}}38,{{hp.aura}}18);color:#f2f2f2;border-bottom-left-radius:6px">them · {{hp.them}} characters, on average</div></div>
+      </div>
+      <div style="margin-top:12px;font-size:13px;color:#9a9a9a">they write <span style="font:300 20px/1 Geist,sans-serif;color:#fff">{{hp.ratio}}</span> as much as you · longest reply {{hp.longest}} characters</div>
+      <div style="display:flex;gap:28px 40px;flex-wrap:wrap;margin-top:28px">
+        <div>
+          <div style="display:flex;align-items:center;gap:12px">
+            <span style="font:300 28px/1 Geist,sans-serif;color:#fff">{{hp.reroll}}</span>
+            <div aria-hidden="true" style="display:flex;gap:5px"><sc-for list="{{hp.dots}}" as="d" hint-placeholder-count="5"><span style="width:9px;height:9px;border-radius:50%;background:{{d.c}};box-shadow:{{d.sh}}"></span></sc-for></div>
+          </div>
+          <div style="margin-top:9px;font-size:12px;color:#8a8a8a">of replies rerolled · {{hp.rerolls}} rerolls</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px">
+          <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true" style="flex:none;filter:drop-shadow(0 0 5px #7c5cff)"><circle cx="17" cy="17" r="14" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="3"></circle><circle cx="17" cy="17" r="14" fill="none" stroke="#7c5cff" stroke-width="3" stroke-linecap="round" stroke-dasharray="{{hp.reasonDash}}" transform="rotate(-90 17 17)"></circle></svg>
+          <div><div style="font:300 28px/1 Geist,sans-serif;color:#fff">{{hp.reason}}</div><div style="margin-top:9px;font-size:12px;color:#8a8a8a">of swipes reasoned first</div></div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;margin-top:28px">
+        <sc-for list="{{hp.stats}}" as="x" hint-placeholder-count="4"><div style="min-width:0"><div style="font:300 22px/1 Geist,sans-serif;color:#fff">{{x.v}}</div><div style="margin-top:7px;font-size:12px;color:#8a8a8a;white-space:nowrap">{{x.k}}</div></div></sc-for>
+      </div>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":2120}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { tab: 'wackchatter', range: 'all', allCast: false, iso: null, hov: null, bh: null, hh: null }; }
+  data() {
+    if (this._d) return this._d;
+    let seed = 5150;
+    const r = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const N = 420, end = Date.UTC(2026, 11, 17), REC = 95;
+    // characters: name, colour WackChatter gives them, first day, last day (0 = still around), how much you talk to them
+    const CH = [
+      ['Seraphine Vale', '#e0566f', 0, 0, 1.0], ['Captain Ito', '#3d8eff', 40, 0, 0.8], ['Mara Quill', '#c9a45c', 0, 210, 0.95],
+      ['The Archivist', '#8a6cff', 120, 0, 0.7], ['Nyx', '#45c7bd', 200, 0, 0.8], ['Bram Holloway', '#d9894a', 10, 160, 0.55],
+      ['Juniper', '#7fcf6a', 260, 0, 0.6], ['Ezra Kade', '#a9b4c8', 300, 0, 0.55], ['Lady Ashgrove', '#c75fb8', 80, 330, 0.45],
+      ['Pip', '#f2c94c', 150, 280, 0.35], ['Dr. Okonkwo', '#4fb3a1', 330, 0, 0.4], ['Wren', '#9fb4ff', 360, 0, 0.5],
+      ['Old Tom', '#a08a6e', 0, 90, 0.3], ['Vesper', '#ff7aa8', 380, 0, 0.5], ['Corvin Black', '#7d8aa0', 60, 240, 0.25],
+      ['Saoirse', '#5fd08a', 220, 0, 0.22], ['Hollis', '#e3b07a', 30, 120, 0.2], ['Kestrel', '#7aa6c2', 270, 0, 0.2],
+      ['Madame Lune', '#b48cff', 180, 300, 0.18], ['Tamsin Rook', '#d96a8f', 340, 0, 0.2], ['Ilya', '#8fc0e8', 100, 200, 0.14],
+      ['Fen', '#9bc46b', 290, 0, 0.12], ['Oriel', '#e6c46e', 395, 0, 0.3], ['Grey Warden', '#9a9a9a', 0, 60, 0.12]
+    ];
+    const off = new Set();
+    for (let d = 140; d <= 146; d++) off.add(d);
+    for (let d = 0; d < N - 6; d++) { const dow = new Date(end - (N - 1 - d) * 864e5).getUTCDay(); if (r() < ((dow === 0 || dow === 6) ? 0.07 : 0.17)) off.add(d); }
+    const chars = CH.map(([name, aura, start, stop, lv], i) => {
+      const ph = r() * 6, user = [];
+      for (let d = 0; d < N; d++) {
+        if (off.has(d) || d < start || (stop && d > stop)) { user.push(0); continue; }
+        const dow = new Date(end - (N - 1 - d) * 864e5).getUTCDay(), we = dow === 0 || dow === 5 || dow === 6;
+        const g = 0.55 + 0.45 * d / (N - 1);
+        user.push(r() < 0.4 ? 0 : Math.round(lv * 9 * g * (we ? 1.5 : 1) * (0.3 + r() * 1.4) * (1 + 0.45 * Math.sin(d / 13 + ph))));
+      }
+      return { name, aura, start, user, i };
+    });
+    // the models writing the replies: name, first day, weight, kept rate, latency ms, tokens/s, blended $ per million
+    const MOD = [['claude sonnet 5.5', 0, 0.45, 0.82, 2900, 58, 1.1], ['deepseek v4 pro', 0, 0.22, 0.74, 4100, 41, 0.3], ['kimi k3.1 pro', 200, 0.2, 0.69, 3600, 47, 0.55], ['gemini 4 argon', 250, 0.12, 0.71, 2400, 72, 0.9], ['claude opus 5.5', 120, 0.08, 0.88, 5200, 39, 2.8], ['grok 4.7', 330, 0.07, 0.58, 3100, 64, 1.4], ['glm 5.3 flash', 60, 0.05, 0.66, 1800, 95, 0.22]];
+    // features: share of chat tokens, tokens per call
+    const FEAT = [['chat', 1, 9000], ['summary', 0.09, 6000], ['memory', 0.06, 3500], ['recap', 0.03, 7000], ['arena', 0.04, 9000], ['impersonate', 0.015, 2500], ['cocreator', 0.02, 11000], ['persona', 0.01, 5000], ['groupDirector', 0.012, 1500]];
+    const days = [];
+    for (let d = 0; d < N; d++) {
+      const user = chars.reduce((a, c) => a + c.user[d], 0), replies = user, swipes = Math.round(replies * (1.22 + r() * 0.16));
+      const live = MOD.filter((m) => d >= m[1]), wsum = live.reduce((a, m) => a + m[2], 0);
+      const bym = {}; live.forEach((m) => { bym[m[0]] = swipes * m[2] / wsum; });
+      const rate = live.reduce((a, m) => a + m[6] * m[2], 0) / wsum;
+      const chatTok = swipes * 9000 / 1e6;
+      const feat = {}, fcalls = {};
+      let est = 0;
+      if (d < REC) {
+        // before the ledger only the transcripts speak: chat swipes, a few with no provider count
+        if (swipes) { const miss = 0.08 + r() * 0.06; feat.chat = chatTok * (1 - miss); fcalls.chat = Math.round(swipes * (1 - miss)); est = swipes * miss * 420 / 1e6; }
+      } else if (swipes) {
+        FEAT.forEach(([f, share, size]) => { const burst = (f === 'arena' || f === 'cocreator') ? (r() < 0.12 ? 4 + r() * 6 : 0) : 0.6 + r() * 0.8; const t = f === 'chat' ? chatTok : chatTok * share * burst; if (t > 0) { feat[f] = t; fcalls[f] = Math.max(1, Math.round(t * 1e6 / size)); } });
+        est = swipes * 0.01 * 420 / 1e6;
+      }
+      days.push({ user, replies, swipes, bym, rate, feat, fcalls, est });
+    }
+    return (this._d = { chars, days, N, end, MOD });
+  }
+  renderVals() {
+    const { chars, days, N, end, MOD } = this.data();
+    const { tab, range, allCast, iso, hov, bh, hh } = this.state;
+    const M = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const MF = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+    const WD = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const WDF = ['sundays', 'mondays', 'tuesdays', 'wednesdays', 'thursdays', 'fridays', 'saturdays'];
+    const day = (d) => new Date(end - (N - 1 - d) * 864e5);
+    const dl = (d) => { const x = day(d); return x.getUTCDate() + ' ' + M[x.getUTCMonth()]; };
+    const dly = (d) => dl(d) + ' ' + day(d).getUTCFullYear();
+    const fmt = (v) => v >= 1000 ? (v / 1000).toFixed(2) + 'b' : v >= 100 ? v.toFixed(0) + 'm' : v >= 1 ? v.toFixed(1) + 'm' : v > 0 ? Math.max(1, Math.round(v * 1000)) + 'k' : '0';
+    const ax = (v) => v >= 1000 ? +(v / 1000).toFixed(2) + 'b' : v >= 1 ? +v.toFixed(1) + 'm' : +(v * 1000).toFixed(0) + 'k';
+    const num = (x) => Math.round(x).toLocaleString('en-US');
+    const short = (x) => x >= 10000 ? (x / 1000).toFixed(1) + 'k' : num(x);
+    const money = (x) => x >= 100 ? '$' + Math.round(x).toLocaleString('en-US') : '$' + x.toFixed(2);
+    const lum = (h) => { const v = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((c) => c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const portrait = (c) => 'radial-gradient(120% 80% at 50% 32%,' + c + '66 0%,' + c + '26 45%,#070707 100%)';
+    const first = (nm) => /^(The|Dr\.|Lady|Captain|Old|Madame) /.test(nm) ? nm.split(' ').slice(1).join(' ') : nm.split(' ')[0];
+    const n = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : N, s0 = N - n;
+    const sum = (f) => { let t = 0; for (let d = s0; d < N; d++) t += f(days[d], d); return t; };
+    const dayTok = (x) => Object.values(x.feat).reduce((a, b) => a + b, 0);
+
+    // header
+    const userM = sum((x) => x.user), replies = sum((x) => x.replies), swipes = sum((x) => x.swipes);
+    const tok = sum(dayTok), est = sum((x) => x.est), gens = sum((x) => Object.values(x.fcalls).reduce((a, b) => a + b, 0));
+    const cost = sum((x) => dayTok(x) * x.rate);
+    const castAll = chars.map((c) => { let t = 0; for (let d = s0; d < N; d++) t += c.user[d]; return { ...c, rep: t, first: c.user.findIndex((v) => v > 0) }; }).filter((c) => c.rep > 0).sort((a, b) => b.rep - a.rep);
+    const chatsOf = (c) => Math.max(1, Math.round(c.rep / 34));
+    const chatsN = castAll.reduce((a, c) => a + chatsOf(c), 0), groupsN = Math.max(1, Math.round(9 * (n / N)));
+    const st = { tok: fmt(tok), gens: num(gens), est: fmt(est), msgs: num(userM + replies), you: num(userM), chats: num(chatsN + groupsN), groups: groupsN, swipes: num(swipes), replies: num(replies), cost: money(cost), perM: '$' + (tok ? cost / tok : 0).toFixed(2) + ' per million' };
+    const sp = []; const per = Math.max(1, Math.ceil(n / 40));
+    for (let d = s0; d < N; d += per) { let t = 0; for (let k = d; k < Math.min(N, d + per); k++) t += dayTok(days[k]); sp.push(t); }
+    const spMax = Math.max(0.001, ...sp);
+    const spark = sp.map((v, i) => (i ? 'L' : 'M') + (sp.length > 1 ? i / (sp.length - 1) * 200 : 0).toFixed(1) + ',' + (42 - v / spMax * 38).toFixed(1)).join(' ');
+
+    // the cast
+    const top = castAll[0];
+    const sparkOf = (c) => { const pts = []; for (let k = 11; k >= 0; k--) { let t = 0; for (let d = Math.max(0, N - (k + 1) * 30); d < N - k * 30; d++) t += c.user[d]; pts.push(t); } const mx = Math.max(1, ...pts); return pts.map((v, i) => (i ? 'L' : 'M') + (i / 11 * 188).toFixed(1) + ',' + (22 - v / mx * 20).toFixed(1)).join(' '); };
+    const cast = castAll.slice(1, allCast ? castAll.length : 17).map((c, i) => ({ name: c.name, aura: c.aura, bg: portrait(c.aura), rank: '#' + (i + 2), replies: short(c.rep) + ' replies' }));
+
+    // month by month, week by week on shorter windows, day by day on the last week
+    const bks = [];
+    if (n <= 7) { for (let d = s0; d < N; d++) bks.push({ a: d, b: d, label: WD[day(d).getUTCDay()], title: WD[day(d).getUTCDay()] + ' ' + dly(d), part: false }); }
+    else if (n <= 90) { for (let e = N - 1; e >= s0; e -= 7) { const a = Math.max(s0, e - 6); bks.unshift({ a, b: e, label: dl(a), title: 'week of ' + dly(a), part: e - a < 6 }); } }
+    else { let d = s0; while (d < N) { const x = day(d), mo = x.getUTCMonth(), yr = x.getUTCFullYear(); let e = d; while (e + 1 < N && day(e + 1).getUTCMonth() === mo) e++; const len = new Date(Date.UTC(yr, mo + 1, 0)).getUTCDate(); bks.push({ a: d, b: e, label: (mo === 0 || !bks.length) ? M[mo] + ' ' + String(yr).slice(2) : M[mo], title: MF[mo] + ' ' + yr, part: e - d + 1 < len, cur: e === N - 1, len }); d = e + 1; } }
+    const bdata = bks.map((k) => {
+      let tot = 0; const pc = chars.map(() => 0);
+      for (let d = k.a; d <= k.b; d++) { tot += days[d].user * 2; chars.forEach((c, i) => { pc[i] += c.user[d] * 2; }); }
+      const tops = pc.map((v, i) => [v, i]).filter((x) => x[0] > 0).sort((a, b) => b[0] - a[0]).slice(0, 3);
+      const proj = k.cur && k.part && k.len ? tot / (k.b - k.a + 1) * k.len : 0;
+      return { ...k, tot, tops, proj };
+    });
+    const full = bdata.filter((k) => !k.part), best = (full.length ? full : bdata).reduce((a, k) => (k.tot > a.tot ? k : a), bdata[0]);
+    const maxT = Math.max(1, ...bdata.map((k) => Math.max(k.tot, k.proj)));
+    const unit = n <= 7 ? 'day' : n <= 90 ? 'week' : 'month';
+    const bk = {
+      title: unit + ' by ' + unit, gap: bdata.length > 12 ? 10 : 16,
+      bestK: 'busiest ' + unit, bestL: unit === 'day' ? WD[day(best.a).getUTCDay()] + ' ' + dl(best.a) : unit === 'week' ? 'w/c ' + dl(best.a) : best.title, bestV: num(best.tot),
+      items: bdata.map((k, i) => {
+        const c = k.tops.length ? chars[k.tops[0][1]] : { aura: '#808080', name: '—' };
+        return { tot: k.tot ? short(k.tot) : '', h: Math.max(3, k.tot / maxT * 120).toFixed(0), wh: Math.max(3, Math.max(k.tot, k.proj) / maxT * 120).toFixed(0), ghost: k.proj > 0, c: c.aura, top: k === best ? '#ffffff' : c.aura, op: k.part && !k.proj ? '.5' : '1', lc: k === best ? '#ffffff' : '#9a9a9a', label: k.label, mc: k.cur || (unit !== 'month' && k.b === N - 1) ? '#ffffff' : '#c4c4c4', who: first(c.name), hover: () => { if (this.state.bh !== i) this.setState({ bh: i }); } };
+      })
+    };
+    const showBk = bh != null && bh < bdata.length;
+    let btip = { pos: '', title: '', tot: '', top: [] };
+    if (showBk) { const k = bdata[bh], x = (bh + 0.5) / bdata.length * 100; btip = { pos: x > 60 ? 'right:calc(' + (100 - x).toFixed(2) + '% + 24px)' : 'left:calc(' + x.toFixed(2) + '% + 24px)', title: k.title + (k.part ? (k.cur ? ' · so far' + (k.proj ? ', on pace for ' + num(k.proj) : '') : ' · partial') : ''), tot: num(k.tot) + ' messages', top: k.tops.map(([v, i]) => ({ name: chars[i].name, c: chars[i].aura, v: num(v) })) }; }
+
+    // tokens a day, by feature
+    const FL = { chat: 'chat', summary: 'summaries', memory: 'memory', recap: 'recaps', arena: 'arena', impersonate: 'impersonation', cocreator: 'co-creator', persona: 'persona derivation', groupDirector: 'group director' };
+    const FC = { chat: '#00c2c2', summary: '#c8e600', memory: '#ff1f6f', recap: '#3d8eff', arena: '#ff4d00', impersonate: '#2e9e6b', cocreator: '#c45fb0', persona: '#e0a030', groupDirector: '#e8e8e8' };
+    const ORDER = Object.keys(FL);
+    const fT = {}, fC = {};
+    for (let d = s0; d < N; d++) { Object.entries(days[d].feat).forEach(([f, v]) => { fT[f] = (fT[f] || 0) + v; }); Object.entries(days[d].fcalls).forEach(([f, v]) => { fC[f] = (fC[f] || 0) + v; }); }
+    const feats0 = ORDER.filter((f) => fT[f] > 0);
+    const isoOn = iso && fT[iso] ? iso : null;
+    const raw = []; let idle = 0, started = false;
+    for (let d = s0; d < N; d++) {
+      const t = dayTok(days[d]);
+      if (t <= 0) { if (started) idle++; continue; }
+      if (idle) { if (idle >= 3) raw.push({ quiet: true, a: d - idle, days: idle }); else for (let x = d - idle; x < d; x++) raw.push({ d: x, t: 0 }); idle = 0; }
+      started = true; raw.push({ d, t });
+    }
+    const mxv = Math.max(0.001, ...raw.filter((x) => !x.quiet).map((x) => x.t)), mag = Math.pow(10, Math.floor(Math.log10(mxv)));
+    const step = [0.1, 0.125, 0.15, 0.2, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 5, 7.5, 10].map((x) => x * mag).find((s) => s * 3 >= mxv * 1.05) || mag, topY = step * 3, H = 190;
+    const units = raw.map((x) => (x.quiet ? 2.4 : 1)), U = Math.max(1, units.reduce((a, b) => a + b, 0));
+    let acc = 0; const mid = raw.map((_, i) => { const m = (acc + units[i] / 2) / U * 100; acc += units[i]; return m; });
+    const cols = raw.map((x, i) => {
+      const hover = () => { if (this.state.hov !== i) this.setState({ hov: i }); };
+      if (x.quiet) return { quiet: true, day: false, qd: x.days + 'd', segs: [], hover };
+      const fd = days[x.d].feat;
+      return { quiet: false, day: true, qd: '', hover, segs: feats0.map((f) => ({ h: (fd[f] || 0) / topY * H, c: isoOn && isoOn !== f ? 'rgba(255,255,255,.09)' : FC[f] })).filter((q) => q.h >= 0.4).map((q) => ({ h: q.h.toFixed(1), c: q.c })).reverse() };
+    });
+    const xl = [];
+    raw.forEach((x, i) => {
+      if (x.quiet) return;
+      const dt = day(x.d);
+      if (n <= 7) xl.push({ x: mid[i].toFixed(2), t: dl(x.d) });
+      else if (n <= 30) { if (dt.getUTCDay() === 1) xl.push({ x: mid[i].toFixed(2), t: dl(x.d) }); }
+      else { const pv = raw.slice(0, i).reverse().find((y) => !y.quiet); if (!pv || day(pv.d).getUTCMonth() !== dt.getUTCMonth()) xl.push({ x: mid[i].toFixed(2), t: dt.getUTCMonth() === 0 ? String(dt.getUTCFullYear()) : M[dt.getUTCMonth()] }); }
+    });
+    const showTip = hov != null && hov < raw.length;
+    let tip = { pos: '', date: '', tot: '', rows: [] };
+    if (showTip) {
+      const x = raw[hov], hx = mid[hov], pos = hx > 60 ? 'right:calc(' + (100 - hx).toFixed(2) + '% + 18px)' : 'left:calc(' + hx.toFixed(2) + '% + 18px)';
+      if (x.quiet) tip = { pos, date: dl(x.a) + ' – ' + dl(x.a + x.days - 1), tot: x.days + ' quiet days', rows: [] };
+      else { const fd = days[x.d].feat; tip = { pos, date: WD[day(x.d).getUTCDay()] + ' ' + dl(x.d), tot: fmt(x.t) + ' tokens', rows: feats0.filter((f) => fd[f] > 0).sort((a, b) => fd[b] - fd[a]).map((f) => ({ label: FL[f], c: FC[f], v: fmt(fd[f]) })) }; }
+    }
+    const fmax = Math.max(0.001, ...feats0.map((f) => fT[f]));
+    const feats = feats0.slice().sort((a, b) => fT[b] - fT[a]).map((f) => ({ label: FL[f], c: FC[f], w: Math.max(1.5, fT[f] / fmax * 100).toFixed(1), tok: fmt(fT[f]), calls: num(fC[f]) + ' calls', op: isoOn && isoOn !== f ? '.3' : '1' }));
+    const oc = { ok: (gens ? 97.1 : 0).toFixed(1) + '%', cancelled: num(gens * 0.021), failed: num(gens * 0.008) };
+
+    // who's doing the writing
+    const FAM = { claude: ['#D97757', '#e8906f'], deepseek: ['#4D6BFE', '#7d93ff'], kimi: ['#007CFF', '#4aa0ff'], gemini: ['grad', '#b39be0'], grok: ['#e8e8e8', '#e8e8e8'], glm: ['#8a8576', '#aaa597'] };
+    const sw = {}; for (let d = s0; d < N; d++) Object.entries(days[d].bym).forEach(([m, v]) => { sw[m] = (sw[m] || 0) + v; });
+    const ml = MOD.filter((m) => sw[m[0]] >= 0.5).sort((a, b) => sw[b[0]] - sw[a[0]]);
+    const swMax = Math.max(1, ...ml.map((m) => sw[m[0]]));
+    const mods = ml.map(([name, , , kept, lat, tps], i) => {
+      const [c0, txt] = FAM[name.split(' ')[0]], grad = c0 === 'grad', c = grad ? '#9177C7' : c0;
+      return { rank: i + 1, name, txt, c, fill: grad ? 'linear-gradient(90deg,#4796E3,#9177C7,#CA6673)' : c, tc: grad || lum(c) <= 0.179 ? '#ffffff' : '#0a0a0a', w: Math.max(1.5, sw[name] / swMax * 100).toFixed(1), swipes: num(sw[name]), kept: Math.round(kept * 100) + '%', kc: kept >= 0.8 ? '#7cf0b4' : kept < 0.65 ? '#ffb000' : '#c4c4c4', lat: (lat / 1000).toFixed(1) + 's', tps: tps + ' t/s' };
+    });
+
+    // when you play: one 24-hour chart
+    const HP = [5, 3, 1.5, 0.6, 0.2, 0.1, 0.1, 0.2, 0.4, 0.6, 0.8, 1, 1.2, 1.3, 1.4, 1.6, 2, 2.6, 3.4, 4.6, 6, 7.5, 8.6, 8];
+    const hsum = HP.reduce((a, b) => a + b, 0), hmax = Math.max(...HP), peakH = HP.indexOf(hmax), msgs = userM * 2;
+    const night = HP.reduce((a, v, h) => a + (h < 6 || h >= 22 ? v : 0), 0) / hsum;
+    const hours = HP.map((v, h) => { const nt = h < 6 || h >= 22, c = nt ? '#3d8eff' : '#c2ee4a'; return { h: (v / hmax * 100).toFixed(1), c, top: h === peakH ? '#ffffff' : c, op: hh == null || hh === h ? '1' : '.35', l: h % 3 === 0 ? String(h).padStart(2, '0') : '', lc: h === peakH ? '#ffffff' : '#808080', hover: () => { if (this.state.hh !== h) this.setState({ hh: h }); } }; });
+    const showH = hh != null && hh >= 0 && hh < 24;
+    let htip = { pos: '', title: '', v: '', share: '' };
+    if (showH) { const x = (hh + 0.5) / 24 * 100; htip = { pos: x > 60 ? 'right:calc(' + (100 - x).toFixed(2) + '% + 16px)' : 'left:calc(' + x.toFixed(2) + '% + 16px)', title: String(hh).padStart(2, '0') + ':00 – ' + String((hh + 1) % 24).padStart(2, '0') + ':00', v: num(msgs * HP[hh] / hsum) + ' messages', share: (HP[hh] / hsum * 100).toFixed(1) + '% of your messages' }; }
+    const wdT = [0, 0, 0, 0, 0, 0, 0]; for (let d = s0; d < N; d++) wdT[day(d).getUTCDay()] += days[d].user;
+    const wBest = wdT.indexOf(Math.max(...wdT));
+    const on = (d) => days[d].user > 0;
+    let cur = 0; for (let d = N - 1; d >= 0 && on(d); d--) cur++;
+    let run = 0, bestRun = 0; for (let d = 0; d < N; d++) { run = on(d) ? run + 1 : 0; bestRun = Math.max(bestRun, run); }
+    let act = 0, busy = s0; for (let d = s0; d < N; d++) { if (on(d)) act++; if (days[d].user > days[busy].user) busy = d; }
+    const when = { wd: WDF[wBest], peak: String(peakH).padStart(2, '0') + ':00', night: Math.round(night * 100) + '%', stats: [{ v: cur + ' days', k: 'current streak' }, { v: bestRun + ' days', k: 'longest streak' }, { v: num(act) + ' of ' + num(n), k: 'active days' }, { v: dl(busy), k: 'busiest day · ' + num(days[busy].user * 2) + ' messages' }] };
+
+    // how you play: library-wide, all time
+    const you = 182, them = 1240, rr = 0.23;
+    const hp = {
+      you: num(you), them: num(them), youW: (you / them * 100).toFixed(1), themW: '100', ratio: (them / you).toFixed(1) + '×', longest: num(9812), aura: top ? top.aura : '#c2ee4a',
+      reroll: Math.round(rr * 100) + '%', rerolls: num(swipes - replies), dots: [0, 1, 2, 3].map((i) => ({ c: i < Math.round(rr * 4) ? '#c2ee4a' : 'rgba(255,255,255,.12)', sh: i < Math.round(rr * 4) ? '0 0 8px #c2ee4a' : 'none' })),
+      reason: '31%', reasonDash: (0.31 * 88).toFixed(1) + ' 88',
+      stats: [{ v: '47', k: 'branched chats' }, { v: '12', k: 'chats in the trash' }, { v: '9', k: 'co-creator sessions' }, { v: num(1204), k: 'longest chat · messages' }]
+    };
+    const castTot = chars.filter((c) => c.user.some((v) => v > 0)).length;
+    return {
+      wash: (top ? top.aura : '#c2ee4a') + '1c', spark,
+      nav: ['overview', 'models', 'compare', 'families', 'trends', 'projects', 'activity', 'wackcode', 'wackchatter'].map((l) => ({ label: l, on: l === tab ? '1' : '0', pick: () => this.setState({ tab: l }) })),
+      ranges: ['7d', '30d', '90d', 'all'].map((l) => ({ label: l, on: l === range ? '1' : '0', pick: () => this.setState({ range: l, hov: null, bh: null, hh: null }) })),
+      sub: castTot + ' characters · since ' + dly(0) + ' · main library', st,
+      hasTop: !!top, top: top ? { name: top.name, aura: top.aura, bg: portrait(top.aura), replies: num(top.rep), chats: num(chatsOf(top)), since: dly(Math.max(0, top.first)), spark: sparkOf(top) } : { name: '', aura: '#ffffff', bg: '', replies: '', chats: '', since: '', spark: '' },
+      cast, castN: castAll.length, castLbl: castAll.length > 17 ? (allCast ? 'show the top 17' : 'show all ' + castAll.length) : '', toggleCast: () => this.setState({ allCast: !allCast }),
+      bk, showBk, btip, bkOut: () => this.setState({ bh: null }),
+      legend: feats0.map((f) => ({ label: FL[f], c: FC[f], op: isoOn && isoOn !== f ? '.4' : '1', pressed: isoOn === f ? 'true' : 'false', pick: () => this.setState({ iso: this.state.iso === f ? null : f }) })),
+      yl: [3, 2, 1, 0].map((j) => (j ? ax(step * j) : '0')), gap: raw.length > 120 ? 1 : raw.length > 60 ? 2 : raw.length > 20 ? 4 : 12,
+      cols, xl: xl.filter((l) => +l.x > 2 && +l.x < 97), showTip, tip, unhov: () => this.setState({ hov: null }),
+      mods, modN: mods.length, feats, featN: feats.length, oc, hours, showH, htip, hOut: () => this.setState({ hh: null }), when, hp
+    };
+  }
+}
+</script>
+</body>
+</html>

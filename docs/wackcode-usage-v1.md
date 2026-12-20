@@ -24,6 +24,10 @@ every record of a session shares its `mode`. Mode is orthogonal to purpose: `pur
 with `mode: chat` is a Chat mode turn, while `purpose: chat` with `mode: code` (or absent)
 is a Code mode turn.
 
+The purpose and mode lists can grow: a new value is an additive change, not a new version.
+Readers store a value they don't recognise as written (an empty one is invalid), so a newer
+WackCode never stalls an older TokenTrail.
+
 `tokens` contains nonnegative integers `input`, `output`, `cache_read`, `cache_write`.
 Input excludes both cache categories; output includes reasoning. These four categories
 are additive. Null means the provider exposed no usable counts, never estimated usage.

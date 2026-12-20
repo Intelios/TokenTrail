@@ -1,0 +1,4 @@
+# Matches Rune's own pin; bump together with the Rune rev.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

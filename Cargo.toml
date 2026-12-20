@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "2.0.0-dev"
+authors = ["Intelios"]
+license = "MIT"
+
+[workspace.dependencies]
+tokentrail-core = { path = "crates/core" }
+# List prices from models.dev, shared with the other Wack apps. Follows WackCore's main, never a
+# pinned commit: `cargo update -p wackcore-catalog -p wackcore-logos` brings the latest. Then run the
+# `price_audit` example on a copied database.
+wackcore-catalog = { git = "https://github.com/Intelios/WackCore", branch = "main", default-features = false }
+# Each model's logo, from the same repository.
+wackcore-logos = { git = "https://github.com/Intelios/WackCore", branch = "main" }
+# Rune is pre-release: pin one `dev` rev and bump it deliberately (see AGENTS.md).
+rune = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a" }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "c0929cf01c5f910e68aff025c488c9bd97d1fe1a", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies (Rune, SQLite) optimised in dev so debug builds draw smoothly.
+# opt-level 2, not 1: Rune notes a rustc 1.99.1 aarch64 miscompile at opt-level 1.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+opt-level = 2
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

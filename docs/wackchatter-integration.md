@@ -31,7 +31,8 @@ For aura display TokenTrail reads only `dialogueColors` from the library's setti
 read-only: custom colour lists by those identities; portrait-derived colours are extracted
 from the stripped portrait instead.
 
-`tokentrail://wackchatter?library=<id>&character=<optional-id>` opens the Stats destination.
+`tokentrail://wackchatter?library=<id>&character=<optional-id>` opens the Stats destination,
+or that character's card in it.
 `~/.wackchatter/runtime.json` contains `{version:1, libraryId, apiUrl, frontendUrl}` for
 the running normal library. It is separate from library.json, follows relocation, and
 is never published by WC_DATA_DIR scratch launches. GET /api/integration returns the

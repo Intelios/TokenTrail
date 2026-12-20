@@ -1,0 +1,40 @@
+[package]
+name = "tokentrail"
+description = "One dashboard for all the AI tokens you burn while coding."
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition = "2024"
+
+[dependencies]
+tokentrail-core.workspace = true
+rune.workspace = true
+jiff = "0.2"
+dirs = "6"
+url = "2"
+
+# The Windows installer is the app's own exe with the files packed behind it:
+# `main` unpacks them when it is run as setup (`rune bundle --format win-setup`).
+[target.'cfg(windows)'.dependencies]
+rune-update = { workspace = true, features = ["win-install"] }
+
+# `build.rs` gives the Windows exe its icon, version and manifest.
+[target.'cfg(windows)'.build-dependencies]
+rune-update = { workspace = true, features = ["win-resources"] }
+
+[dev-dependencies]
+# `Tx::at`, to call `poll` at a chosen clock in tests.
+rune = { workspace = true, features = ["test-support"] }
+
+# `rune bundle` (see AGENTS.md). Each system's icon and formats are passed on the
+# command line by `.github/workflows/build.yml`; these are the Mac's.
+[package.metadata.rune.bundle]
+name = "TokenTrail"
+id = "com.tokentrail.app"
+icon = "assets/icons/icon.icns"
+category = "public.app-category.developer-tools"
+copyright = "© Intelios. MIT licensed."
+publisher = "CN=Intelios"
+schemes = ["tokentrail"]
+# The prices built in are models.dev's and most logos Lobe Icons' (both MIT).
+resources = ["assets/LICENSE.models.dev", "assets/LICENSE.lobe-icons"]

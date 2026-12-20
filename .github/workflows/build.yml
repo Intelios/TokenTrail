@@ -3,7 +3,8 @@
 #
 # Opt-in per release: put <!-- build --> anywhere in the release notes before
 # publishing. To build a release that's already out, run this workflow from the
-# Actions tab and enter its tag.
+# Actions tab and enter its tag. Leave the tag empty to try the build on the
+# branch you pick: the installers are kept on the run and no release is touched.
 
 name: Build
 
@@ -13,8 +14,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build (e.g. 1.11)
-        required: true
+        description: Release tag to build (e.g. 2.0), or empty for a trial build
+        required: false
 
 permissions:
   contents: write
@@ -30,49 +31,91 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout
         uses: actions/checkout@v5
         with:
           ref: ${{ env.TAG }}
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
+      # The toolchain is the one rust-toolchain.toml pins.
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup show
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      # Rune's own bundler, at the revision the app is pinned to.
+      - name: Install the bundler
+        run: |
+          rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "$rev" rune-cli
+
+      # The release's tag names the version; a trial build keeps the workspace's.
+      - name: Choose the version
+        run: |
+          echo "TOKENTRAIL_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "NAME=TokenTrail-${TAG:-trial}" >> "$GITHUB_ENV"
 
       # Ad-hoc signed: not notarized, but macOS lets users open it from
       # System Settings › Privacy & Security instead of calling it damaged.
+      # The disk image is made here because Rune's own has no Applications
+      # folder to drag the app to.
       - name: Build macOS disk image
         if: runner.os == 'macOS'
-        run: bun run tauri build --bundles dmg --ci --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
+        run: |
+          rune bundle -p tokentrail --format app --sign-identity - --out-dir dist \
+            ${TOKENTRAIL_VERSION:+--version "$TOKENTRAIL_VERSION"}
+          mkdir dist/dmg
+          mv dist/TokenTrail.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          codesign --verify --deep --strict dist/dmg/TokenTrail.app
+          hdiutil create -volname TokenTrail -srcfolder dist/dmg -format UDZO "$NAME-macos.dmg"
 
       - name: Build Windows installer
         if: runner.os == 'Windows'
-        run: bun run tauri build --bundles nsis --ci
+        run: |
+          rune bundle -p tokentrail --format win-setup --icon crates/app/assets/icons/icon.ico --out-dir dist \
+            ${TOKENTRAIL_VERSION:+--version "$TOKENTRAIL_VERSION"}
+          mv dist/*-setup.exe "$NAME-windows-setup.exe"
+
+      # Install it for real, check what landed, and take it off again.
+      - name: Try the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Run($exe, $arguments) {
+            $p = Start-Process $exe -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$exe $arguments exited with $($p.ExitCode)" }
+          }
+          $app = "$env:LOCALAPPDATA\Programs\TokenTrail\tokentrail.exe"
+          $entry = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.tokentrail.app"
+          Run (Resolve-Path "$env:NAME-windows-setup.exe").Path "--quiet --no-launch"
+          if (-not (Test-Path $app)) { throw "nothing was installed at $app" }
+          if (-not (Test-Path $entry)) { throw "the app is missing from Installed apps" }
+          (Get-Item $app).VersionInfo | Format-List ProductName, FileVersion, CompanyName
+          if ((Get-Item $app).VersionInfo.ProductName -ne "TokenTrail") { throw "the exe has no version details" }
+          Run $app "--uninstall --quiet"
+          foreach ($i in 1..30) { if (Test-Path $app) { Start-Sleep 1 } }
+          if (Test-Path $app) { throw "uninstalling left $app behind" }
 
       - name: Attach to release
-        shell: bash
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            src=$(ls src-tauri/target/release/bundle/dmg/*.dmg)
-            dest="TokenTrail-$TAG-macos.dmg"
-          else
-            src=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe)
-            dest="TokenTrail-$TAG-windows-setup.exe"
-          fi
-          cp "$src" "$dest"
-          gh release upload "$TAG" "$dest" --clobber -R "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" "$NAME"-* --clobber -R "$GITHUB_REPOSITORY"
+
+      - name: Keep the trial build
+        if: env.TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}-${{ runner.os }}
+          path: ${{ env.NAME }}-*
+          if-no-files-found: error
 
   rebuild-site:
     needs: build
+    if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-latest
     steps:
       - name: Trigger website rebuild

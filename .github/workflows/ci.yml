@@ -1,0 +1,28 @@
+# TokenTrail 2: test the core on every push, and keep the app building on
+# macOS (where it is designed) and Windows (so platform code never rots).
+name: CI
+
+on:
+  push:
+    branches: [tokentrail2]
+  pull_request:
+    branches: [tokentrail2]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the toolchain Rune needs; rustup installs it.
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Core tests (collectors, store, import, queries)
+        run: cargo test -p tokentrail-core
+      - name: App tests (headless UI)
+        run: cargo test -p tokentrail
+      - name: Build the app
+        run: cargo build -p tokentrail
