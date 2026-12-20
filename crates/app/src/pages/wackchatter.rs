@@ -29,19 +29,22 @@ const CHART_H: f32 = 190.0;
 const HOUR_H: f32 = 150.0;
 const BUCKET_H: f32 = 132.0;
 const TOP_CARD_W: f32 = 216.0;
-const FEATURE_LABELS: [(&str, &str); 9] = [
-    ("chat", "chat"),
-    ("summary", "summaries"),
-    ("memory", "memory"),
-    ("recap", "recaps"),
-    ("arena", "arena"),
-    ("impersonate", "impersonation"),
-    ("cocreator", "co-creator"),
-    ("persona", "persona derivation"),
-    ("groupDirector", "group director"),
-];
-const FEATURE_COLORS: [u32; 9] = [
-    0x00c2c2, 0xc8e600, 0xff1f6f, 0x3d8eff, 0xff4d00, 0x2e9e6b, 0xc45fb0, 0xe0a030, 0xe8e8e8,
+/// Each feature's name and colour. The stack draws them in the core's
+/// `FEATURE_ORDER`, so neighbours there are kept apart here.
+const FEATURES: [(&str, &str, u32); 13] = [
+    ("chat", "chat", 0x00c2c2),
+    ("summary", "summaries", 0xc8e600),
+    ("memory", "memory", 0xff1f6f),
+    ("recap", "recaps", 0x3d8eff),
+    ("arena", "arena", 0xff4d00),
+    ("impersonate", "impersonation", 0x2e9e6b),
+    ("cocreator", "co-creator", 0xc45fb0),
+    ("cocreatorSideChat", "co-creator side chat", 0xf0a8e0),
+    ("persona", "persona derivation", 0xe0a030),
+    ("groupDirector", "group director", 0xe8e8e8),
+    ("groupProfiles", "group profiles", 0x9fb4d8),
+    ("presetCocreator", "preset co-creator", 0x7c5cff),
+    ("presetTest", "preset tests", 0xff9478),
 ];
 
 pub(super) fn lime() -> Color {
@@ -67,19 +70,11 @@ fn rgb(hex: u32) -> Color {
 }
 
 fn feature_label(name: &str) -> String {
-    FEATURE_LABELS
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, label)| (*label).to_string())
-        .unwrap_or_else(|| name.to_string())
+    FEATURES.iter().find(|f| f.0 == name).map_or(name, |f| f.1).to_string()
 }
 
 fn feature_color(name: &str) -> Color {
-    FEATURE_LABELS
-        .iter()
-        .position(|(key, _)| *key == name)
-        .map(|i| rgb(FEATURE_COLORS[i]))
-        .unwrap_or(Color::srgb(0x8a8578))
+    FEATURES.iter().find(|f| f.0 == name).map_or(Color::srgb(0x8a8578), |f| rgb(f.2))
 }
 
 pub(super) fn character_color(lib: Option<&WackChatterLibrary>, id: &str) -> Color {
@@ -1177,7 +1172,7 @@ pub(super) fn feature_rows(s: &State, features: &[WackFeature]) -> Vec<El> {
                         })),
                 )
                 .child(
-                    text(format!("{} calls", format::grouped(f.calls)))
+                    text(format!("{} {}", format::grouped(f.calls), if f.calls == 1 { "call" } else { "calls" }))
                         .font(theme::MONO_XS)
                         .color(theme::dim())
                         .w(74.0),
@@ -1645,4 +1640,17 @@ fn play_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) ->
         .flex_wrap()
         .child(when_section(s, "when you play", &page.when, lime()).child(streaks(s, &page.when)))
         .child(habits_section(s, lib, page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_known_feature_has_its_own_name_and_colour() {
+        let order = tt_core::pages::wackchatter::FEATURE_ORDER;
+        assert_eq!(FEATURES.map(|f| f.0), order);
+        let colors: std::collections::HashSet<u32> = FEATURES.iter().map(|f| f.2).collect();
+        assert_eq!(colors.len(), order.len());
+    }
 }

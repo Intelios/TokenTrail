@@ -23,7 +23,7 @@ use crate::wackchatter::{
 
 /// Known purposes in chart, legend and table order. Unknown additive purposes
 /// follow, largest measured token count first.
-pub const FEATURE_ORDER: [&str; 9] = [
+pub const FEATURE_ORDER: [&str; 13] = [
     "chat",
     "summary",
     "memory",
@@ -31,8 +31,12 @@ pub const FEATURE_ORDER: [&str; 9] = [
     "arena",
     "impersonate",
     "cocreator",
+    "cocreatorSideChat",
     "persona",
     "groupDirector",
+    "groupProfiles",
+    "presetCocreator",
+    "presetTest",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
