@@ -15,7 +15,7 @@ use crate::shell::nav_word;
 use crate::widgets::marks::Tints;
 
 /// Models coloured as on the Models page: by family, the unbranded by rank.
-fn tints(page: &NamesPage) -> Tints {
+fn tints(page: &NamesPage) -> Tints<'_> {
     Tints::new(page.models.iter().filter(|m| !m.hidden).map(|m| m.name.as_str()))
 }
 

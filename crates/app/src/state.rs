@@ -77,7 +77,7 @@ impl Page {
 }
 
 /// What the Models page ranks and measures by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Measure {
     #[default]
     Tokens,
@@ -459,7 +459,7 @@ impl CompareUi {
 }
 
 /// What the Projects table is ordered by, biggest (or latest) first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ProjectsSort {
     Sessions,
     Calls,

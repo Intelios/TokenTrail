@@ -40,7 +40,7 @@ fn pct(v: f64) -> String {
     format!("{:.1}%", v * 100.0)
 }
 
-fn tinted(_s: &State, page: &ComparePage) -> marks::Tints {
+fn tinted<'a>(_s: &State, page: &'a ComparePage) -> marks::Tints<'a> {
     marks::Tints::new(page.catalog.iter().map(|c| c.model.as_str()))
 }
 

@@ -4,6 +4,9 @@
 //! search, and lights its project in the chart when hovered. A row opens the
 //! project's card; its dot pins a colour.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, el, row, text};
 use tt_core::pages::projects::{ProjectRow, ProjectsPage};
 
@@ -370,24 +373,50 @@ fn table(s: &State, page: &ProjectsPage, shown: &[bool], paints: &Paints) -> El 
         .child(heading("last active", Some(ProjectsSort::Last), Align::End));
 
     let now = now_ms();
-    let mut body = col().key("projects/table/rows").w_full().on_hover_change(|s: &mut State, inside, _tx| {
-        if !inside && s.projects.row_hover.is_some() {
-            s.projects.row_hover = None;
-        }
-    });
+    let mut version = DefaultHasher::new();
+    (ui.sort, ui.stack.as_deref(), ui.search.text.trim(), ui.picking.as_deref(), now / 60_000, rows.len()).hash(&mut version);
     for &i in &rows {
-        body = body.child(project_row(s, page, i, paints, &tints, now));
+        let r = &page.rows[i];
+        let c = if paints.named(page, i) { paints.color(page, i) } else { Color::srgb(0x5a5a5a) };
+        (
+            &r.project,
+            &r.name,
+            r.sessions,
+            r.calls,
+            r.tokens,
+            r.cost_usd.map(f64::to_bits),
+            r.last_ts,
+            paints.rows[i].0.as_deref(),
+            [c.r, c.g, c.b, c.a].map(f32::to_bits),
+            ui.stack_of(&r.project, &r.stack),
+        )
+            .hash(&mut version);
+        for (m, _) in r.models.iter().take(2) {
+            (m, tints.of(m)).hash(&mut version);
+        }
+        r.models.len().hash(&mut version);
     }
-    if rows.is_empty() {
-        let q = ui.search.text.trim();
-        body = body.child(
-            text(if q.is_empty() { "no project in this range".to_string() } else { format!("no project matches “{q}”") })
-                .font(theme::CAPTION)
-                .color(theme::dim())
-                .px(10.0)
-                .py(14.0),
-        );
-    }
+    let body = rune::memo("projects/table/rows", version.finish(), || {
+        let mut body = col().key("projects/table/rows").w_full().on_hover_change(|s: &mut State, inside, _tx| {
+            if !inside && s.projects.row_hover.is_some() {
+                s.projects.row_hover = None;
+            }
+        });
+        for &i in &rows {
+            body = body.child(project_row(s, page, i, paints, &tints, now));
+        }
+        if rows.is_empty() {
+            let q = ui.search.text.trim();
+            body = body.child(
+                text(if q.is_empty() { "no project in this range".to_string() } else { format!("no project matches “{q}”") })
+                    .font(theme::CAPTION)
+                    .color(theme::dim())
+                    .px(10.0)
+                    .py(14.0),
+            );
+        }
+        body
+    });
 
     col()
         .key("projects/table")
@@ -501,7 +530,7 @@ pub fn swatches(key: &str, project: &str, gap: f32, close: fn(&mut State)) -> El
     )
 }
 
-fn project_row(s: &State, page: &ProjectsPage, i: usize, paints: &Paints, tints: &Tints, now: i64) -> El {
+fn project_row(s: &State, page: &ProjectsPage, i: usize, paints: &Paints, tints: &Tints<'_>, now: i64) -> El {
     let ui = &s.projects;
     let r = &page.rows[i];
     let unknown = r.project == "unknown";

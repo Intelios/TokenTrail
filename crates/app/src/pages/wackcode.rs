@@ -93,7 +93,7 @@ fn project_colors(page: &WackCodePage) -> ProjectColors {
     ProjectColors::new(page.project_pins.iter().map(String::as_str))
 }
 
-fn tints(page: &WackCodePage) -> Tints {
+fn tints(page: &WackCodePage) -> Tints<'_> {
     Tints::new(page.models.iter().map(|m| m.name.as_str()))
 }
 
@@ -231,21 +231,28 @@ fn sparkline(page: &WackCodePage) -> Option<El> {
     if page.days.len() < 2 {
         return None;
     }
-    let max = page.days.iter().map(|d| d.tokens).max().unwrap_or(0).max(1) as f32;
-    let n = page.days.len();
-    let pts: Vec<[f32; 2]> = page
-        .days
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let x = i as f32 / (n - 1) as f32 * 220.0;
-            let y = 42.0 - d.tokens as f32 / max * 40.0;
-            [x, y]
-        })
-        .collect();
-    let path = columns::smooth(&pts, 42.0);
-    let line = canvas(Shape::new().stroke_path(&path, 1.6, LineCap::Round, cyan()).view_box(220.0, 44.0)).w(168.0).h(34.0);
-    Some(theme::glow(line, cyan(), 5.0).ml(18.0).mb(20.0))
+    let mut h = DefaultHasher::new();
+    page.days.len().hash(&mut h);
+    for d in &page.days {
+        d.tokens.hash(&mut h);
+    }
+    Some(rune::memo("wackcode/sparkline", h.finish(), || {
+        let max = page.days.iter().map(|d| d.tokens).max().unwrap_or(0).max(1) as f32;
+        let n = page.days.len();
+        let pts: Vec<[f32; 2]> = page
+            .days
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let x = i as f32 / (n - 1) as f32 * 220.0;
+                let y = 42.0 - d.tokens as f32 / max * 40.0;
+                [x, y]
+            })
+            .collect();
+        let path = columns::smooth(&pts, 42.0);
+        let line = canvas(Shape::new().stroke_path(&path, 1.6, LineCap::Round, cyan()).view_box(220.0, 44.0)).w(168.0).h(34.0);
+        theme::glow(line, cyan(), 5.0).ml(18.0).mb(20.0)
+    }))
 }
 
 fn stats(s: &State, page: &WackCodePage) -> El {
@@ -449,65 +456,104 @@ fn chart(s: &State, page: &WackCodePage) -> El {
 }
 
 fn purpose_bars(page: &WackCodePage, geo: &Geometry, scale: &Scale, focus: Option<&str>) -> Vec<El> {
+    let mut base_hash = DefaultHasher::new();
+    (scale.top.to_bits(), geo.cols.len(), page.purposes.len()).hash(&mut base_hash);
+    for (k, column) in geo.cols.iter().enumerate() {
+        if let Column::Day(i) = *column {
+            let day = &page.days[i];
+            (k, &day.date, geo.x[k].to_bits(), geo.w[k].to_bits()).hash(&mut base_hash);
+            day.by_purpose.hash(&mut base_hash);
+        }
+    }
+    let base_ver = base_hash.finish();
+
     let mut layers = Vec::new();
     let spread = (geo.cols.len() as f32 * 0.008).min(motion::GROW_SPREAD);
     for (pi, p) in page.purposes.iter().enumerate() {
-        let color = purpose_color(&p.name);
-        let mut slots = Vec::new();
-        for (k, column) in geo.cols.iter().enumerate() {
-            let Column::Day(i) = *column else { continue };
-            let day = &page.days[i];
-            let tokens = day.by_purpose.get(pi).copied().unwrap_or(0);
-            if tokens <= 0 {
-                continue;
-            }
-            let lower: i64 = day.by_purpose.iter().take(pi).sum();
-            let above = day.by_purpose.iter().skip(pi + 1).any(|&v| v > 0);
-            let seg_h = tokens as f32 / scale.top as f32 * CHART_H;
-            let lower_h = lower as f32 / scale.top as f32 * CHART_H;
-            let cum_h = (lower + tokens) as f32 / scale.top as f32 * CHART_H;
-            let r = if above { 0.0 } else { 2.5 };
-            let seg = el()
-                .w_full()
-                .h(seg_h.max(0.8))
-                .mb(lower_h)
-                .fill(color)
-                .corners([r, r, 0.0, 0.0])
-                .clip_corners([r, r, 0.0, 0.0]);
-            let grow = col()
-                .key(format!("wackcode/bar/{}/{}", p.name, day.date))
-                .w_frac(0.72)
-                .max_w(40.0)
-                .min_w(1.0)
-                .h(cum_h.max(1.0))
-                .justify_end()
-                .items_center()
-                .clip_y()
-                .transition(Transition::move_edge(Edge::Bottom))
-                .transition_motion(motion::GROW, Anim::INSTANT)
-                .enter_delay(spread * k as f32 / geo.cols.len().max(1) as f32)
-                .child(seg);
-            slots.push(
-                col()
-                    .key(format!("wackcode/slot/{}/{}", p.name, day.date))
-                    .absolute_frac(geo.x[k], 0.0)
-                    .w_frac(geo.w[k])
-                    .h(CHART_H)
-                    .justify_end()
-                    .items_center()
-                    .child(grow),
-            );
-        }
-        if slots.is_empty() {
+        let any = geo.cols.iter().any(|c| matches!(*c, Column::Day(i) if page.days[i].by_purpose.get(pi).copied().unwrap_or(0) > 0));
+        if !any {
             continue;
         }
+        let color = purpose_color(&p.name);
+        let mut lh = DefaultHasher::new();
+        (base_ver, pi, &p.name).hash(&mut lh);
+        let slots_el = rune::memo(format!("wackcode/layer/{}/slots", p.name), lh.finish(), || {
+            let dense = geo.cols.len() > 48;
+            let mut slots = Vec::new();
+            for (k, column) in geo.cols.iter().enumerate() {
+                let Column::Day(i) = *column else { continue };
+                let day = &page.days[i];
+                let tokens = day.by_purpose.get(pi).copied().unwrap_or(0);
+                if tokens <= 0 {
+                    continue;
+                }
+                let lower: i64 = day.by_purpose.iter().take(pi).sum();
+                let above = day.by_purpose.iter().skip(pi + 1).any(|&v| v > 0);
+                let raw_seg_h = tokens as f32 / scale.top as f32 * CHART_H;
+                let seg_h = raw_seg_h.max(0.8);
+                let lower_h = lower as f32 / scale.top as f32 * CHART_H;
+                let cum_h = ((lower + tokens) as f32 / scale.top as f32 * CHART_H).max(1.0);
+                let r = if above { 0.0 } else { 2.5 };
+                let delay = spread * k as f32 / geo.cols.len().max(1) as f32;
+                if dense {
+                    let vis_h = if above { seg_h } else { (cum_h - lower_h).clamp(0.0, seg_h) };
+                    let top = (CHART_H - lower_h - vis_h).max(0.0);
+                    slots.push(
+                        el().key(format!("wackcode/bar/{}/{}", p.name, day.date))
+                            .absolute_frac(geo.x[k] + geo.w[k] * 0.14, 0.0)
+                            .mt(top)
+                            .w_frac(geo.w[k] * 0.72)
+                            .min_w(1.0)
+                            .h(vis_h)
+                            .fill(color)
+                            .corners([r, r, 0.0, 0.0])
+                            .clip_corners([r, r, 0.0, 0.0])
+                            .transition(Transition::move_edge(Edge::Bottom))
+                            .transition_motion(motion::GROW, Anim::INSTANT)
+                            .enter_delay(delay),
+                    );
+                } else {
+                    let seg = el()
+                        .w_full()
+                        .h(seg_h)
+                        .mb(lower_h)
+                        .fill(color)
+                        .corners([r, r, 0.0, 0.0])
+                        .clip_corners([r, r, 0.0, 0.0]);
+                    let grow = col()
+                        .key(format!("wackcode/bar/{}/{}", p.name, day.date))
+                        .w_frac(0.72)
+                        .max_w(40.0)
+                        .min_w(1.0)
+                        .h(cum_h)
+                        .justify_end()
+                        .items_center()
+                        .clip_y()
+                        .transition(Transition::move_edge(Edge::Bottom))
+                        .transition_motion(motion::GROW, Anim::INSTANT)
+                        .enter_delay(delay)
+                        .child(seg);
+                    slots.push(
+                        col()
+                            .key(format!("wackcode/slot/{}/{}", p.name, day.date))
+                            .absolute_frac(geo.x[k], 0.0)
+                            .w_frac(geo.w[k])
+                            .h(CHART_H)
+                            .justify_end()
+                            .items_center()
+                            .child(grow),
+                    );
+                }
+            }
+            el().absolute(0.0, 0.0).w_full().h(CHART_H).clip_y().children(slots)
+        });
         let dim = focus.is_some_and(|f| f != p.name);
         let layer = el()
             .key(format!("wackcode/layer/{}", p.name))
             .absolute(0.0, 0.0)
             .w_full()
             .h(CHART_H)
-            .children(slots);
+            .child(slots_el);
         layers.push(
             theme::glow(layer, color.alpha(if dim { 0.12 } else { 0.45 }), 7.0)
                 .opacity(if dim { 0.14 } else { 1.0 })

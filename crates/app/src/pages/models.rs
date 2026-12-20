@@ -5,6 +5,9 @@
 //! whole page narrows to models with open or closed weights, as if only those
 //! had been used.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, row, text, text_input};
 use tt_core::pages::models::{ModelRow, ModelsPage};
 use tt_core::pages::overview::Range;
@@ -188,7 +191,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .child(rise(table(s, &rows, &tints), 2))
 }
 
-fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints) -> El {
+fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &Tints<'_>) -> El {
     let m = s.models.measure;
     let group = page.group(s.models.show);
     let label = |t: &str| text(t.to_string()).font(theme::LABEL).color(theme::dim());
@@ -359,7 +362,7 @@ fn cost_figure(shown: String, lead: bool) -> El {
     }
 }
 
-fn table(s: &State, rows: &[&ModelRow], tints: &Tints) -> El {
+fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
     let m = s.models.measure;
     let query = s.models.search.text.trim().to_lowercase();
     let shown: Vec<(usize, &ModelRow)> =
@@ -398,19 +401,31 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints) -> El {
         .child(heading("avg / day", None, Align::End))
         .child(heading("est. cost", Some(Measure::Cost), Align::End));
 
-    let mut body = col().key("models/table/rows").w_full();
+    let mut version = DefaultHasher::new();
+    (m, s.models.show, s.models.range, &query, shown.len()).hash(&mut version);
     for (rank, r) in &shown {
-        body = body.child(model_row(*rank, r, m, tints));
+        let (family, frank) = tints.of(&r.model);
+        (rank, &r.model, family, frank, r.logo.map(|b| b as usize), r.tokens, r.calls, r.active_days, r.cost_usd.map(f64::to_bits))
+            .hash(&mut version);
+        r.harnesses.hash(&mut version);
+        r.trend.hash(&mut version);
     }
-    if shown.is_empty() {
-        let none = models_label(s.models.show);
-        let why = match s.models.range {
-            _ if !query.is_empty() => format!("no {} match “{}”", none, s.models.search.text.trim()),
-            Range::All => format!("no {none} yet"),
-            range => format!("no {none} in the {}", range_text(range)),
-        };
-        body = body.child(text(why).font(theme::CAPTION).color(theme::dim()).px(10.0).py(14.0));
-    }
+    let body = rune::memo("models/table/rows", version.finish(), || {
+        let mut body = col().key("models/table/rows").w_full();
+        for (rank, r) in &shown {
+            body = body.child(model_row(*rank, r, m, tints));
+        }
+        if shown.is_empty() {
+            let none = models_label(s.models.show);
+            let why = match s.models.range {
+                _ if !query.is_empty() => format!("no {} match “{}”", none, s.models.search.text.trim()),
+                Range::All => format!("no {none} yet"),
+                range => format!("no {none} in the {}", range_text(range)),
+            };
+            body = body.child(text(why).font(theme::CAPTION).color(theme::dim()).px(10.0).py(14.0));
+        }
+        body
+    });
 
     let count = if query.is_empty() { rows.len().to_string() } else { format!("{} of {}", shown.len(), rows.len()) };
     col()
@@ -438,7 +453,7 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints) -> El {
         .child(body)
 }
 
-fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
+fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints<'_>) -> El {
     let (family, frank) = tints.of(&r.model);
     let color = theme::family_color(family, frank);
     // The two biggest, then how many more: every row stays one line tall.
@@ -469,7 +484,7 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints) -> El {
         ))
         .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))
         .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens)))
-        .child(cell().pl(24.0).child(sparkline::view(&r.trend, color)))
+        .child(cell().pl(24.0).child(sparkline::view(&r.model, &r.trend, color)))
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
         .child(cell().child(cost_figure(format::cost(r.cost_usd), m == Measure::Cost)))

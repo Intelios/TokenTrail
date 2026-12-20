@@ -1,7 +1,9 @@
 //! WackChatter: the current library's characters, message rhythm and writing
 //! habits beside the WackChatter ledger's measured tokens.
 
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::hash::{Hash, Hasher};
 
 use rune::{
     canvas, col, el, row, text, Align, Anim, Color, Cursor, Cx, Edge, El, GridTrack, LineCap,
@@ -341,29 +343,28 @@ fn stat(_s: &State, key: &str, settled: String, shown: String, color: Color, cap
 }
 
 fn sparkline(page: &WackChatterRange) -> Option<El> {
-    let values: Vec<i64> = page
-        .days
-        .iter()
-        .rev()
-        .take(40)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|d| d.tokens)
-        .collect();
-    if values.len() < 2 || values.iter().all(|v| *v == 0) {
+    let start = page.days.len().saturating_sub(40);
+    let slice = &page.days[start..];
+    if slice.len() < 2 || slice.iter().all(|d| d.tokens == 0) {
         return None;
     }
-    let max = values.iter().copied().max().unwrap_or(1).max(1) as f32;
-    let n = values.len();
-    let pts: Vec<[f32; 2]> = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| [i as f32 / (n - 1) as f32 * 200.0, 42.0 - *v as f32 / max * 38.0])
-        .collect();
-    let path = columns::smooth(&pts, 42.0);
-    let line = canvas(Shape::new().stroke_path(&path, 1.6, LineCap::Round, lime())).w(200.0).h(44.0);
-    Some(theme::glow(line, lime(), 6.0).ml(18.0).mb(26.0))
+    let mut h = DefaultHasher::new();
+    slice.len().hash(&mut h);
+    for d in slice {
+        d.tokens.hash(&mut h);
+    }
+    Some(rune::memo("wackchatter/sparkline", h.finish(), || {
+        let max = slice.iter().map(|d| d.tokens).max().unwrap_or(1).max(1) as f32;
+        let n = slice.len();
+        let pts: Vec<[f32; 2]> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, d)| [i as f32 / (n - 1) as f32 * 200.0, 42.0 - d.tokens as f32 / max * 38.0])
+            .collect();
+        let path = columns::smooth(&pts, 42.0);
+        let line = canvas(Shape::new().stroke_path(&path, 1.6, LineCap::Round, lime())).w(200.0).h(44.0);
+        theme::glow(line, lime(), 6.0).ml(18.0).mb(26.0)
+    }))
 }
 
 fn stats(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) -> El {
@@ -872,66 +873,107 @@ fn set_day(s: &mut State, k: Option<usize>) {
 }
 
 fn feature_bars(page: &WackChatterRange, geo: &Geometry, scale_top: f64, focus: Option<&str>) -> Vec<El> {
+    let mut base_hash = DefaultHasher::new();
+    (scale_top.to_bits(), geo.cols.len(), page.features.len()).hash(&mut base_hash);
+    for (k, column) in geo.cols.iter().enumerate() {
+        if let Column::Day(i) = *column {
+            let day = &page.days[i];
+            (k, &day.date, geo.x[k].to_bits(), geo.w[k].to_bits()).hash(&mut base_hash);
+            day.by_feature.hash(&mut base_hash);
+        }
+    }
+    let base_ver = base_hash.finish();
+
     let mut layers = Vec::new();
     let spread = (geo.cols.len() as f32 * 0.008).min(motion::GROW_SPREAD);
     for (pi, f) in page.features.iter().enumerate() {
-        let color = feature_color(&f.name);
-        let mut slots = Vec::new();
-        for (k, column) in geo.cols.iter().enumerate() {
-            let Column::Day(i) = *column else { continue };
-            let day = &page.days[i];
-            let tokens = day.by_feature.get(pi).copied().unwrap_or(0);
-            if tokens <= 0 {
-                continue;
-            }
-            let lower: i64 = day.by_feature.iter().take(pi).sum();
-            let above = day.by_feature.iter().skip(pi + 1).any(|&v| v > 0);
-            let scale_top = scale_top.max(1.0) as f32;
-            let h = tokens as f32 / scale_top.max(1.0) * CHART_H;
-            let lower_h = lower as f32 / scale_top.max(1.0) * CHART_H;
-            let cum_h = (lower + tokens) as f32 / scale_top.max(1.0) * CHART_H;
-            let r = if above { 0.0 } else { 2.5 };
-            let seg = el()
-                .w_full()
-                .h(h.max(0.8))
-                .mb(lower_h)
-                .fill(color)
-                .corners([r, r, 0.0, 0.0])
-                .clip_corners([r, r, 0.0, 0.0]);
-            let grow = col()
-                .key(format!("wackchatter/bar/{}/{}", f.name, day.date))
-                .w_frac(0.72)
-                .max_w(40.0)
-                .min_w(1.0)
-                .h(cum_h.max(1.0))
-                .justify_end()
-                .items_center()
-                .clip_y()
-                .transition(Transition::move_edge(Edge::Bottom))
-                .transition_motion(motion::GROW, Anim::INSTANT)
-                .enter_delay(spread * k as f32 / geo.cols.len().max(1) as f32)
-                .child(seg);
-            slots.push(
-                col()
-                    .key(format!("wackchatter/slot/{}/{}", f.name, day.date))
-                    .absolute_frac(geo.x[k], 0.0)
-                    .w_frac(geo.w[k])
-                    .h(CHART_H)
-                    .justify_end()
-                    .items_center()
-                    .child(grow),
-            );
-        }
-        if slots.is_empty() {
+        let any = geo.cols.iter().any(|c| matches!(*c, Column::Day(i) if page.days[i].by_feature.get(pi).copied().unwrap_or(0) > 0));
+        if !any {
             continue;
         }
+        let color = feature_color(&f.name);
+        let mut lh = DefaultHasher::new();
+        (base_ver, pi, &f.name).hash(&mut lh);
+        let slots_el = rune::memo(format!("wackchatter/layer/{}/slots", f.name), lh.finish(), || {
+            let dense = geo.cols.len() > 48;
+            let mut slots = Vec::new();
+            for (k, column) in geo.cols.iter().enumerate() {
+                let Column::Day(i) = *column else { continue };
+                let day = &page.days[i];
+                let tokens = day.by_feature.get(pi).copied().unwrap_or(0);
+                if tokens <= 0 {
+                    continue;
+                }
+                let lower: i64 = day.by_feature.iter().take(pi).sum();
+                let above = day.by_feature.iter().skip(pi + 1).any(|&v| v > 0);
+                let scale_top = scale_top.max(1.0) as f32;
+                let raw_h = tokens as f32 / scale_top * CHART_H;
+                let h = raw_h.max(0.8);
+                let lower_h = lower as f32 / scale_top * CHART_H;
+                let cum_h = ((lower + tokens) as f32 / scale_top * CHART_H).max(1.0);
+                let r = if above { 0.0 } else { 2.5 };
+                let delay = spread * k as f32 / geo.cols.len().max(1) as f32;
+                if dense {
+                    // Direct 1-node bar placement avoids 2 extra layout wrappers per
+                    // (feature, day) cell (~6,400 fewer layout nodes on long ranges).
+                    let vis_h = if above { h } else { (cum_h - lower_h).clamp(0.0, h) };
+                    let top = (CHART_H - lower_h - vis_h).max(0.0);
+                    slots.push(
+                        el().key(format!("wackchatter/bar/{}/{}", f.name, day.date))
+                            .absolute_frac(geo.x[k] + geo.w[k] * 0.14, 0.0)
+                            .mt(top)
+                            .w_frac(geo.w[k] * 0.72)
+                            .min_w(1.0)
+                            .h(vis_h)
+                            .fill(color)
+                            .corners([r, r, 0.0, 0.0])
+                            .clip_corners([r, r, 0.0, 0.0])
+                            .transition(Transition::move_edge(Edge::Bottom))
+                            .transition_motion(motion::GROW, Anim::INSTANT)
+                            .enter_delay(delay),
+                    );
+                } else {
+                    let seg = el()
+                        .w_full()
+                        .h(h)
+                        .mb(lower_h)
+                        .fill(color)
+                        .corners([r, r, 0.0, 0.0])
+                        .clip_corners([r, r, 0.0, 0.0]);
+                    let grow = col()
+                        .key(format!("wackchatter/bar/{}/{}", f.name, day.date))
+                        .w_frac(0.72)
+                        .max_w(40.0)
+                        .min_w(1.0)
+                        .h(cum_h)
+                        .justify_end()
+                        .items_center()
+                        .clip_y()
+                        .transition(Transition::move_edge(Edge::Bottom))
+                        .transition_motion(motion::GROW, Anim::INSTANT)
+                        .enter_delay(delay)
+                        .child(seg);
+                    slots.push(
+                        col()
+                            .key(format!("wackchatter/slot/{}/{}", f.name, day.date))
+                            .absolute_frac(geo.x[k], 0.0)
+                            .w_frac(geo.w[k])
+                            .h(CHART_H)
+                            .justify_end()
+                            .items_center()
+                            .child(grow),
+                    );
+                }
+            }
+            el().absolute(0.0, 0.0).w_full().h(CHART_H).clip_y().children(slots)
+        });
         let dim = focus.is_some_and(|x| x != f.name);
         let layer = el()
             .key(format!("wackchatter/layer/{}", f.name))
             .absolute(0.0, 0.0)
             .w_full()
             .h(CHART_H)
-            .children(slots);
+            .child(slots_el);
         layers.push(
             theme::glow(layer, color.alpha(if dim { 0.12 } else { 0.45 }), 7.0)
                 .opacity(if dim { 0.14 } else { 1.0 })

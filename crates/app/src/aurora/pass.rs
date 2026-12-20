@@ -15,7 +15,7 @@ const STRENGTH: f32 = 0.18;
 const FADE_SECS: f32 = 0.6;
 /// The palette showing and those fading out under it.
 const LAYERS: usize = 3;
-const FLOATS: usize = 4 + LAYERS * 28;
+const FLOATS: usize = 8 + LAYERS * 28;
 
 #[derive(Default)]
 pub struct Aurora {
@@ -138,28 +138,61 @@ fn fade(layers: &mut Vec<(Palette, f32)>, shown: Option<Palette>, dt: f32) -> bo
     layers.iter().any(|(p, on)| if Some(*p) == shown { *on < 1.0 } else { true })
 }
 
-/// `Scene` as the shader lays it out.
-fn scene(layers: &[(Palette, f32)], size: (u32, u32), at: f64, encoded: bool) -> Vec<u8> {
-    let mut out: Vec<f32> = Vec::with_capacity(FLOATS);
-    out.extend([
-        size.0 as f32,
-        size.1 as f32,
-        (at * std::f64::consts::TAU) as f32,
-        if encoded { 1.0 } else { 0.0 },
-    ]);
-    for (p, on) in layers.iter().take(LAYERS) {
+/// `Scene` as the shader lays it out. Written directly into a stack buffer
+/// (zero heap allocations per frame) with all frame-constant spot positions,
+/// lobe widths and trig phases precomputed on the CPU.
+fn scene(layers: &[(Palette, f32)], size: (u32, u32), at: f64, encoded: bool) -> [u8; FLOATS * 4] {
+    let mut floats = [0.0f32; FLOATS];
+    let w = size.0.max(1) as f32;
+    let h = size.1.max(1) as f32;
+    let aspect = w / h;
+    let t = (at * std::f64::consts::TAU) as f32;
+    floats[0] = 1.0 / w;
+    floats[1] = 1.0 / h;
+    floats[2] = aspect;
+    floats[3] = if encoded { 1.0 } else { 0.0 };
+    floats[4] = 45.0 * t;
+    floats[5] = -38.0 * t;
+    let sin26 = (26.0 * t).sin();
+    for (li, (p, on)) in layers.iter().take(LAYERS).enumerate() {
+        let base = 8 + li * 28;
         // Eased, and still adding up to one between two.
         let on = on * on * (3.0 - 2.0 * on);
-        out.extend([on, if p.turns { 1.0 } else { 0.0 }, 0.0, 0.0]);
-        for s in &p.spots {
-            out.extend([encode(s.color.r), encode(s.color.g), encode(s.color.b), s.weight * strength(s.color)]);
-        }
-        for s in &p.spots {
-            out.extend([s.home[0], s.home[1], 0.0, 0.0]);
+        let turn = if p.turns { 1.0f32 } else { 0.0f32 };
+        let base_reach = if p.turns { 0.33f32 } else { 0.17f32 };
+        floats[base] = on;
+        floats[base + 1] = turn;
+        floats[base + 2] = -turn * 9.0 * t;
+        floats[base + 3] = -turn * 0.9 * sin26;
+        for (i, s) in p.spots.iter().enumerate() {
+            let k = i as f32;
+            let round = 8.0 * t + 2.094_395_1 * k + 0.45 * ((31.0 + 5.0 * k) * t + 1.7 * k).sin();
+            let reach = base_reach + 0.07 * ((37.0 - 6.0 * k) * t + 2.3 * k).sin();
+            let breath = 1.0 + 0.12 * ((43.0 - 5.0 * k) * t + k).sin();
+            let head_r = 0.36 * breath;
+            let weight = on * s.weight * strength(s.color);
+            let sb = base + 4 + i * 4;
+            floats[sb] = encode(s.color.r) * weight;
+            floats[sb + 1] = encode(s.color.g) * weight;
+            floats[sb + 2] = encode(s.color.b) * weight;
+            floats[sb + 3] = -1.0 / (head_r * head_r);
+
+            let home_x = s.home[0] * aspect;
+            let home_y = s.home[1];
+            let (rs, rc) = round.sin_cos();
+            let (ts, tc) = (round - 0.75).sin_cos();
+            let lb = base + 16 + i * 4;
+            floats[lb] = home_x + reach * 1.25 * rc;
+            floats[lb + 1] = home_y + reach * rs;
+            floats[lb + 2] = home_x + 1.45 * reach * 1.25 * tc;
+            floats[lb + 3] = home_y + 1.45 * reach * ts;
         }
     }
-    out.resize(FLOATS, 0.0);
-    out.iter().flat_map(|v| v.to_le_bytes()).collect()
+    let mut out = [0u8; FLOATS * 4];
+    for (i, v) in floats.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 /// A bright colour (lime, an ink brand's white) is held back, so grey text

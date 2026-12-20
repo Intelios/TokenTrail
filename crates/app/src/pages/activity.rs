@@ -63,7 +63,7 @@ pub fn figures(page: &ActivityPage, window: Range) -> Vec<(String, f64)> {
     out
 }
 
-fn tints(page: &ActivityPage) -> Tints {
+fn tints(page: &ActivityPage) -> Tints<'_> {
     Tints::new(page.model_order.iter().map(String::as_str))
 }
 

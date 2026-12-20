@@ -23,13 +23,13 @@ pub fn family_fill(el: El, family: &str, rank: usize) -> El {
 /// How models are coloured across a page: by family, with unbranded models
 /// taking the palette by their rank in the page's token order, so a model
 /// keeps its colour wherever it appears.
-pub struct Tints {
-    rank: HashMap<String, usize>,
+pub struct Tints<'a> {
+    rank: HashMap<&'a str, usize>,
 }
 
-impl Tints {
-    pub fn new<'a>(models: impl IntoIterator<Item = &'a str>) -> Self {
-        Tints { rank: models.into_iter().enumerate().map(|(i, m)| (m.to_string(), i)).collect() }
+impl<'a> Tints<'a> {
+    pub fn new(models: impl IntoIterator<Item = &'a str>) -> Self {
+        Tints { rank: models.into_iter().enumerate().map(|(i, m)| (m, i)).collect() }
     }
 
     /// The model's family and the rank its colour is picked by.
@@ -92,7 +92,7 @@ pub fn capsule(source: &str, share: Option<f64>) -> El {
 
 /// A model on a tint of its family's colour, with its family's dot: the
 /// Projects table's and a project card's capsule.
-pub fn model_capsule(model: &str, tints: &Tints) -> El {
+pub fn model_capsule(model: &str, tints: &Tints<'_>) -> El {
     let (family, rank) = tints.of(model);
     let color = theme::family_color(family, rank);
     row()

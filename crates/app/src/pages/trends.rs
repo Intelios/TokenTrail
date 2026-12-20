@@ -27,7 +27,7 @@ pub fn figures(page: &TrendsPage) -> Vec<(String, f64)> {
 }
 
 /// Models coloured by all-time rank, as everywhere else.
-fn tints(page: &TrendsPage) -> Tints {
+fn tints(page: &TrendsPage) -> Tints<'_> {
     Tints::new(page.model_order.iter().map(String::as_str))
 }
 
