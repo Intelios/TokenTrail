@@ -21,9 +21,11 @@ pub const RISE_STAGGER: f32 = 0.04;
 pub const GROW: Curve = Curve::tween(0.5, CUBIC_OUT);
 /// The longest left-to-right sweep of a chart's bars, first to last.
 pub const GROW_SPREAD: f32 = 0.25;
-/// The hover band and the lit column gliding to the pointer's column
+/// The hover band gliding to the pointer's column
 /// (TT1's band: 0.32 s on cubicOut).
 pub const GLIDE: Curve = Curve::tween(0.16, CUBIC_OUT);
+/// A hovered bar lighting up, and going out, where it stands.
+pub const LIGHT: Curve = Curve::tween(0.12, CUBIC_OUT);
 /// A tooltip fading in. What it says and where it sits change at once.
 pub const TIP_IN: Curve = Curve::tween(0.1, CUBIC_OUT);
 /// The nav's lit bar growing under a word or gliding to the next one.

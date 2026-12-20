@@ -2855,6 +2855,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hovered_bar_lights_where_it_stands_and_never_crosses_the_gap() {
+        let mut rt = wackchatter_runtime();
+        rt.update(|s, _| s.open_character("Captain Ito.png".into()));
+        land_character(&mut rt, 1, Range::D30);
+        let card = fixture::character_card_for(1, Range::D30);
+        let columns = card.columns();
+        let light = |rt: &mut Runtime<State>, k: usize| {
+            let tt_core::pages::Column::Day(day) = columns[k] else { panic!("column {k} is a day") };
+            rt.update(|s, _| s.wackchatter.card.as_mut().unwrap().hover = Some(k));
+            rt.frame(1.0 / 60.0);
+            let (lit, slot) = (format!("daily/lit/{k}"), format!("daily/slot/{}", card.days[day].date));
+            let (lit, slot) = (rt.presented(&lit).unwrap().0, rt.presented(&slot).unwrap().0);
+            assert!((lit[0] - slot[0]).abs() < 0.5 && (lit[2] - slot[2]).abs() < 0.5, "{lit:?} lights {slot:?}");
+        };
+        // From one bar to the next, then to a far one, a frame after each move.
+        light(&mut rt, 2);
+        light(&mut rt, 3);
+        light(&mut rt, 22);
+    }
+
+    #[test]
     fn a_character_the_library_has_never_met_says_so() {
         let mut rt = wackchatter_runtime();
         rt.update(|s, _| s.open_character("Stranger.png".into()));

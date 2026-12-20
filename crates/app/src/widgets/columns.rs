@@ -222,14 +222,16 @@ fn bar_shape(h: f32) -> El {
     col().w_frac(BAR_FILL).max_w(BAR_MAX).min_w(1.0).h(h).corners([r, r, 0.0, 0.0]).clip_corners([r, r, 0.0, 0.0])
 }
 
-/// The hovered column lit: a pale sheen over its bar, gliding with the band
-/// from one column to the next.
+/// The hovered column lit: a pale sheen that fades in over its bar and out
+/// again where it is. Only the band travels: a sheen crossing the gap between
+/// two wide columns reads as a bar that isn't there.
 pub fn lit(key: &str, geo: &Geometry, h: f32, scale: &Scale, total: f64, k: usize) -> El {
     let bar_h = if total > 0.0 { (h - scale.y(total, h)).max(2.0) } else { 0.0 };
     slot(geo, k, h)
-        .key(format!("{key}/lit"))
-        .frame_motion(motion::GLIDE)
-        .child(bar_shape(bar_h).fill(Color::WHITE.alpha(0.26)).frame_motion(motion::GLIDE))
+        .key(format!("{key}/lit/{k}"))
+        .transition(Transition::opacity())
+        .transition_motion(motion::LIGHT, motion::LIGHT)
+        .child(bar_shape(bar_h).fill(Color::WHITE.alpha(0.26)))
 }
 
 /// About how wide a plot is, in points, for deciding what fits in it.
