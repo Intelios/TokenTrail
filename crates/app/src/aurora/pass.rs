@@ -145,31 +145,24 @@ fn scene(layers: &[(Palette, f32)], size: (u32, u32), at: f64, encoded: bool) ->
     let mut floats = [0.0f32; FLOATS];
     let w = size.0.max(1) as f32;
     let h = size.1.max(1) as f32;
-    let aspect = w / h;
+    let span = [(w / h).sqrt(), (h / w).sqrt()];
     let t = (at * std::f64::consts::TAU) as f32;
     floats[0] = 1.0 / w;
     floats[1] = 1.0 / h;
-    floats[2] = aspect;
-    floats[3] = if encoded { 1.0 } else { 0.0 };
+    floats[2] = span[0];
+    floats[3] = span[1];
     floats[4] = 45.0 * t;
     floats[5] = -38.0 * t;
-    let sin26 = (26.0 * t).sin();
+    floats[6] = if encoded { 1.0 } else { 0.0 };
     for (li, (p, on)) in layers.iter().take(LAYERS).enumerate() {
         let base = 8 + li * 28;
         // Eased, and still adding up to one between two.
         let on = on * on * (3.0 - 2.0 * on);
-        let turn = if p.turns { 1.0f32 } else { 0.0f32 };
-        let base_reach = if p.turns { 0.33f32 } else { 0.17f32 };
         floats[base] = on;
-        floats[base + 1] = turn;
-        floats[base + 2] = -turn * 9.0 * t;
-        floats[base + 3] = -turn * 0.9 * sin26;
+        floats[base + 1] = if p.twists { -0.6 * (26.0 * t).sin() } else { 0.0 };
         for (i, s) in p.spots.iter().enumerate() {
-            let k = i as f32;
-            let round = 8.0 * t + 2.094_395_1 * k + 0.45 * ((31.0 + 5.0 * k) * t + 1.7 * k).sin();
-            let reach = base_reach + 0.07 * ((37.0 - 6.0 * k) * t + 2.3 * k).sin();
-            let breath = 1.0 + 0.12 * ((43.0 - 5.0 * k) * t + k).sin();
-            let head_r = 0.36 * breath;
+            let breath = 1.0 + 0.12 * ((43.0 - 5.0 * i as f32) * t + i as f32).sin();
+            let head_r = 0.34 * breath;
             let weight = on * s.weight * strength(s.color);
             let sb = base + 4 + i * 4;
             floats[sb] = encode(s.color.r) * weight;
@@ -177,15 +170,11 @@ fn scene(layers: &[(Palette, f32)], size: (u32, u32), at: f64, encoded: bool) ->
             floats[sb + 2] = encode(s.color.b) * weight;
             floats[sb + 3] = -1.0 / (head_r * head_r);
 
-            let home_x = s.home[0] * aspect;
-            let home_y = s.home[1];
-            let (rs, rc) = round.sin_cos();
-            let (ts, tc) = (round - 0.75).sin_cos();
             let lb = base + 16 + i * 4;
-            floats[lb] = home_x + reach * 1.25 * rc;
-            floats[lb + 1] = home_y + reach * rs;
-            floats[lb + 2] = home_x + 1.45 * reach * 1.25 * tc;
-            floats[lb + 3] = home_y + 1.45 * reach * ts;
+            for (j, [x, y]) in lobes(p, i, t).into_iter().enumerate() {
+                floats[lb + j * 2] = x * span[0];
+                floats[lb + j * 2 + 1] = y * span[1];
+            }
         }
     }
     let mut out = [0u8; FLOATS * 4];
@@ -193,6 +182,22 @@ fn scene(layers: &[(Palette, f32)], size: (u32, u32), at: f64, encoded: bool) ->
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// Where spot `i`'s head and tail are, from the middle, as parts of the window.
+/// They swing between their full reach and well inside it as they go round, so
+/// every part of the window, its corners too, is passed by every colour.
+fn lobes(p: &Palette, i: usize, t: f32) -> [[f32; 2]; 2] {
+    let k = i as f32;
+    let round = 12.0 * t + 2.094_395_1 * k + 0.45 * ((31.0 + 5.0 * k) * t + 1.7 * k).sin();
+    let head = 0.75 + 0.25 * ((37.0 - 6.0 * k) * t + 2.3 * k).sin();
+    let tail = 0.75 + 0.25 * ((29.0 + 4.0 * k) * t + 1.1 * k).cos();
+    let [x, y] = p.spots[i].home;
+    [(round, head), (round - p.trail, tail)].map(|(a, r)| {
+        // A window has corners, so the way round bulges towards them.
+        let r = r * (1.0 + 0.25 * (2.0 * a).sin().powi(2));
+        [x + p.reach[0] * r * a.cos(), y + p.reach[1] * r * a.sin()]
+    })
 }
 
 /// A bright colour (lime, an ink brand's white) is held back, so grey text
@@ -356,6 +361,35 @@ mod tests {
         let mut layers = vec![(p(0xd97757), 1.0)];
         assert!(!fade(&mut layers, Some(p(0x10a37f)), f32::INFINITY));
         assert_eq!(layers, [(p(0x10a37f), 1.0)]);
+    }
+
+    /// How near spot `i` comes to a place in the window over the whole loop.
+    fn nearest(p: &Palette, i: usize, [x, y]: [f32; 2]) -> f32 {
+        (0..4800)
+            .flat_map(|n| lobes(p, i, n as f32 / 4800.0 * std::f32::consts::TAU))
+            .map(|[lx, ly]| (lx - x).hypot(ly - y))
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    #[test]
+    fn every_colour_goes_all_over_the_window() {
+        let p = p(0xd97757);
+        for i in 0..3 {
+            for at in [-0.45, 0.0, 0.45].into_iter().flat_map(|x| [-0.45, 0.0, 0.45].map(|y| [x, y])) {
+                // A spot is about 0.3 across, so this is well inside it.
+                let near = nearest(&p, i, at);
+                assert!(near < if at == [0.0; 2] { 0.31 } else { 0.1 }, "spot {i} keeps {near} from {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_sides_go_top_to_bottom_and_never_cross() {
+        let p = Palette::sides(Color::srgb(0xd97757), Color::srgb(0x10a37f));
+        for (i, side) in [(0, -1.0), (1, 1.0)] {
+            assert!(nearest(&p, i, [side * 0.32, -0.45]) < 0.1 && nearest(&p, i, [side * 0.32, 0.45]) < 0.1);
+            assert!((0..4800).all(|n| lobes(&p, i, n as f32 / 4800.0 * std::f32::consts::TAU).iter().all(|l| l[0] * side > 0.0)));
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The moving colour behind a page: soft spots of the colours it is led by,
-//! drifting and turning about the middle of the window.
+//! going round the whole window, out to its edges and corners.
 //!
 //! It is the window's last pass (`pass::Aurora`), not an element, because an
 //! element that moves has Rune lay out and draw the whole page under it again
@@ -19,7 +19,7 @@ use crate::theme;
 pub use pass::Aurora;
 
 /// How long the whole loop takes, in seconds. The shader's speeds are whole
-/// turns of it: the spots go round in about half a minute, and bend faster.
+/// turns of it: the spots go round in 40 seconds, and bend faster.
 const LOOP_SECS: f64 = 480.0;
 /// Between one step and the next. Each costs a frame of the window, and the
 /// spots are so soft and slow that at ten a second a step changes a pixel by
@@ -35,15 +35,20 @@ const WAKE: WakeKey = WakeKey::new(0x6175_726f_7261);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     spots: [Spot; 3],
-    /// Whether the spots turn about the middle together.
-    turns: bool,
+    /// How far each goes from its home, as a part of the window.
+    reach: [f32; 2],
+    /// How far round behind a spot's head its tail is, in radians: close, it
+    /// keeps several colours apart; across, it spreads one over more.
+    trail: f32,
+    /// Whether the middle of the window twists, mixing them.
+    twists: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spot {
     color: Color,
     weight: f32,
-    /// From the middle, as a part of the window.
+    /// What it goes round: from the middle, as a part of the window.
     home: [f32; 2],
 }
 
@@ -79,15 +84,16 @@ impl Palette {
         Self::ranked(ranking.map(|(f, r)| theme::family_color(f, r)))
     }
 
-    /// Two colours, each keeping to its own side.
+    /// Two colours, each keeping to its own side, from top to bottom of it.
     pub fn sides(left: Color, right: Color) -> Self {
-        let spot = |color, x| Spot { color, weight: 0.8, home: [x, -0.05] };
-        Palette { spots: [spot(left, -0.27), spot(right, 0.27), Spot { color: Color::BLACK, weight: 0.0, home: [0.0; 2] }], turns: false }
+        let spot = |color, x| Spot { color, weight: 0.8, home: [x, 0.0] };
+        let none = Spot { color: Color::BLACK, weight: 0.0, home: [0.0; 2] };
+        Palette { spots: [spot(left, -0.32), spot(right, 0.32), none], reach: [0.12, 0.46], trail: 2.7, twists: false }
     }
 
     fn mix([a, b, c]: [Color; 3]) -> Self {
         let spot = |color, weight| Spot { color, weight, home: [0.0; 2] };
-        Palette { spots: [spot(a, 1.0), spot(b, 0.75), spot(c, 0.75)], turns: true }
+        Palette { spots: [spot(a, 1.0), spot(b, 0.75), spot(c, 0.75)], reach: [0.58; 2], trail: 0.9, twists: true }
     }
 
     #[cfg(test)]
