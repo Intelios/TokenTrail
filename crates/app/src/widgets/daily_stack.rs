@@ -86,7 +86,7 @@ fn tooltip(page: &OverviewPage, geo: &Geometry, k: usize, colors: &[Color]) -> E
                         .key(format!("chart/tip/{}", src.source))
                         .items_center()
                         .gap(10.0)
-                        .child(theme::glow(dot(6.0, colors[j]), colors[j], 8.0))
+                        .child(theme::halo(dot(6.0, colors[j]), colors[j], 8.0))
                         .child(text(theme::source_label(&src.source)).font(theme::LABEL).color(theme::soft()).grow(1.0))
                         .child(text(format::tokens(v)).font(theme::MONO_SM).color(theme::text())),
                 );

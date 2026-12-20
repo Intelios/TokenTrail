@@ -88,7 +88,7 @@ fn header(s: &State, cx: &mut Cx<State>) -> El {
         .gap(10.0)
         .h(HEADER_TEXT_H)
         .mb(HEADER_TEXT_PB)
-        .child(theme::glow(dot(6.0, theme::bright()), Color::WHITE.alpha(0.7), 10.0))
+        .child(theme::halo(dot(6.0, theme::bright()), Color::WHITE.alpha(0.7), 10.0))
         .child(text("tokentrail").font(theme::BRAND).color(theme::bright()));
 
     // At the narrowest the words close up and the sync keeps only its dot, so
@@ -192,7 +192,7 @@ fn sync_indicator(s: &State, narrow: bool) -> El {
         Status::Ready if s.synced_at == 0 => ("syncing".to_string(), theme::live()),
         Status::Ready => (format!("synced {}", format::clock(s.synced_at)), theme::live()),
     };
-    let mark = theme::glow(dot(5.0, color), color, 8.0);
+    let mark = theme::halo(dot(5.0, color), color, 8.0);
     if narrow {
         return row().key("sync").items_center().help(label).child(mark);
     }
@@ -234,7 +234,7 @@ pub fn marked_title(name: &str, color: Color) -> El {
     row()
         .items_center()
         .gap(16.0)
-        .child(theme::glow(dot(14.0, color), color, 18.0))
+        .child(theme::halo(dot(14.0, color), color, 18.0))
         .child(text(name.to_string()).font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 36.0, color.alpha(0.5)))
 }
 

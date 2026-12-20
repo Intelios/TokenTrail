@@ -3509,4 +3509,138 @@ mod tests {
             assert!(state::poll(&mut s, 0.1, &mut tx), "{page:?} snapshot did not land after wake");
         }
     }
+
+    #[test]
+    fn a_models_activity_strip_reads_its_bucket_under_the_pointer() {
+        let mut rt = families_runtime(true);
+        settle(&mut rt);
+        let model = rt.state.families.card_page().unwrap().models[0].model.clone();
+        let key = format!("family-card/strip/{model}");
+        for _ in 0..24 {
+            if rt.find(&key).is_some_and(|(_, y)| y < 600.0) {
+                break;
+            }
+            scroll_down(&mut rt, 1);
+        }
+        settle(&mut rt);
+        hover(&mut rt, &key);
+        let (name, first) = rt.state.families.strip_hover.clone().expect("a bucket");
+        assert_eq!(name, model);
+        let [x, y, w, h] = rect_of(&rt, &key);
+        rt.pointer_move(x + w - 1.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.families.strip_hover.clone().is_some_and(|(_, k)| k > first), "further along, a later one");
+        rt.pointer_move(x + w / 2.0, 5.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.families.strip_hover, None);
+    }
+
+    /// Every `glow` is a picture and blur passes of its own on each frame it
+    /// moves, so a page draws a few of them however much history it shows.
+    #[test]
+    fn a_busy_page_draws_few_glows() {
+        let glows = |scene: &str| {
+            let mut s = State::new(Arc::new(Shared::default()));
+            SCENES.iter().find(|(name, _)| *name == scene).expect("a scene").1(&mut s);
+            let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env { system_dark: true, scale: 1.0 });
+            rt.frame(0.0);
+            settle(&mut rt);
+            rt.layer_drop_shadows().len()
+        };
+        for scene in ["overview", "models", "families", "family-card", "model-card"] {
+            let n = glows(scene);
+            assert!((1..=30).contains(&n), "{scene} draws {n}");
+        }
+    }
+
+    /// What a page's arrival costs a frame, over real history, at the window
+    /// size and scale of a Retina laptop. Prints a line a page; run before and
+    /// after touching a chart, a glow or a count:
+    ///
+    /// `TOKENTRAIL_DB=copy.db cargo test --release -p tokentrail arrival_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark; needs a GPU and TOKENTRAIL_DB"]
+    fn arrival_cost() {
+        const FPS: f64 = 120.0;
+        assert!(std::env::var_os("TOKENTRAIL_DB").is_some(), "name a copy of the database");
+        let mut spec = AppSpec::without_init("TokenTrail", (1440.0, 900.0), view);
+        spec.fonts = FONTS;
+        spec.families = ("Geist", "Geist Mono");
+        spec.poll = Some(state::poll);
+        let app = spec
+            .with_init(|| {
+                let mut s = State::new(Arc::new(Shared::default()));
+                synced(&mut s);
+                s.page = Page::Settings;
+                s.overview = fixture::live(Range::All).map(Arc::new);
+                s.models.page = fixture::live_models(Range::All).map(|(p, _)| Arc::new(p));
+                s.families.page = fixture::live_families(Range::All).map(|(p, _)| Arc::new(p));
+                s.projects.page = fixture::live_projects(Range::All).map(|(p, _)| Arc::new(p));
+                s.trends.page = fixture::live_trends(Range::All).map(Arc::new);
+                s
+            })
+            .compositor(aurora::Aurora::default());
+        let config = rune::tooling::HeadlessStepperConfig::default().size(1440.0, 900.0).scale(2.0).fps(FPS).gpu_timestamps(true);
+        let mut app = app.headless_stepper(config).expect("a GPU");
+        app.step_frames(60).expect("settings");
+
+        let top = |app: &rune::tooling::HeadlessStepper<State>| {
+            let s = app.state();
+            let model = s.models.page.as_ref().and_then(|p| p.rows.first()).map(|r| r.model.clone());
+            let family = s.families.page.as_ref().and_then(|p| p.rows.iter().find(|r| !r.is_other)).map(|r| r.family.clone());
+            (model.expect("a model"), family.expect("a family"))
+        };
+        let (model, family) = top(&app);
+        let (_, model_card) = fixture::live_models(Range::All).expect("models");
+        let (_, family_card) = fixture::live_families(Range::All).expect("families");
+        app.state_mut().models.snap = Some(state::CardSnap { model: model.clone(), range: Range::All, card: model_card.map(Arc::new) });
+        app.state_mut().families.snap =
+            Some(state::FamilyCardSnap { family: family.clone(), range: Range::All, card: family_card.map(Arc::new) });
+
+        println!("{:14} {:>15} {:>15} {:>15} {:>13} {:>8} {:>17}", "", "gpu ms p50/p95", "update p50/p95", "encode p50/p95", "passes p50/max", "at rest", "first frame");
+        let mut run = |name: &str, open: &dyn Fn(&mut State, &mut rune::Tx)| {
+            // The first visit compiles and warms; the later ones are timed.
+            let mut frames = Vec::new();
+            let mut rest = 0;
+            // What the click waits for: on the first visit, then the slowest after.
+            let mut first = (0.0, 0.0f64);
+            for visit in 0..4 {
+                app.update(|s, tx| s.go(Page::Settings, tx));
+                app.step_frames(40).expect("settings");
+                app.update(|s, tx| open(s, tx));
+                let arrival = app.step_frames((1.1 * FPS) as usize).expect("an arrival");
+                if visit > 0 {
+                    first.1 = first.1.max(arrival[0].total_cpu_ms());
+                    frames.extend(arrival);
+                } else {
+                    first.0 = arrival[0].total_cpu_ms();
+                }
+                rest = app.step_frames(10).expect("at rest").last().map_or(0, |f| f.extra_passes);
+            }
+            let spread = |of: &dyn Fn(&rune::tooling::PassTimings) -> f64| {
+                let mut v: Vec<f64> = frames.iter().map(of).collect();
+                v.sort_by(f64::total_cmp);
+                (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1])
+            };
+            let (gpu, update, encode) = (spread(&|f| f.gpu_ms.unwrap_or(0.0)), spread(&|f| f.update_ms), spread(&|f| f.encode_ms));
+            let passes = spread(&|f| f.extra_passes as f64);
+            println!(
+                "{name:14} {:7.2}/{:7.2} {:7.2}/{:7.2} {:7.2}/{:7.2} {:6}/{:6} {rest:8} {:8.2}/{:8.2}",
+                gpu.0, gpu.1, update.0, update.1, encode.0, encode.1, passes.0, passes.2, first.0, first.1
+            );
+        };
+        run("overview", &|s, tx| s.go(Page::Overview, tx));
+        run("models", &|s, tx| s.go(Page::Models, tx));
+        run("families", &|s, tx| s.go(Page::Families, tx));
+        run("projects", &|s, tx| s.go(Page::Projects, tx));
+        run("trends", &|s, tx| s.go(Page::Trends, tx));
+        run("model card", &|s, tx| {
+            s.go(Page::Models, tx);
+            s.open_card(model.clone());
+        });
+        run("family card", &|s, tx| {
+            s.go(Page::Families, tx);
+            s.open_family(family.clone());
+        });
+    }
 }

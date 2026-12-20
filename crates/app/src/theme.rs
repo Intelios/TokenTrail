@@ -95,7 +95,17 @@ pub fn gain() -> Color { Color::srgb(0x8fe8bc) }
 /// The page's side margin.
 pub const GUTTER: f32 = 56.0;
 
-/// A soft glow of `color` around whatever `el` draws (lines, dots, bars).
+/// A soft glow of `color` around a solid box (a dot, a tile, a bar), worked out
+/// in the box's own draw, so it costs next to nothing. A box that is see-through
+/// anywhere, or anything that isn't a box, needs `glow`.
+pub fn halo(el: El, color: Color, blur: f32) -> El {
+    el.shadow(0.0, blur, color)
+}
+
+/// A soft glow of `color` around whatever `el` draws (lines, shapes, fading
+/// bars). It follows every pixel drawn, at the price of a picture of its own and
+/// its blur passes for each `el`, again on every frame it moves: give many
+/// shapes one between them, and solid boxes a `halo`.
 pub fn glow(el: El, color: Color, blur: f32) -> El {
     el.drop_shadow(0.0, 0.0, blur, color)
 }

@@ -173,11 +173,11 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
                             .radius(5.0)
                             .fill(Color::WHITE)
                             .border(3.0, color)
-                            .drop_shadow(0.0, 0.0, 14.0, color),
+                            .shadow(0.0, 14.0, color),
                     )
                     .child({
                         // Left of its dot, unless that would cross the axis.
-                        let t = text(label).font(theme::MONO_XS).color(Color::WHITE).w(180.0).drop_shadow(0.0, 0.0, 8.0, Color::BLACK);
+                        let t = text(label).font(theme::MONO_XS).color(Color::WHITE).w(180.0).text_shadow(0.0, 0.0, 8.0, Color::BLACK);
                         if geo.center(k) / VW < 0.15 { t.absolute(10.0, -22.0) } else { t.absolute(-190.0, -22.0).align(Align::End) }
                     }),
             );
@@ -192,7 +192,7 @@ pub fn view(card: &Series, color: Color, text_color: Color, layers: Layers, hove
             .key("daily/peak")
             .font(theme::MONO_XS)
             .color(Color::WHITE)
-            .drop_shadow(0.0, 0.0, 8.0, color)
+            .text_shadow(0.0, 0.0, 8.0, color)
             .w(140.0);
         let top = (y(pts[p]) - 18.0).max(-16.0) / H;
         plot = plot.child(if fx > 0.8 {

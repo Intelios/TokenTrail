@@ -24,8 +24,9 @@ pub fn view(work: &[[i64; 24]; 7]) -> El {
                 .child(row().grow(1.0).justify_between().children((0..24).map(|h| {
                     let v = work[d][h] as f32 / max;
                     let o = if work[d][h] == 0 { 0.06 } else { 0.1 + 0.9 * v };
-                    let cell = dot(7.0, Color::WHITE).opacity(o);
-                    if o > 0.6 { theme::glow(cell, Color::WHITE.alpha(0.6 * o), 8.0) } else { cell }
+                    // Dim by colour: an `opacity` would draw each dot apart.
+                    let cell = dot(7.0, Color::WHITE.alpha(o));
+                    if o > 0.6 { theme::halo(cell, Color::WHITE.alpha(0.6 * o), 8.0) } else { cell }
                 })))
         });
         let ticks = row()

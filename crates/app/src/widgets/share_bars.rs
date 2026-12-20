@@ -52,7 +52,7 @@ pub fn view(bars: &[Bar], total: f64, tints: &Tints, hover: Option<&str>, roomy:
             .w_frac(share)
             // The smallest share is still a whole round end.
             .min_w(BAR)
-            .drop_shadow(0.0, 0.0, 18.0, color.alpha(0.6));
+            .shadow(0.0, 18.0, color.alpha(0.6));
         let pct = if total > 0.0 { format!("{}%", (b.value / total * 100.0).round() as i64) } else { "—".into() };
         let model = b.model.to_string();
         let hovered = model.clone();
@@ -115,7 +115,7 @@ pub fn view(bars: &[Bar], total: f64, tints: &Tints, hover: Option<&str>, roomy:
                     .color(theme::bright())
                     .w(68.0)
                     .align(Align::End)
-                    .drop_shadow(0.0, 0.0, 8.0, Color::BLACK),
+                    .text_shadow(0.0, 0.0, 8.0, Color::BLACK),
             )
             .child(text(pct).font(theme::MONO).color(theme::soft()).w(34.0).align(Align::End))
     }))

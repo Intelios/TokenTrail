@@ -263,7 +263,7 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
                             el().size(9.0, 9.0)
                                 .radius(4.5)
                                 .fill(top_color)
-                                .drop_shadow(0.0, 0.0, 8.0, top_color),
+                                .shadow(0.0, 8.0, top_color),
                         )
                         .child(stat_name("top", top.copied(), top_color)),
                 )
@@ -533,7 +533,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                     text(display_pct(displayed(i), 1.0))
                         .font(theme::RING_NUM)
                         .color(theme::bright())
-                        .drop_shadow(0.0, 0.0, 22.0, c),
+                        .text_shadow(0.0, 0.0, 22.0, c),
                 )
                 .child(
                     row()
@@ -544,7 +544,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                             el().size(7.0, 7.0)
                                 .radius(3.5)
                                 .fill(c)
-                                .drop_shadow(0.0, 0.0, 8.0, c),
+                                .shadow(0.0, 8.0, c),
                         )
                         .child(
                             text(seg.name.clone())

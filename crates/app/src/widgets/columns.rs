@@ -163,9 +163,9 @@ type Parts = Vec<(f64, Color)>;
 /// left, out of a baseline that clips them, when they first show.
 ///
 /// Built once per data (`rune::memo`): hovering never rebuilds them, the
-/// hovered column lights up through `lit`. Columns glow in their biggest
-/// part's colour, one glow per colour rather than one per column, so a
-/// year of days costs a handful of blur passes, not hundreds.
+/// hovered column lights up through `lit`. Each bar is one box, its parts and
+/// its glow (in its biggest part's colour) drawn with it, so a year of them
+/// grows in without a blur pass or a clip between them.
 pub fn bars(key: &str, geo: &Geometry, h: f32, scale: &Scale, dates: &[String], stack: &dyn Fn(usize) -> Vec<(f64, Color)>) -> El {
     // (column, day, its parts) for every day column.
     let cols: Vec<(usize, usize, Parts)> = geo
@@ -184,37 +184,44 @@ pub fn bars(key: &str, geo: &Geometry, h: f32, scale: &Scale, dates: &[String], 
     }
     rune::memo(format!("{key}/bars"), version.finish(), || {
         let spread = (geo.cols.len() as f32 * 0.008).min(motion::GROW_SPREAD);
-        // Columns by the part they glow in: its biggest.
-        let mut groups: Vec<(usize, Color, El)> = Vec::new();
-        for (k, i, parts) in cols {
-            let Some((lead, &(_, glow))) = parts.iter().enumerate().max_by(|a, b| a.1.0.total_cmp(&b.1.0)) else { continue };
+        let slots = cols.into_iter().filter_map(|(k, i, parts)| {
             let parts: Vec<(f64, Color)> = parts.into_iter().filter(|(v, _)| *v > 0.0).collect();
+            let &(_, lead) = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
             let total: f64 = parts.iter().map(|(v, _)| v).sum();
-            if total <= 0.0 {
-                continue;
-            }
             let bar_h = (h - scale.y(total, h)).max(2.0);
-            let mut bar = bar_shape(bar_h).key(format!("{key}/bar/{}", dates[i]));
-            for (v, color) in parts.iter().rev() {
-                bar = bar.child(el().w_full().h(bar_h * (*v / total) as f32).fill(*color));
-            }
-            let slot = slot(geo, k, h)
-                .key(format!("{key}/slot/{}", dates[i]))
-                .child(
-                    bar.transition(Transition::move_edge(Edge::Bottom))
-                        .transition_motion(motion::GROW, Anim::INSTANT)
-                        .enter_delay(spread * k as f32 / geo.cols.len() as f32),
-                );
-            match groups.iter_mut().find(|g| g.0 == lead) {
-                Some(g) => g.2 = std::mem::replace(&mut g.2, el()).child(slot),
-                None => groups.push((lead, glow, el().key(format!("{key}/bars/{lead}")).absolute(0.0, 0.0).w_full().h(h).clip_y().child(slot))),
-            }
-        }
-        el().absolute(0.0, 0.0)
-            .w_full()
-            .h(h)
-            .children(groups.into_iter().map(|(_, glow, layer)| theme::glow(layer, glow.alpha(0.4), 7.0)))
+            let bar = theme::halo(stacked(bar_shape(bar_h), bar_h, &parts, total), lead.alpha(0.4), 7.0)
+                .key(format!("{key}/bar/{}", dates[i]))
+                .transition(Transition::move_edge(Edge::Bottom))
+                .transition_motion(motion::GROW, Anim::INSTANT)
+                .enter_delay(spread * k as f32 / geo.cols.len() as f32);
+            Some(slot(geo, k, h).key(format!("{key}/slot/{}", dates[i])).child(bar))
+        });
+        el().absolute(0.0, 0.0).w_full().h(h).clip_y().children(slots)
     })
+}
+
+/// The most colour stops a gradient holds (Rune's), two to a part.
+const MAX_STOPS: usize = 16;
+
+/// `bar` filled with its parts, the first lowest: hard stops down one box, or
+/// boxes of their own for a day of more parts than a gradient holds.
+fn stacked(bar: El, bar_h: f32, parts: &[(f64, Color)], total: f64) -> El {
+    if let [(_, color)] = parts {
+        return bar.fill(*color);
+    }
+    if parts.len() * 2 > MAX_STOPS {
+        return bar
+            .clip_corners([BAR_R, BAR_R, 0.0, 0.0])
+            .children(parts.iter().rev().map(|(v, color)| el().w_full().h(bar_h * (*v / total) as f32).fill(*color)));
+    }
+    let mut stops = Vec::with_capacity(parts.len() * 2);
+    let mut at = 0.0;
+    for (v, color) in parts.iter().rev() {
+        stops.push(((at / total) as f32, *color));
+        at += v;
+        stops.push(((at / total) as f32, *color));
+    }
+    bar.linear_gradient(PI, stops)
 }
 
 /// A column's full-height slot, its bar standing at the foot.
@@ -222,10 +229,12 @@ pub fn slot(geo: &Geometry, k: usize, h: f32) -> El {
     col().absolute_frac(geo.x[k], 0.0).w_frac(geo.w[k]).h(h).justify_end().items_center()
 }
 
+/// How round a bar's top is.
+const BAR_R: f32 = 2.5;
+
 /// TT1's bar: 72 % of its slot, never wider than 40 pt, its top rounded.
 fn bar_shape(h: f32) -> El {
-    let r = 2.5;
-    col().w_frac(BAR_FILL).max_w(BAR_MAX).min_w(1.0).h(h).corners([r, r, 0.0, 0.0]).clip_corners([r, r, 0.0, 0.0])
+    col().w_frac(BAR_FILL).max_w(BAR_MAX).min_w(1.0).h(h).corners([BAR_R, BAR_R, 0.0, 0.0])
 }
 
 /// The hovered column lit: a pale sheen that fades in over its bar and out

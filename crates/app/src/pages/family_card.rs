@@ -168,7 +168,7 @@ fn head(ui: &FamilyCardUi, card: &FamilyCard, color: Color) -> El {
                             marks::family_fill(el(), &card.family, card.color_rank)
                                 .size(16.0, 16.0)
                                 .radius(8.0)
-                                .drop_shadow(0.0, 0.0, 18.0, color),
+                                .shadow(0.0, 18.0, color),
                         )
                         .child(
                             text(card.family.clone())
@@ -371,7 +371,7 @@ fn layer_switch(
                 .h(2.0)
                 .radius(2.0)
                 .fill(swatch)
-                .drop_shadow(0.0, 0.0, 6.0, glow)
+                .shadow(0.0, 6.0, glow)
                 .mt(11.0)
                 .mr(3.0),
         )
@@ -686,7 +686,7 @@ fn harnesses(card: &FamilyCard) -> El {
                 .radius(3.0)
                 .w_frac((h.tokens as f32 / total - 0.004).max(0.004))
                 .fill(c)
-                .drop_shadow(0.0, 0.0, 12.0, c.alpha(0.7))
+                .shadow(0.0, 12.0, c.alpha(0.7))
         }));
     let mut table = col().key("family-card/harnesses/table").w_full().child(
         row()
@@ -780,7 +780,7 @@ fn project_row(s: &State, i: usize) -> El {
                     el().size(7.0, 7.0)
                         .radius(3.5)
                         .fill(color)
-                        .drop_shadow(0.0, 0.0, 8.0, color),
+                        .shadow(0.0, 8.0, color),
                 )
                 .child(
                     text(project_name(&p.project).to_string())

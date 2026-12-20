@@ -187,7 +187,7 @@ fn tooltip(look: &Look, geo: &Geometry, k: usize) -> El {
                         .key(format!("pchart/tip/{}", page.rows[r].project))
                         .items_center()
                         .gap(8.0)
-                        .child(theme::glow(dot(6.0, c), c, 6.0))
+                        .child(theme::halo(dot(6.0, c), c, 6.0))
                         .child(text(look.names[r].clone()).font(theme::LABEL).color(theme::soft()).grow(1.0).min_w(0.0).truncate())
                         .child(text(format::tokens(v)).font(theme::MONO_SM).color(theme::bright()).ml(12.0)),
                 );

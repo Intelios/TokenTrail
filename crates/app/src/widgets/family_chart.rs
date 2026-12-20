@@ -2,7 +2,9 @@
 //! handover markers, a running total on its own axis and a 7-day average.
 //! Idle runs fold into quiet columns, as on the other cards.
 
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
+use std::hash::{Hash, Hasher};
 
 use rune::{Align, Anim, Color, Edge, El, LineCap, Path, Shape, Transition, canvas, col, el, row, text};
 use tt_core::pages::Column;
@@ -201,7 +203,6 @@ fn bars(
                     PI / 2.0,
                     [(0.0, top), (0.55, color.alpha(0.72)), (1.0, bottom)],
                 )
-                .drop_shadow(0.0, -2.0, 10.0, color.alpha(0.35))
                 .transition(Transition::move_edge(Edge::Bottom))
                 .transition_motion(motion::GROW, Anim::INSTANT)
                 .enter_delay((k as f32 * 0.008).min(motion::GROW_SPREAD));
@@ -210,12 +211,19 @@ fn bars(
                 .child(bar)
         })
         .collect();
-    el().key("family-chart/bars")
+    let layer = el()
+        .key("family-chart/bars")
         .absolute(0.0, 0.0)
         .w_full()
         .h(h)
         .clip_y()
-        .children(bars)
+        .children(bars);
+    // One glow for them all: one a bar is two hundred blurs a frame.
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h(h)
+        .clip_y()
+        .child(layer.drop_shadow(0.0, -2.0, 10.0, color.alpha(0.35)))
 }
 
 fn handover_marks(
@@ -283,7 +291,7 @@ fn handover_marks(
                 .fill(Color::WHITE)
                 .radius(1.0)
                 .rotate(0.785)
-                .drop_shadow(0.0, 0.0, 8.0, color),
+                .shadow(0.0, 8.0, color),
         );
         marks.push(mark);
     }
@@ -427,42 +435,52 @@ pub fn strip_max(model: &tt_core::pages::family::FamilyModel) -> f32 {
     buckets(&model.days).into_iter().max().unwrap_or(0) as f32
 }
 
+/// A strip's cell and the gap after it, in points.
+const CELL: f32 = 2.0;
+const PITCH: f32 = 2.8;
+
 /// A model's range as at most 60 time buckets. Intensity is relative to the
-/// family's busiest bucket, so rows can be compared at a glance.
+/// family's busiest bucket, so rows can be compared at a glance. One shape and
+/// one pointer for them all: a family of models has hundreds of cells.
 pub fn strip(model: &tt_core::pages::family::FamilyModel, max: f32, color: Color, key: &str) -> El {
     let vals = buckets(&model.days);
+    let n = vals.len();
     let max = max.max(1.0);
-    row()
-        .key(key.to_string())
-        .gap(0.8)
-        .h(14.0)
-        .items_center()
-        .children(vals.into_iter().enumerate().map(|(i, v)| {
-            let name = model.model.clone();
-            let cell = el()
-                .key(format!("{key}/cell/{i}"))
-                .w(2.0)
-                .h(10.0)
-                .radius(1.0);
-            let cell = if v > 0 {
-                let a = 0.18 + 0.82 * (v as f32 / max).sqrt();
-                cell.fill(color.alpha(a))
+    let mut version = DefaultHasher::new();
+    (&vals, max.to_bits(), [color.r, color.g, color.b, color.a].map(f32::to_bits)).hash(&mut version);
+    let cells = rune::memo(format!("{key}/cells"), version.finish(), || {
+        let mut shape = Shape::new();
+        for (i, v) in vals.into_iter().enumerate() {
+            let fill = if v > 0 {
+                color.alpha(0.18 + 0.82 * (v as f32 / max).sqrt())
             } else {
-                cell.fill(Color::WHITE.alpha(0.045))
+                Color::WHITE.alpha(0.045)
             };
-            cell.on_hover_change(move |s: &mut State, inside, _| {
-                if inside {
-                    s.families.strip_hover = Some((name.clone(), i));
-                } else if s
-                    .families
-                    .strip_hover
-                    .as_ref()
-                    .is_some_and(|(m, k)| m == &name && *k == i)
-                {
-                    s.families.strip_hover = None;
-                }
-            })
-        }))
+            shape = shape.rounded_rect([i as f32 * PITCH, 2.0, CELL, 10.0], 1.0, fill);
+        }
+        canvas(shape.view_box(n as f32 * PITCH, 14.0)).w_full().h(14.0)
+    });
+    let name = model.model.clone();
+    let left = model.model.clone();
+    el().key(key.to_string())
+        .w_full()
+        .max_w(n as f32 * PITCH)
+        .h(14.0)
+        .child(cells)
+        .on_pointer_move_local(move |s: &mut State, e, _tx| {
+            if n == 0 || e.w <= 0.0 {
+                return;
+            }
+            let cell = ((e.x / e.w).clamp(0.0, 0.9999) * n as f32) as usize;
+            if s.families.strip_hover.as_ref().is_none_or(|(m, k)| *m != name || *k != cell) {
+                s.families.strip_hover = Some((name.clone(), cell));
+            }
+        })
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if !inside && s.families.strip_hover.as_ref().is_some_and(|(m, _)| *m == left) {
+                s.families.strip_hover = None;
+            }
+        })
 }
 
 /// The dates and total a strip cell stands for.

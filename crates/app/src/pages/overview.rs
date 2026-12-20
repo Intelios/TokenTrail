@@ -160,7 +160,7 @@ fn legend(page: &OverviewPage) -> El {
                 .key(format!("legend/{}", s.source))
                 .items_center()
                 .gap(8.0)
-                .child(theme::glow(dot(6.0, color), color, 8.0))
+                .child(theme::halo(dot(6.0, color), color, 8.0))
                 .child(text(theme::source_label(&s.source)).font(theme::LABEL).color(theme::dim()))
         }))
 }

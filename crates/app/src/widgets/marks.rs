@@ -60,10 +60,8 @@ pub fn rank_tile_lg(n: usize, family: &str, rank: usize) -> El {
 
 fn tile(n: usize, family: &str, rank: usize, size: f32, font: TextStyle) -> El {
     let color = theme::family_color(family, rank);
-    family_fill(el(), family, rank)
-        .size(size, size)
-        .radius(size * 0.32)
-        .drop_shadow(0.0, 0.0, 14.0, color.alpha(0.55))
+    let tile = family_fill(el(), family, rank).size(size, size).radius(size * 0.32);
+    theme::halo(tile, color.alpha(0.55), 14.0)
         .child(
             col()
                 .absolute(0.0, 0.0)
@@ -91,7 +89,7 @@ pub fn capsule(source: &str, share: Option<f64>) -> El {
         .py(4.0)
         .radius(999.0)
         .fill(color.alpha(0.15))
-        .child(theme::glow(dot.size(6.0, 6.0).radius(3.0), color, 8.0))
+        .child(theme::halo(dot.size(6.0, 6.0).radius(3.0), color, 8.0))
         .child(text(theme::source_label(source)).font(theme::CAPSULE).color(theme::source_text(source)));
     if let Some(share) = share {
         cap = cap.child(text(format::share(share)).font(theme::MONO_XXS).color(theme::source_text(source).alpha(0.75)));
@@ -112,6 +110,6 @@ pub fn model_capsule(model: &str, tints: &Tints<'_>) -> El {
         .py(4.0)
         .radius(999.0)
         .fill(color.alpha(0.15))
-        .child(theme::glow(family_fill(el(), family, rank).size(6.0, 6.0).radius(3.0), color, 8.0))
+        .child(theme::halo(family_fill(el(), family, rank).size(6.0, 6.0).radius(3.0), color, 8.0))
         .child(text(model.to_string()).font(theme::CAPSULE).color(theme::family_text(family, rank)))
 }

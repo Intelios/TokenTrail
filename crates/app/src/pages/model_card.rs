@@ -253,7 +253,7 @@ fn layer_switch(key: &str, label: &str, on: bool, swatch: Color, glow: Color, pi
     row()
         .key(format!("card/layer/{key}"))
         .items_start()
-        .child(el().w(14.0).h(2.0).radius(2.0).fill(swatch).drop_shadow(0.0, 0.0, 6.0, glow).mt(11.0).mr(3.0))
+        .child(el().w(14.0).h(2.0).radius(2.0).fill(swatch).shadow(0.0, 6.0, glow).mt(11.0).mr(3.0))
         .child(nav_word(format!("card/layer/{key}/word"), label, on, theme::NAV_SM, move |s: &mut State, _: &mut rune::Tx| {
             if let Some(card) = s.models.card.as_mut() {
                 pick(card);
@@ -335,7 +335,7 @@ fn harnesses(card: &ModelCard) -> El {
             .h(6.0)
             .radius(3.0)
             .w_frac((h.tokens as f32 / total - 0.004).max(0.004))
-            .drop_shadow(0.0, 0.0, 12.0, color.alpha(0.7))
+            .shadow(0.0, 12.0, color.alpha(0.7))
     }));
     let mut table = col()
         .key("card/harnesses/table")
@@ -438,7 +438,7 @@ fn project_row(s: &State, i: usize) -> El {
                 .items_center()
                 .gap(9.0)
                 .min_w(0.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(color).drop_shadow(0.0, 0.0, 8.0, color))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(color).shadow(0.0, 8.0, color))
                 .child(
                     text(if p.project == "unknown" { "unknown".to_string() } else { project_name(&p.project).to_string() })
                         .font(theme::CAPTION)

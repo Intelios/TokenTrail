@@ -182,7 +182,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .gap(10.0)
                                 .mb(8.0)
                                 // A steady glow, not the mockup's pulse: nothing animates at rest.
-                                .child(theme::glow(crate::shell::dot(6.0, theme::live()), theme::live(), 10.0))
+                                .child(theme::halo(crate::shell::dot(6.0, theme::live()), theme::live(), 10.0))
                                 .child(text("leaderboard").font(theme::CAPTION).color(theme::text()))
                                 .child(text(format!("· {}", range_text(s.models.range))).font(theme::CAPTION).color(theme::dim())),
                         )
