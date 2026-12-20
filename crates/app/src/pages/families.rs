@@ -1,5 +1,6 @@
 //! Families: the range's leaders, a joined share of the chosen measure, and
-//! one table whose rows open onto their models and family card.
+//! one table whose rows open onto their models. A family's name, its share and
+//! its row's "card →" all open its card.
 
 use rune::{Align, Anim, Color, Cursor, Cx, El, GridTrack, Transition, col, el, row, text};
 use tt_core::pages::families::{FamiliesPage, FamilyRow};
@@ -167,6 +168,27 @@ fn head(s: &State, page: &FamiliesPage, roomy: bool, count: usize, models: usize
     page_head("families", page_title("families"), page_caption(sub), Some(switches), roomy)
 }
 
+/// Makes `e` a link to `family`'s card.
+fn opens(e: El, family: &str) -> El {
+    let name = family.to_string();
+    e.cursor(Cursor::Pointer)
+        .role("link")
+        .label(format!("open the {family} card"))
+        .on_press(move |s: &mut State, _: &mut rune::Tx| s.open_family(name.clone()))
+}
+
+/// A headline family's name, which opens its card.
+fn stat_name(key: &str, family: Option<&FamilyRow>, color: Color) -> El {
+    let name = text(family.map(|r| r.family.clone()).unwrap_or_else(|| "—".into()))
+        .key(format!("families/stat/{key}"))
+        .font(theme::SMALL_STAT)
+        .color(color);
+    match family {
+        Some(r) => opens(name.hover_brightness(1.3), &r.family),
+        None => name,
+    }
+}
+
 fn stat(key: &str, label: &str, shown: String, settled: String, color: Color) -> El {
     col()
         .child(figure(key, shown, settled, theme::SMALL_STAT, color))
@@ -213,15 +235,12 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
     } else {
         "est. cost · not priced".into()
     };
-    let top_name = top.map(|r| r.family.as_str()).unwrap_or("—");
     let top_color = top
         .map(|r| theme::family_color(&r.family, r.color_rank))
         .unwrap_or(theme::dim());
-    let costly_name = costly.map(|r| r.family.as_str()).unwrap_or("—");
     let costly_color = costly
         .map(|r| theme::family_color(&r.family, r.color_rank))
         .unwrap_or(theme::dim());
-    let newest_name = newest.map(|r| r.family.as_str()).unwrap_or("—");
     let newest_color = newest
         .map(|r| theme::family_color(&r.family, r.color_rank))
         .unwrap_or(theme::dim());
@@ -246,7 +265,7 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
                                 .fill(top_color)
                                 .drop_shadow(0.0, 0.0, 8.0, top_color),
                         )
-                        .child(text(top_name).font(theme::SMALL_STAT).color(top_color)),
+                        .child(stat_name("top", top.copied(), top_color)),
                 )
                 .child(
                     row()
@@ -262,19 +281,22 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
                         )),
                 ),
         )
-        .child(stat(
-            "families/stat/costly",
-            &format!(
-                "costliest · {}",
-                costly
-                    .and_then(|r| r.cost_usd)
-                    .map(|c| format::cost(Some(c)))
-                    .unwrap_or_else(|| "—".into())
-            ),
-            costly_name.into(),
-            costly_name.into(),
-            costly_color,
-        ))
+        .child(
+            col()
+                .child(stat_name("costly", costly.copied(), costly_color))
+                .child(
+                    text(format!(
+                        "costliest · {}",
+                        costly
+                            .and_then(|r| r.cost_usd)
+                            .map(|c| format::cost(Some(c)))
+                            .unwrap_or_else(|| "—".into())
+                    ))
+                    .font(theme::LABEL)
+                    .color(theme::dim())
+                    .mt(9.0),
+                ),
+        )
         .child(stat(
             "families/stat/cost",
             &cost_label,
@@ -291,11 +313,7 @@ fn stats(s: &State, page: &FamiliesPage, rows: &[&FamilyRow], total: f64, m: Mea
         ))
         .child(
             col()
-                .child(
-                    text(newest_name)
-                        .font(theme::SMALL_STAT)
-                        .color(newest_color),
-                )
+                .child(stat_name("newest", newest.copied(), newest_color))
                 .child(
                     text(format!(
                         "newest family · since {}",
@@ -447,6 +465,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 String::new()
             };
             let key = if seg.more { "more".to_string() } else { seg.name.clone() };
+            let fill = if seg.more { fill } else { opens(fill, &seg.name) };
             fill.key(format!("families/share/seg/{key}"))
                 .h(46.0)
                 .w_frac(displayed(i) as f32)
@@ -456,7 +475,6 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 .frame_motion(Anim::INSTANT)
                 .transition(Transition::none())
                 .opacity(if dim { 0.35 } else { 1.0 })
-                .cursor(Cursor::Pointer)
                 .on_hover_change({
                     let name = seg.name.clone();
                     move |s: &mut State, inside, _| {
@@ -470,7 +488,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 .child(
                     text(label)
                         .font(theme::LABEL)
-                        .color(theme::ink_on(color))
+                        .color(if seg.more { theme::soft() } else { theme::ink_on(color) })
                         .ml(10.0)
                         .mr(10.0)
                         .min_w(0.0)
@@ -495,12 +513,12 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 .as_ref()
                 .is_some_and(|h| h != &seg.name);
             let key = if seg.more { "more".to_string() } else { seg.name.clone() };
-            col()
+            let label = if seg.more { col() } else { opens(col(), &seg.name) };
+            label
                 .key(format!("families/share/label/{key}"))
                 .min_w(0.0)
                 .transition(Transition::none())
                 .opacity(if dim { 0.4 } else { 1.0 })
-                .cursor(Cursor::Pointer)
                 .on_hover_change({
                     let name = seg.name.clone();
                     move |s: &mut State, inside, _| {
@@ -554,7 +572,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
 }
 
 fn table(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
-    let cols = [2.6, 1.35, 0.85, 0.85, 0.7, 1.35, 0.3].map(|w| GridTrack::new(0.0, w));
+    let cols = [2.5, 1.35, 0.75, 0.8, 0.7, 1.45, 0.6, 0.25].map(|w| GridTrack::new(0.0, w));
     let head = row()
         .grid_columns(&cols)
         .px(10.0)
@@ -597,6 +615,7 @@ fn table(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 .w_full()
                 .align(Align::End),
         )
+        .child(text("").font(theme::LABEL))
         .child(text("").font(theme::LABEL));
 
     let mut body = col().w_full();
@@ -640,7 +659,14 @@ fn table(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                                 row()
                                     .items_end()
                                     .gap(10.0)
-                                    .child(text(r.family.clone()).font(theme::BODY).color(tc))
+                                    .child(opens(
+                                        text(r.family.clone())
+                                            .key(format!("families/name/{}", r.family))
+                                            .font(theme::BODY)
+                                            .color(tc)
+                                            .hover_brightness(1.5),
+                                        &r.family,
+                                    ))
                                     .child(
                                         text(format!(
                                             "{} model{}",
@@ -690,6 +716,7 @@ fn table(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 row()
                     .w_full()
                     .min_w(0.0)
+                    .pl(26.0)
                     .items_center()
                     .gap(10.0)
                     .child(
@@ -712,6 +739,16 @@ fn table(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                             .w(42.0)
                             .align(Align::End),
                     ),
+            )
+            .child(
+                row().w_full().justify_end().child(opens(
+                    text("card →")
+                        .key(format!("families/open/{}", r.family))
+                        .font(theme::CAPTION)
+                        .color(tc)
+                        .hover_brightness(1.5),
+                    &r.family,
+                )),
             )
             .child(
                 text(if is_open { "▴" } else { "▾" })
@@ -803,27 +840,7 @@ fn lineage(
     if let Some(h) = hover {
         story = story.child(text(h).font(theme::LABEL).color(theme::soft()));
     }
-    box_el = box_el.child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .pb(12.0)
-            .child(story)
-            .child(
-                text(format!("open the {} card →", r.family))
-                    .key(format!("families/open/{}", r.family))
-                    .font(theme::CAPTION)
-                    .color(text_color)
-                    .hover_brightness(1.5)
-                    .cursor(Cursor::Pointer)
-                    .role("link")
-                    .on_press({
-                        let name = r.family.clone();
-                        move |s: &mut State, _: &mut rune::Tx| s.open_family(name.clone())
-                    }),
-            ),
-    );
+    box_el = box_el.child(story.w_full().items_center().pb(12.0));
     box_el = box_el.child(
         row()
             .grid_columns(&head_cols)

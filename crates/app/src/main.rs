@@ -1910,6 +1910,29 @@ mod tests {
     }
 
     #[test]
+    fn a_family_card_opens_from_its_name_its_share_and_its_row() {
+        for key in [
+            "families/open/GPT",
+            "families/name/GPT",
+            "families/share/seg/GPT",
+            "families/share/label/GPT",
+            "families/stat/top",
+        ] {
+            let mut rt = families_runtime(false);
+            let want = if key.ends_with("GPT") { "GPT" } else { "Claude" };
+            click_in_view(&mut rt, key);
+            assert!(
+                matches!(rt.state.place(), state::Place::Family { ref family, range: Range::All } if family == want),
+                "{key} opens the {want} card"
+            );
+            assert!(rt.state.families.open.is_empty(), "{key} leaves the rows folded");
+        }
+        let mut rt = families_runtime(false);
+        click_in_view(&mut rt, "families/share/label/more");
+        assert_eq!(rt.state.place(), state::Place::Page(Page::Families), "the rest is no one family");
+    }
+
+    #[test]
     fn family_layers_search_and_sort_never_re_query() {
         let mut rt = families_runtime(true);
         let page = Arc::clone(rt.state.families.page.as_ref().unwrap());

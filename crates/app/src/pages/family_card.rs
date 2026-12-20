@@ -608,6 +608,7 @@ fn line_of_models(s: &State, card: &FamilyCard, color: Color, text_color: Color)
                     row()
                         .w_full()
                         .min_w(0.0)
+                        .pl(16.0)
                         .items_center()
                         .gap(6.0)
                         .child(
