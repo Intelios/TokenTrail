@@ -667,7 +667,6 @@ pub struct ModelsUi {
     /// Only models with open or closed weights, or every model. Not kept
     /// between launches: the page opens on all of them.
     pub show: Option<Weights>,
-    pub search: TextEdit,
     /// Leaderboard group lines that are open, by `FeedItem::key`.
     pub open: HashSet<String>,
     pub page: Option<Arc<ModelsPage>>,
@@ -716,7 +715,6 @@ impl Default for ModelsUi {
             range: Range::All,
             measure: Measure::Tokens,
             show: None,
-            search: TextEdit::default(),
             open: HashSet::new(),
             page: None,
             error: None,

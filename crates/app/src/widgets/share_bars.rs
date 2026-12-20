@@ -22,7 +22,7 @@ pub struct Bar<'a> {
 }
 
 const ROW: f32 = 26.0;
-const GAP: f32 = 12.0;
+const GAP: f32 = 14.0;
 /// A bar's thickness.
 const BAR: f32 = 16.0;
 /// How tall six bars stand; the leaderboard beside them matches it.

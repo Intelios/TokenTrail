@@ -1,14 +1,13 @@
 //! Models: who led the range and by how much, the top six, the leaderboard's
 //! moves, then every model in one table that sorts by the page's measure,
-//! filters as you type and keeps its column header pinned once it reaches the
-//! top. A row (or a bar, or a leaderboard line) opens that model's card. The
-//! whole page narrows to models with open or closed weights, as if only those
-//! had been used.
+//! its column header pinned once it reaches the top. A row (or a bar, or a
+//! leaderboard line) opens that model's card. The whole page narrows to models
+//! with open or closed weights, as if only those had been used.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, row, text};
 use tt_core::pages::models::{ModelRow, ModelsPage};
 use tt_core::pages::overview::Range;
 use tt_core::weights::Weights;
@@ -134,7 +133,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("models/mid")
                 .w_full()
                 .px(GUTTER)
-                .pt(36.0)
+                .pt(48.0)
                 .gap(if roomy { 56.0 } else { 40.0 })
                 .items_start()
                 // Near TT1's proportions: the top six get the room, the
@@ -262,7 +261,7 @@ fn stats(s: &State, page: &ModelsPage, rows: &[&ModelRow], total: f64, tints: &T
         .key("models/stats")
         .w_full()
         .px(GUTTER)
-        .pt(30.0)
+        .pt(40.0)
         .items_end()
         .justify_between()
         .gap(if roomy { 40.0 } else { 24.0 });
@@ -376,9 +375,6 @@ fn cost_figure(shown: String, lead: bool) -> El {
 
 fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
     let m = s.models.measure;
-    let query = s.models.search.text.trim().to_lowercase();
-    let shown: Vec<(usize, &ModelRow)> =
-        rows.iter().copied().enumerate().filter(|(_, r)| query.is_empty() || r.model.to_lowercase().contains(&query)).collect();
 
     let heading = |label: &str, on: Option<Measure>, align: Align| {
         let active = on == Some(m);
@@ -414,23 +410,22 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
         .child(heading("est. cost", Some(Measure::Cost), Align::End));
 
     let mut version = DefaultHasher::new();
-    (m, s.models.show, s.models.range, &query, shown.len()).hash(&mut version);
-    for (rank, r) in &shown {
+    (m, s.models.show, s.models.range, rows.len()).hash(&mut version);
+    for r in rows {
         let (family, frank) = tints.of(&r.model);
-        (rank, &r.model, family, frank, r.logo.map(|b| b as usize), r.tokens, r.calls, r.active_days, r.cost_usd.map(f64::to_bits))
+        (&r.model, family, frank, r.logo.map(|b| b as usize), r.tokens, r.calls, r.active_days, r.cost_usd.map(f64::to_bits))
             .hash(&mut version);
         r.harnesses.hash(&mut version);
         r.trend.hash(&mut version);
     }
     let body = rune::memo("models/table/rows", version.finish(), || {
         let mut body = col().key("models/table/rows").w_full();
-        for (rank, r) in &shown {
-            body = body.child(model_row(*rank, r, m, tints));
+        for (rank, r) in rows.iter().enumerate() {
+            body = body.child(model_row(rank, r, m, tints));
         }
-        if shown.is_empty() {
+        if rows.is_empty() {
             let none = models_label(s.models.show);
             let why = match s.models.range {
-                _ if !query.is_empty() => format!("no {} match “{}”", none, s.models.search.text.trim()),
                 Range::All => format!("no {none} yet"),
                 range => format!("no {none} in the {}", range_text(range)),
             };
@@ -439,28 +434,12 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
         body
     });
 
-    let count = if query.is_empty() { rows.len().to_string() } else { format!("{} of {}", shown.len(), rows.len()) };
     col()
         .key("models/table")
         .w_full()
         .px(GUTTER)
-        .pt(32.0)
+        .pt(48.0)
         .pb(52.0)
-        .child(
-            row()
-                .key("models/table/bar")
-                .w_full()
-                .items_center()
-                .justify_between()
-                .mb(12.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(text(format!("{} models", show_label(s.models.show))).font(theme::CAPTION).color(theme::dim()))
-                        .child(text(count).font(theme::MONO_SM).color(theme::figure())),
-                )
-                .child(search_field(&s.models.search, "find a model", "models/search", |s: &mut State| &mut s.models.search)),
-        )
         .child(header)
         .child(body)
 }
@@ -500,35 +479,4 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints<'_>) -> El {
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
         .child(cell().child(cost_figure(format::cost(r.cost_usd), m == Measure::Cost)))
-}
-
-/// The void's search field: a soft capsule that brightens when focused, with
-/// a steady caret (a blinking one would keep frames running).
-pub fn search_field(
-    edit: &rune::TextEdit,
-    placeholder: &str,
-    key: &str,
-    lens: impl for<'a> Fn(&'a mut State) -> &'a mut rune::TextEdit + 'static,
-) -> El {
-    let focused = edit.focused;
-    row()
-        .key(format!("{key}/box"))
-        .w(180.0)
-        .h(30.0)
-        .px(12.0)
-        .radius(15.0)
-        .items_center()
-        .fill(Color::WHITE.alpha(if focused { 0.08 } else { 0.05 }))
-        .border(1.0, Color::WHITE.alpha(if focused { 0.14 } else { 0.0 }))
-        .child(
-            text_input(edit, theme::CAPTION)
-                .key(key.to_string())
-                .label(placeholder.to_string())
-                .color(theme::text())
-                .placeholder(placeholder.to_string(), theme::axis())
-                .single_line()
-                .caret_blink(false)
-                .w_full()
-                .on_edit(lens),
-        )
 }

@@ -825,7 +825,7 @@ fn projects(s: &State, ui: &FamilyCardUi, card: &FamilyCard) -> El {
             )
         }),
     );
-    let search = crate::pages::models::search_field(
+    let search = crate::shell::search_field(
         &ui.search,
         "find a project",
         "family-card/search",

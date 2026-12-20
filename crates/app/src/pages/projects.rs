@@ -11,9 +11,9 @@ use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, el, row, text};
 use tt_core::pages::projects::{ProjectRow, ProjectsPage};
 
 use crate::format;
-use crate::pages::models::{range_text, search_field};
+use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
-use crate::shell::{figure, nav_word, rise};
+use crate::shell::{figure, nav_word, rise, search_field};
 use crate::state::{MODEL_RANGES, Page, ProjectsSort, ProjectsUi, State};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;

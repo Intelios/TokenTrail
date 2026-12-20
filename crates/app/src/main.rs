@@ -177,7 +177,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Place::Model { .. } | Place::Project { .. } | Place::Family { .. } => {
             s.back(tx);
         }
-        Place::Page(Page::Models) if !s.models.search.text.is_empty() => s.models.search = rune::TextEdit::default(),
         Place::Page(Page::Compare) if s.compare.choosing.is_some() => {
             if !s.compare.search_first.text.is_empty() || !s.compare.search_second.text.is_empty() {
                 s.compare.search_first = rune::TextEdit::default();
@@ -247,10 +246,6 @@ const SCENES: &[Scene] = &[
     ("upgrading", |s| s.status = service::Status::Upgrading),
     ("models", |s| models_scene(s, Measure::Tokens)),
     ("models-cost", |s| models_scene(s, Measure::Cost)),
-    ("models-search", |s| {
-        models_scene(s, Measure::Tokens);
-        s.models.search = rune::TextEdit::new("claude");
-    }),
     ("models-open", |s| {
         models_scene(s, Measure::Tokens);
         s.models.open.insert(s.models.page.as_ref().unwrap().all.feed[0].key());
@@ -915,14 +910,10 @@ mod tests {
         assert_eq!(figures["stat/cost"], page.open.cost_usd.unwrap());
         assert_eq!(figures["stat/avg"], (page.open.tokens / page.open.active_days) as f64);
 
-        rt.update(|s, _| s.models.search = rune::TextEdit::new("claude"));
-        settle(&mut rt);
-        assert!(says(&rt, "no open models match “claude”"));
         click(&mut rt, "models/show/closed");
         settle(&mut rt);
         assert!(rt.find("models/row/claude-opus-5-5").is_some());
 
-        rt.update(|s, _| s.models.search = rune::TextEdit::default());
         click(&mut rt, "models/show/all");
         settle(&mut rt);
         assert!(says(&rt, &caption(None, "models")));
@@ -1122,27 +1113,6 @@ mod tests {
         rt.button_down(600.0, 400.0, rune::PointerButton::Back);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.models.card.is_none(), "the back button closed the card");
-
-        // On the list, Escape clears a search.
-        rt.update(|s, _| s.models.search = rune::TextEdit::new("claude"));
-        rt.frame(1.0 / 60.0);
-        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.models.search.text.is_empty());
-    }
-
-    #[test]
-    fn a_search_filters_the_table_and_keeps_true_ranks() {
-        let mut rt = models_runtime();
-        rt.update(|s, _| s.models.search = rune::TextEdit::new("gemini"));
-        settle(&mut rt);
-        assert!(rt.find("models/row/gemini-4-argon").is_some());
-        assert!(rt.find("models/row/claude-opus-5-5").is_none(), "other models are filtered out");
-        // A measure switch re-sorts what is already there: the query key holds
-        // only the range and the data's generation.
-        click(&mut rt, "models/measure/calls");
-        assert_eq!(rt.state.models.measure, Measure::Calls);
-        assert!(rt.find("models/row/gemini-4-argon").is_some());
     }
 
     #[test]

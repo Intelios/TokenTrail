@@ -3,7 +3,7 @@
 
 use std::f32::consts::PI;
 
-use rune::{Anim, Color, Cursor, Cx, El, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{Anim, Color, Cursor, Cx, El, TextStyle, Transition, Tx, col, el, row, text, text_input};
 
 use crate::aurora::Palette;
 use crate::format;
@@ -206,6 +206,37 @@ fn sync_indicator(s: &State, narrow: bool) -> El {
 
 pub fn dot(d: f32, color: Color) -> El {
     el().size(d, d).radius(d / 2.0).fill(color)
+}
+
+/// The void's search field: a soft capsule that brightens when focused, with
+/// a steady caret (a blinking one would keep frames running).
+pub fn search_field(
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    key: &str,
+    lens: impl for<'a> Fn(&'a mut State) -> &'a mut rune::TextEdit + 'static,
+) -> El {
+    let focused = edit.focused;
+    row()
+        .key(format!("{key}/box"))
+        .w(180.0)
+        .h(30.0)
+        .px(12.0)
+        .radius(15.0)
+        .items_center()
+        .fill(Color::WHITE.alpha(if focused { 0.08 } else { 0.05 }))
+        .border(1.0, Color::WHITE.alpha(if focused { 0.14 } else { 0.0 }))
+        .child(
+            text_input(edit, theme::CAPTION)
+                .key(key.to_string())
+                .label(placeholder.to_string())
+                .color(theme::text())
+                .placeholder(placeholder.to_string(), theme::axis())
+                .single_line()
+                .caret_blink(false)
+                .w_full()
+                .on_edit(lens),
+        )
 }
 
 /// One switchable word: the void nav's item, also used for the range picker.
