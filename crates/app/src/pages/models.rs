@@ -126,7 +126,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     col()
         .key("models")
         .w_full()
-        .child(rise(head(s, page, &rows), 0))
+        .child(rise(head(s, page, &rows, roomy), 0))
         .child(rise(stats(s, page, &rows, total, &tints, roomy), 1))
         .child(rise(
             row()
@@ -196,7 +196,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(rise(table(s, &rows, &tints), 3))
 }
 
-fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow]) -> El {
+fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow], roomy: bool) -> El {
     let m = s.models.measure;
     let group = page.group(s.models.show);
     let shows = row().gap(10.0).children(SHOWS.map(|x| {
@@ -215,37 +215,36 @@ fn head(s: &State, page: &ModelsPage, rows: &[&ModelRow]) -> El {
         })
     }));
 
+    let title = text("models").font(theme::TITLE).color(theme::bright()).text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14));
+    let caption = text(format!(
+        "{} {} · {} calls · {}",
+        rows.len(),
+        models_label(s.models.show),
+        format::grouped(group.calls),
+        range_text(s.models.range)
+    ))
+    .font(theme::CAPTION)
+    .color(theme::soft());
+    // One line, all on the title's baseline; a narrow window has no room for
+    // the caption beside it, so it goes under.
+    let (name, switches_up) = if roomy {
+        // The switches' bars hang below the line.
+        (row().items_end().gap(20.0).child(title).child(caption.mb(4.0)), -6.0)
+    } else {
+        (col().child(title).child(caption.mt(10.0)), 2.0)
+    };
+
     row()
         .key("models/head")
         .w_full()
         .px(GUTTER)
-        .pt(40.0)
+        .pt(22.0)
         .items_end()
         .justify_between()
         .gap(36.0)
-        .child(
-            col()
-                .child(
-                    text("models")
-                        .font(theme::TITLE)
-                        .color(theme::bright())
-                        .text_shadow(0.0, 0.0, 40.0, Color::WHITE.alpha(0.14)),
-                )
-                .child(
-                    text(format!(
-                        "{} {} · {} calls · {}",
-                        rows.len(),
-                        models_label(s.models.show),
-                        format::grouped(group.calls),
-                        range_text(s.models.range)
-                    ))
-                    .font(theme::CAPTION)
-                    .color(theme::soft())
-                    .mt(10.0),
-                ),
-        )
+        .child(name)
         // The range keeps the corner, where every page has it.
-        .child(row().gap(36.0).pb(2.0).child(shows).child(measures).child(ranges))
+        .child(row().gap(36.0).mb(switches_up).child(shows).child(measures).child(ranges))
 }
 
 /// Who leads, who cost most, and the range's two totals, spread across the
