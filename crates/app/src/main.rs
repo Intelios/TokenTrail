@@ -2855,6 +2855,17 @@ mod tests {
     }
 
     #[test]
+    fn when_and_how_you_play_end_on_one_line() {
+        let rt = wackchatter_runtime();
+        let (when, how) = (rect_of(&rt, "wackchatter/streaks"), rect_of(&rt, "wackchatter/chat-counts"));
+        assert!(how[0] > when[0] + when[2], "side by side: {when:?} {how:?}");
+        for (a, b) in [("wackchatter/busiest", "wackchatter/branched"), ("wackchatter/current", "wackchatter/longest_chat")] {
+            let (a, b) = (rect_of(&rt, a), rect_of(&rt, b));
+            assert!((a[1] - b[1]).abs() < 0.5 && (a[3] - b[3]).abs() < 0.5, "{a:?} level with {b:?}");
+        }
+    }
+
+    #[test]
     fn a_hovered_bar_lights_where_it_stands_and_never_crosses_the_gap() {
         let mut rt = wackchatter_runtime();
         rt.update(|s, _| s.open_character("Captain Ito.png".into()));

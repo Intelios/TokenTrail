@@ -1446,7 +1446,7 @@ fn streaks(s: &State, when: &WackWhen) -> El {
             if key == "wackchatter/current" { "current streak" } else { "longest streak" },
         )
     };
-    row().w_full().mt(20.0).justify_between().gap(16.0).flex_wrap()
+    row().key("wackchatter/streaks").w_full().justify_between().gap(16.0).flex_wrap()
         .child(streak("wackchatter/current", when.current_streak))
         .child(streak("wackchatter/longest", when.longest_streak))
         .child(stat_block(
@@ -1620,13 +1620,20 @@ fn habits_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) 
         .or_else(|| page.cast.first().map(|c| character_color(Some(lib), &c.character_id)))
         .unwrap_or(lime());
     let stat = |key: &str, settled: String, shown: String, label: &str| stat_block(s, key, settled, shown, theme::bright(), label);
-    how_you_write(s, "how you play", h, aura, None).child(
-        row().mt(22.0).w_full().justify_between().gap(16.0).flex_wrap()
+    closed_by(
+        how_you_write(s, "how you play", h, aura, None),
+        row().key("wackchatter/chat-counts").w_full().justify_between().gap(16.0).flex_wrap()
             .child(stat("wackchatter/branched", h.branched_chats.to_string(), s.counted("wackchatter/branched", h.branched_chats as f64).round().to_string(), "branched chats"))
             .child(stat("wackchatter/deleted", h.deleted_chats.to_string(), s.counted("wackchatter/deleted", h.deleted_chats as f64).round().to_string(), "chats in the trash"))
             .child(stat("wackchatter/cocreator", h.co_creator_sessions.to_string(), s.counted("wackchatter/cocreator", h.co_creator_sessions as f64).round().to_string(), "co-creator sessions"))
             .child(stat("wackchatter/longest_chat", format::grouped(h.longest_chat_messages), format::grouped(s.counted("wackchatter/longest_chat", h.longest_chat_messages as f64).round() as i64), "longest chat · messages")),
     )
+}
+
+/// A column with its figures on the floor. Side by side the two columns are
+/// as tall as each other, so their last rows share a line whatever is above.
+fn closed_by(column: El, figures: El) -> El {
+    column.child(el().grow(1.0).min_h(20.0)).child(figures)
 }
 
 fn play_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) -> El {
@@ -1638,7 +1645,7 @@ fn play_section(s: &State, lib: &WackChatterLibrary, page: &WackChatterRange) ->
         .pb(60.0)
         .gap(44.0)
         .flex_wrap()
-        .child(when_section(s, "when you play", &page.when, lime()).child(streaks(s, &page.when)))
+        .child(closed_by(when_section(s, "when you play", &page.when, lime()), streaks(s, &page.when)))
         .child(habits_section(s, lib, page))
 }
 
