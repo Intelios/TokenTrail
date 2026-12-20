@@ -1,11 +1,11 @@
 //! A family card's daily tokens: the mockup's gradient bars, with optional
 //! handover markers, a running total on its own axis and a 7-day average.
-//! Unlike the other cards' columns, every calendar day keeps its own place on
-//! the axis.
+//! Idle runs fold into quiet columns, as on the other cards.
 
 use std::f32::consts::PI;
 
-use rune::{Align, Anim, Color, Edge, El, LineCap, Shape, Transition, canvas, col, el, row, text};
+use rune::{Align, Anim, Color, Edge, El, LineCap, Path, Shape, Transition, canvas, col, el, row, text};
+use tt_core::pages::Column;
 use tt_core::pages::family::{FamilyDay, Handover};
 use tt_core::pages::family_card::FamilyCard;
 
@@ -31,7 +31,8 @@ pub fn view(
     hover: Option<usize>,
 ) -> El {
     let days = &card.days;
-    if days.is_empty() {
+    let geo = Geometry::new(card.columns());
+    if geo.cols.is_empty() {
         return col()
             .key("family-chart")
             .w_full()
@@ -45,7 +46,8 @@ pub fn view(
             );
     }
     let dates: Vec<String> = days.iter().map(|d| d.date.clone()).collect();
-    let geo = Geometry::new((0..days.len()).map(tt_core::pages::Column::Day).collect());
+    // The layers run over the calendar, idle days counted as the zeros they
+    // are, and are read at each column's last day.
     let pts: Vec<f64> = days.iter().map(|d| d.tokens as f64).collect();
     let rolls: Vec<f64> = (0..days.len())
         .map(|i| {
@@ -60,16 +62,17 @@ pub fn view(
             Some(*acc)
         })
         .collect();
-    let max = pts
-        .iter()
-        .enumerate()
-        .map(|(i, v)| v.max(if layers.rolling { rolls[i] } else { 0.0 }))
+    let max = (0..geo.cols.len())
+        .map(|k| {
+            let i = geo.last_day(k);
+            pts[i].max(if layers.rolling { rolls[i] } else { 0.0 })
+        })
         .fold(0.0, f64::max);
     let scale = Scale::new(max);
     let cscale = Scale::new(cum.last().copied().unwrap_or(0.0));
     let y = |v: f64| scale.y(v, H);
     let cy = |v: f64| cscale.y(v, H);
-    let hover = hover.filter(|&k| k < days.len());
+    let hover = hover.filter(|&k| k < geo.cols.len());
     let peak = (0..days.len())
         .filter(|&i| days[i].tokens > 0)
         .max_by_key(|&i| (days[i].tokens, std::cmp::Reverse(i)));
@@ -82,11 +85,12 @@ pub fn view(
     if let Some(k) = hover {
         plot = plot.child(columns::band("family-chart", &geo, H, k));
     }
+    plot = plot.children(columns::quiet("family-chart", &geo, H, &dates));
     plot = plot.child(bars(days, &geo, H, &scale, peak, color, text_color));
     if layers.rolling {
         let line = columns::smooth(
-            &(0..days.len())
-                .map(|i| [geo.center(i), y(rolls[i])])
+            &(0..geo.cols.len())
+                .map(|k| [geo.center(k), y(rolls[geo.last_day(k)])])
                 .collect::<Vec<_>>(),
             H,
         );
@@ -100,12 +104,12 @@ pub fn view(
         ));
     }
     if layers.running_total {
-        let line = columns::smooth(
-            &(0..days.len())
-                .map(|i| [geo.center(i), cy(cum[i])])
-                .collect::<Vec<_>>(),
-            H,
-        );
+        // Straight, as on the other cards: a curve overshoots a big day and
+        // a running total never falls.
+        let mut line = Path::new().move_to([geo.x[0] * VW, H]);
+        for k in 0..geo.cols.len() {
+            line = line.line_to([geo.center(k), cy(cum[geo.last_day(k)])]);
+        }
         plot = plot.child(theme::glow(
             layer(
                 "cum",
@@ -119,7 +123,7 @@ pub fn view(
         plot = plot.children(handover_marks(&card.handovers, days, &geo, color));
     }
     if let Some(k) = hover {
-        plot = plot.child(tooltip(&days[k], &geo, k));
+        plot = plot.child(tooltip(days, &geo, k));
     }
     plot = plot.child(columns::pointer("family-chart", &geo, H, set_hover));
 
@@ -171,11 +175,15 @@ fn bars(
     color: Color,
     text_color: Color,
 ) -> El {
-    let bars: Vec<El> = days
+    let bars: Vec<El> = geo
+        .cols
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.tokens > 0)
-        .map(|(i, d)| {
+        .filter_map(|(k, c)| match *c {
+            Column::Day(i) if days[i].tokens > 0 => Some((k, i, &days[i])),
+            _ => None,
+        })
+        .map(|(k, i, d)| {
             let bar_h = (h - scale.y(d.tokens as f64, h)).max(2.0);
             let top = if Some(i) == peak {
                 Color::WHITE
@@ -183,9 +191,10 @@ fn bars(
                 text_color
             };
             let bottom = color.alpha(0.08);
-            el().key(format!("family-chart/bar/{}", d.date))
-                .absolute_frac(geo.x[i] + geo.w[i] * 0.1, ((h - bar_h) / h).max(0.0))
-                .w_frac(geo.w[i] * 0.8)
+            let bar = el()
+                .key(format!("family-chart/bar/{}", d.date))
+                .w_frac(0.8)
+                .max_w(columns::BAR_MAX)
                 .h(bar_h)
                 .radius(2.0)
                 .linear_gradient(
@@ -195,7 +204,10 @@ fn bars(
                 .drop_shadow(0.0, -2.0, 10.0, color.alpha(0.35))
                 .transition(Transition::move_edge(Edge::Bottom))
                 .transition_motion(motion::GROW, Anim::INSTANT)
-                .enter_delay((i as f32 * 0.008).min(motion::GROW_SPREAD))
+                .enter_delay((k as f32 * 0.008).min(motion::GROW_SPREAD));
+            columns::slot(geo, k, h)
+                .key(format!("family-chart/slot/{}", d.date))
+                .child(bar)
         })
         .collect();
     el().key("family-chart/bars")
@@ -216,10 +228,16 @@ fn handover_marks(
     let mut last_label = -10.0_f32;
     let mut lane = 0;
     for h in handovers {
-        let Some(i) = days.iter().position(|d| d.date == h.date) else {
+        // The lead can change hands on an idle day, as older days leave its
+        // window, so a handover may stand on a quiet column.
+        let Some(k) = days
+            .iter()
+            .position(|d| d.date == h.date)
+            .and_then(|i| geo.holding(i))
+        else {
             continue;
         };
-        let fx = geo.center(i) / VW;
+        let fx = geo.center(k) / VW;
         let mut mark = el()
             .key(format!("family-chart/handover/{}", h.date))
             .absolute_frac(fx, 0.0)
@@ -272,8 +290,29 @@ fn handover_marks(
     marks
 }
 
-fn tooltip(day: &FamilyDay, geo: &Geometry, k: usize) -> El {
+fn tooltip(days: &[FamilyDay], geo: &Geometry, k: usize) -> El {
     let w = 224.0;
+    let day = match geo.cols[k] {
+        Column::Day(i) => &days[i],
+        Column::Quiet { first, days: run } => {
+            let (from, to) = (&days[first].date, &days[first + run - 1].date);
+            let tip = columns::tip("family-chart", w)
+                .child(
+                    text(format!("{} – {}", format::short_date(from), format::short_date(to)))
+                        .font(theme::LABEL)
+                        .color(theme::dim()),
+                )
+                .child(
+                    text(format!("{run} quiet days"))
+                        .font(theme::SMALL_STAT)
+                        .color(theme::bright())
+                        .mt(5.0)
+                        .mb(9.0),
+                )
+                .child(text("no usage").font(theme::LABEL).color(theme::soft()));
+            return columns::place(tip, geo, k, w);
+        }
+    };
     let tip = columns::tip("family-chart", w).child(
         text(format::day_label(&day.date))
             .font(theme::LABEL)

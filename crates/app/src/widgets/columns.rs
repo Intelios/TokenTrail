@@ -29,7 +29,7 @@ pub const VW: f32 = 1000.0;
 const QUIET_W: f32 = 2.4;
 /// TT1's columns: bars fill 72 % of their slot, never wider than 40 pt.
 const BAR_FILL: f32 = 0.72;
-const BAR_MAX: f32 = 40.0;
+pub const BAR_MAX: f32 = 40.0;
 
 /// Where each column sits, as fractions of the plot's width.
 pub struct Geometry {
@@ -64,6 +64,12 @@ impl Geometry {
             Column::Day(i) => i,
             Column::Quiet { first, days } => first + days - 1,
         }
+    }
+
+    /// The column a day falls in, folded or not. Days outside the spine take
+    /// its nearest end. `None` only when there are no columns.
+    pub fn holding(&self, i: usize) -> Option<usize> {
+        (0..self.cols.len()).find(|&k| i <= self.last_day(k)).or(self.cols.len().checked_sub(1))
     }
 
     /// The column of a day, if it has one of its own.
@@ -212,7 +218,7 @@ pub fn bars(key: &str, geo: &Geometry, h: f32, scale: &Scale, dates: &[String], 
 }
 
 /// A column's full-height slot, its bar standing at the foot.
-fn slot(geo: &Geometry, k: usize, h: f32) -> El {
+pub fn slot(geo: &Geometry, k: usize, h: f32) -> El {
     col().absolute_frac(geo.x[k], 0.0).w_frac(geo.w[k]).h(h).justify_end().items_center()
 }
 
@@ -406,6 +412,16 @@ pub fn smooth_onto(mut path: Path, pts: &[[f32; 2]], floor: f32) -> Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_day_falls_in_a_column() {
+        // Days 2 and 3 are active, 4 to 7 folded, 8 active.
+        let geo = Geometry::new(vec![Column::Day(2), Column::Day(3), Column::Quiet { first: 4, days: 4 }, Column::Day(8)]);
+        for (day, column) in [(0, 0), (2, 0), (3, 1), (4, 2), (7, 2), (8, 3), (12, 3)] {
+            assert_eq!(geo.holding(day), Some(column), "day {day}");
+        }
+        assert_eq!(Geometry::new(Vec::new()).holding(0), None);
+    }
 
     #[test]
     fn whole_steps_drop_their_point_zero() {

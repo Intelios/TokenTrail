@@ -2079,6 +2079,30 @@ mod tests {
     }
 
     #[test]
+    fn a_family_card_folds_its_quiet_days() {
+        let mut rt = families_runtime(true);
+        let mut card = fixture::family_card_for(Range::All);
+        for d in &mut card.days[20..32] {
+            (d.tokens, d.calls, d.cost_usd) = (0, 0, None);
+            d.models.clear();
+        }
+        // The lead changed hands while nothing was used.
+        card.handovers[0].date = card.days[25].date.clone();
+        let (first, inside) = (card.days[20].date.clone(), card.days[25].date.clone());
+        rt.update(move |s, _| {
+            state::land_family_card(s, (card.family.clone(), Range::All, Ok(Some(card))));
+        });
+        settle(&mut rt);
+        let quiet = rect_of(&rt, &format!("family-chart/quiet/{first}"));
+        let mark = rect_of(&rt, &format!("family-chart/handover/{inside}"));
+        assert!(rt.find(&format!("family-chart/bar/{inside}")).is_none(), "a folded day has no column");
+        assert!(
+            (quiet[0]..=quiet[0] + quiet[2]).contains(&mark[0]),
+            "the handover stands on the quiet column: {mark:?} in {quiet:?}"
+        );
+    }
+
+    #[test]
     fn a_model_card_opens_its_family_and_back_returns() {
         let mut rt = models_runtime();
         let card = fixture::model_card_for(Range::All);

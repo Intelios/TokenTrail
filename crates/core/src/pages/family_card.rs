@@ -10,7 +10,7 @@ use crate::pages::family::{
     FamilyModel, Handover, History, ModelSpan,
 };
 use crate::pages::overview::Range;
-use crate::pages::{range_palette, ProjectPaint};
+use crate::pages::{fold_quiet, range_palette, Column, ProjectPaint};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +38,14 @@ pub struct FamilyCard {
     pub projects: Vec<FamilyProject>,
     pub project_pins: Vec<String>,
     pub achievements: Vec<Achievement>,
+}
+
+impl FamilyCard {
+    /// The daily chart's columns: from the first active day to the last,
+    /// idle runs of three days or more folded (`pages::fold_quiet`).
+    pub fn columns(&self) -> Vec<Column> {
+        fold_quiet(&self.days.iter().map(|d| d.tokens > 0 || d.calls > 0).collect::<Vec<_>>())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
