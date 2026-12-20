@@ -264,7 +264,10 @@ pub(crate) fn cards(dir: &Path) -> Vec<PathBuf> {
     out
 }
 pub(crate) fn card_name(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    name_in_card(&fs::read(path).ok()?)
+}
+/// The character's name in a card's PNG text chunks.
+fn name_in_card(bytes: &[u8]) -> Option<String> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -487,30 +490,54 @@ pub(crate) fn file_version(path: &Path) -> u64 {
     h
 }
 
-fn character_image(root: &Path, id: &str) -> Result<image::DynamicImage> {
-    if id.contains('/') || id.contains('\\') {
-        return Err("Invalid character identity".into());
-    }
-    let p = character_files(root)
-        .remove(id)
-        .ok_or("No portrait")?;
-    card_image(root, &p, id)
-}
-
-/// The picture in the card at `path`, whose bare filename is `id`.
-fn card_image(root: &Path, path: &Path, id: &str) -> Result<image::DynamicImage> {
-    let p = safe_file(root, path.parent().ok_or("No portrait")?, id)?;
-    let bytes = fs::read(p).map_err(|e| e.to_string())?;
+fn decode_portrait(bytes: &[u8]) -> Result<image::DynamicImage> {
     if bytes.len() > 16 * 1024 * 1024 {
         return Err("Portrait too large".into());
     }
-    image::load_from_memory(&bytes).map_err(|_| "Invalid portrait".into())
+    image::load_from_memory(bytes).map_err(|_| "Invalid portrait".into())
+}
+
+/// `f` of every item, in order, worked through by a few threads at once.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len());
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { return done };
+                        done.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+/// [`portrait_rgba`] of each of these characters, in order.
+pub fn portraits_rgba(root: &Path, ids: &[&str], width: u32, height: u32) -> Vec<Result<(u32, u32, Vec<u8>)>> {
+    let files = character_files(root);
+    in_parallel(ids, |&id| portrait_at(root, files.get(id).ok_or("No portrait")?, id, width, height))
 }
 
 /// A 2:3 character portrait as straight-alpha sRGB RGBA, cropped and resized
 /// off the UI thread. Only pixels leave this function; card metadata never does.
 pub fn portrait_rgba(root: &Path, id: &str, width: u32, height: u32) -> Result<(u32, u32, Vec<u8>)> {
-    let img = character_image(root, id)?;
+    portrait_at(root, character_files(root).get(id).ok_or("No portrait")?, id, width, height)
+}
+
+fn portrait_at(root: &Path, path: &Path, id: &str, width: u32, height: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let p = safe_file(root, path.parent().ok_or("No portrait")?, id)?;
+    let img = decode_portrait(&fs::read(p).map_err(|e| e.to_string())?)?;
     let (iw, ih) = (img.width().max(1), img.height().max(1));
     let target = width as f64 / height.max(1) as f64;
     let (cw, ch) = if iw as f64 / ih as f64 > target {
@@ -628,46 +655,41 @@ pub fn palette_from_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<[u8; 3]> {
         .collect()
 }
 
-fn card_palette(root: &Path, path: &Path, id: &str) -> Option<[u8; 3]> {
-    let img = card_image(root, path, id).ok()?;
-    let thumb = img.thumbnail(96, 96 * 3 / 2).to_rgba8();
-    palette_from_rgba(thumb.as_raw(), thumb.width(), thumb.height()).into_iter().next()
+/// What the page takes from a character's card: their name and, when nothing
+/// is pinned over it, the portrait's colour. The outer `None` is not sampled.
+#[derive(Clone, Default)]
+struct Card {
+    name: Option<String>,
+    palette: Option<Option<[u8; 3]>>,
 }
 
-/// Each portrait's colour by path, beside the [`file_version`] it was read at.
-type Palettes = HashMap<PathBuf, (u64, Option<[u8; 3]>)>;
-
-/// The colour of each of these portraits. Decoding a library's cards is most
-/// of a second's work, so the cards are shared between a few threads and each
-/// is decoded again only once its file changes.
-fn portrait_palettes(root: &Path, cards: &[(&str, &Path)]) -> HashMap<String, [u8; 3]> {
-    static SEEN: LazyLock<Mutex<Palettes>> = LazyLock::new(Mutex::default);
-    let lock = || SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    let cards: Vec<(&str, &Path, u64)> = cards.iter().map(|&(id, path)| (id, path, file_version(path))).collect();
-    let fresh = |seen: &Palettes, path: &Path, version: u64| seen.get(path).is_some_and(|(v, _)| *v == version);
-    let stale: Vec<(&str, &Path, u64)> = {
-        let seen = lock();
-        cards.iter().copied().filter(|&(_, path, version)| !fresh(&seen, path, version)).collect()
+fn read_card(root: &Path, path: &Path, id: &str, sample: bool) -> Card {
+    let Ok(bytes) = fs::read(path) else { return Card { name: None, palette: sample.then_some(None) } };
+    let palette = || {
+        safe_file(root, path.parent()?, id).ok()?;
+        let thumb = decode_portrait(&bytes).ok()?.thumbnail(96, 96 * 3 / 2).to_rgba8();
+        palette_from_rgba(thumb.as_raw(), thumb.width(), thumb.height()).into_iter().next()
     };
-    if !stale.is_empty() {
-        let next = AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(stale.len());
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    while let Some(&(id, path, version)) = stale.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let palette = card_palette(root, path, id);
-                        lock().insert(path.to_path_buf(), (version, palette));
-                    }
-                });
-            }
-        });
-    }
-    let seen = lock();
-    cards
-        .iter()
-        .filter_map(|&(id, path, _)| Some((id.to_string(), seen.get(path)?.1?)))
-        .collect()
+    Card { name: name_in_card(&bytes), palette: sample.then(palette) }
+}
+
+/// Each of these cards, `(id, path, whether to sample its colour)`, in order.
+/// Cards are megabytes each and slow to decode, so one is read again only once
+/// its file changes.
+fn read_cards(root: &Path, cards: &[(&str, &Path, bool)]) -> Vec<Card> {
+    /// By path, beside the [`file_version`] it was read at.
+    static SEEN: LazyLock<Mutex<HashMap<PathBuf, (u64, Card)>>> = LazyLock::new(Mutex::default);
+    let lock = || SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    in_parallel(cards, |&(id, path, sample)| {
+        let version = file_version(path);
+        let seen = lock().get(path).filter(|(v, card)| *v == version && (card.palette.is_some() || !sample)).cloned();
+        if let Some((_, card)) = seen {
+            return card;
+        }
+        let card = read_card(root, path, id, sample);
+        lock().insert(path.to_path_buf(), (version, card.clone()));
+        card
+    })
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
@@ -680,30 +702,32 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// Each character's aura, in `ids` order: pinned colour, then portrait
-/// palette, then a deterministic id-seeded fallback.
-pub(crate) fn character_auras(
+/// Each character's name, when their card gives one, and aura, in `ids` order.
+/// The aura is the pinned colour, then the portrait's, then a fallback picked
+/// by id.
+pub(crate) fn character_looks(
     root: &Path,
     ids: &[&str],
     files: &BTreeMap<String, PathBuf>,
     pinned: &BTreeMap<String, Vec<String>>,
-) -> Vec<u32> {
+) -> Vec<(Option<String>, u32)> {
     let pin = |id: &str| pinned.get(id).and_then(|list| list.first()).and_then(|hex| parse_hex(hex));
-    let unpinned: Vec<(&str, &Path)> = ids
+    let wanted: Vec<(&str, &Path, bool)> = ids
         .iter()
-        .filter(|id| pin(id).is_none())
-        .filter_map(|&id| Some((id, files.get(id)?.as_path())))
+        .filter_map(|&id| Some((id, files.get(id)?.as_path(), pin(id).is_none())))
         .collect();
-    let palettes = portrait_palettes(root, &unpinned);
+    let mut cards: HashMap<&str, Card> =
+        wanted.iter().map(|(id, ..)| *id).zip(read_cards(root, &wanted)).collect();
     ids.iter()
         .map(|&id| {
-            let rgb = pin(id).or_else(|| palettes.get(id).copied()).unwrap_or_else(|| {
+            let card = cards.remove(id).unwrap_or_default();
+            let rgb = pin(id).or(card.palette.flatten()).unwrap_or_else(|| {
                 let mut h = 0u32;
                 for ch in id.chars() { h = h.wrapping_mul(31).wrapping_add(ch as u32); }
                 const FALLBACK: [[u8; 3]; 6] = [[0x00,0xc2,0xc2],[0xc8,0xe6,0x00],[0xff,0x1f,0x6f],[0x7c,0x5c,0xff],[0xff,0x4d,0x00],[0x3d,0x8e,0xff]];
                 FALLBACK[h as usize % FALLBACK.len()]
             });
-            ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
+            (card.name, ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32)
         })
         .collect()
 }

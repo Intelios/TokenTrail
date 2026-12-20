@@ -18,7 +18,7 @@ use crate::pages::{days_between, next_date, utc_date};
 use crate::rollup::{format_day, ts_to_day, RollupCache};
 use crate::store::{open_readonly, Store};
 use crate::wackchatter::{
-    character_auras, character_files, current_library_path, file_version, has, names, pinned_colors,
+    character_files, character_looks, current_library_path, file_version, has, pinned_colors,
 };
 
 /// Known purposes in chart, legend and table order. Unknown additive purposes
@@ -270,85 +270,74 @@ pub fn wackchatter_library(home: &Path) -> Result<WackChatterLibrary, String> {
         .map_err(|e| format!("WackChatter library: {e}"))?;
     db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
 
-    let kind = if has(&db, "chats", "kind") { "c.kind" } else { "'direct'" };
     let speaker = if has(&db, "messages", "character_id") {
         "COALESCE(m.character_id,c.character_id)"
     } else {
         "c.character_id"
     };
-    let base = format!(
-        "WITH msg AS (SELECT m.*, c.created AS chat_created, c.character_id AS owner, \
-         {kind} AS kind, {speaker} AS speaker, json_extract(m.swipes,'$['||m.swipe_id||']') AS text \
-         FROM messages m JOIN chats c ON c.id=m.chat_id)"
-    );
-
-    let (user_messages, replies, avg_user_chars, avg_reply_chars, longest_reply_chars, rerolls, rerolled): (
-        i64, i64, f64, f64, i64, i64, i64,
-    ) = db
-        .query_row(
-            &format!(
-                "{base} SELECT \
-                 COALESCE(SUM(is_user=1),0), \
-                 COALESCE(SUM(is_user=0 AND position>0),0), \
-                 COALESCE(AVG(CASE WHEN is_user=1 THEN length(text) END),0), \
-                 COALESCE(AVG(CASE WHEN is_user=0 AND position>0 THEN length(text) END),0), \
-                 COALESCE(MAX(CASE WHEN is_user=0 AND position>0 THEN length(text) ELSE 0 END),0), \
-                 COALESCE(SUM(CASE WHEN is_user=0 AND position>0 THEN MAX(json_array_length(swipes)-1,0) ELSE 0 END),0), \
-                 COALESCE(SUM(CASE WHEN is_user=0 AND position>0 AND json_array_length(swipes)>1 THEN 1 ELSE 0 END),0) \
-                 FROM msg WHERE is_system=0"
-            ),
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-        )
-        .map_err(|e| e.to_string())?;
+    // One pass over the messages gathers everything but their swipes' details:
+    // each transcript is JSON, and parsing it is nearly all of the work.
+    let (mut user_messages, mut user_chars, mut user_texts) = (0i64, 0i64, 0i64);
+    let (mut replies, mut reply_chars, mut reply_texts) = (0i64, 0i64, 0i64);
+    let (mut longest_reply_chars, mut rerolls, mut rerolled) = (0i64, 0i64, 0i64);
+    let mut per_chat: HashMap<String, i64> = HashMap::new();
+    let mut people: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
+    {
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT m.chat_id, m.is_user, {speaker}, c.created, \
+                 length(json_extract(m.swipes,'$['||m.swipe_id||']')), \
+                 CASE WHEN m.is_user=0 THEN json_array_length(m.swipes) END \
+                 FROM messages m JOIN chats c ON c.id=m.chat_id \
+                 WHERE m.is_system=0 AND (m.is_user=1 OR (m.is_user=0 AND m.position>0))"
+            ))
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let chat: &str = row.get_ref(0).and_then(|v| Ok(v.as_str()?)).map_err(|e| e.to_string())?;
+            let is_user: bool = row.get(1).map_err(|e| e.to_string())?;
+            let chars: Option<i64> = row.get(4).map_err(|e| e.to_string())?;
+            match per_chat.get_mut(chat) {
+                Some(n) => *n += 1,
+                None => {
+                    per_chat.insert(chat.to_string(), 1);
+                }
+            }
+            if is_user {
+                user_messages += 1;
+                user_chars += chars.unwrap_or(0);
+                user_texts += chars.is_some() as i64;
+                continue;
+            }
+            replies += 1;
+            reply_chars += chars.unwrap_or(0);
+            reply_texts += chars.is_some() as i64;
+            longest_reply_chars = longest_reply_chars.max(chars.unwrap_or(0));
+            let extra = (row.get::<_, Option<i64>>(5).map_err(|e| e.to_string())?.unwrap_or(0) - 1).max(0);
+            rerolls += extra;
+            rerolled += (extra > 0) as i64;
+            if let Some(id) = row.get::<_, Option<String>>(2).map_err(|e| e.to_string())? {
+                let entry = people.entry(id).or_insert((0, None));
+                entry.0 += 1;
+                entry.1 = min_opt(entry.1, row.get(3).map_err(|e| e.to_string())?);
+            }
+        }
+    }
+    let average = |sum: i64, n: i64| if n > 0 { sum as f64 / n as f64 } else { 0.0 };
+    let avg_user_chars = average(user_chars, user_texts);
+    let avg_reply_chars = average(reply_chars, reply_texts);
+    let longest_chat_messages = per_chat.values().copied().max().unwrap_or(0);
 
     let (swipes, reasoning_swipes): (i64, i64) = db
         .query_row(
-            &format!(
-                "{base}, swipe AS (SELECT s.value AS info FROM msg, json_each(msg.swipe_info) s \
-                 WHERE msg.is_user=0 AND msg.is_system=0 AND msg.position>0) \
-                 SELECT COUNT(*), COALESCE(SUM(COALESCE(json_extract(info,'$.extra.reasoning'),'')<>''),0) FROM swipe"
-            ),
+            "SELECT COUNT(*), COALESCE(SUM(COALESCE(json_extract(s.value,'$.extra.reasoning'),'')<>''),0) \
+             FROM messages m JOIN chats c ON c.id=m.chat_id, json_each(m.swipe_info) s \
+             WHERE m.is_user=0 AND m.is_system=0 AND m.position>0",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
 
-    let longest_chat_messages: i64 = db
-        .query_row(
-            &format!(
-                "{base} SELECT COALESCE(MAX(n),0) FROM (SELECT chat_id, COUNT(*) AS n FROM msg \
-                 WHERE is_system=0 AND (is_user=1 OR position>0) GROUP BY chat_id)"
-            ),
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-
-    let mut people: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
-    {
-        let mut stmt = db
-            .prepare(&format!(
-                "{base} SELECT speaker AS id, COUNT(*) AS replies, MIN(chat_created) AS first_chat \
-                 FROM msg WHERE is_user=0 AND is_system=0 AND position>0 AND speaker IS NOT NULL GROUP BY 1"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, replies, first) = row.map_err(|e| e.to_string())?;
-            let entry = people.entry(id).or_insert((0, None));
-            entry.0 += replies;
-            entry.1 = min_opt(entry.1, first);
-        }
-    }
     if has(&db, "chats", "character_id") {
         let mut stmt = db
             .prepare("SELECT character_id, MIN(created) FROM chats WHERE character_id IS NOT NULL GROUP BY 1")
@@ -363,18 +352,17 @@ pub fn wackchatter_library(home: &Path) -> Result<WackChatterLibrary, String> {
         }
     }
 
-    let name_of = names(&root);
     let files = character_files(&root);
     let pinned = pinned_colors(&root).characters;
     let ids: Vec<&str> = people.keys().map(String::as_str).collect();
-    let auras = character_auras(&root, &ids, &files, &pinned);
+    let looks = character_looks(&root, &ids, &files, &pinned);
     let mut characters: Vec<WackCharacter> = people
         .into_iter()
-        .zip(auras)
-        .map(|((id, (total_replies, first_chat)), color)| {
+        .zip(looks)
+        .map(|((id, (total_replies, first_chat)), (name, color))| {
             let file = files.get(&id);
             WackCharacter {
-                name: name_of.get(&id).cloned().unwrap_or_else(|| stem(&id)),
+                name: name.unwrap_or_else(|| stem(&id)),
                 color,
                 id,
                 first_chat,

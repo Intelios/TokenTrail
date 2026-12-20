@@ -2076,8 +2076,10 @@ fn request_wackchatter(s: &mut State, store: &Arc<Store>, generation: u64) {
                 let root = tt_core::wackchatter::current_library_path(&home);
                 let mut out = Vec::new();
                 if let Some(root) = root {
-                    for (cid, ver) in &missing {
-                        if let Ok((w, h, rgba)) = tt_core::wackchatter::portrait_rgba(&root, cid, 360, 540) {
+                    let ids: Vec<&str> = missing.iter().map(|(cid, _)| cid.as_str()).collect();
+                    let images = tt_core::wackchatter::portraits_rgba(&root, &ids, 360, 540);
+                    for ((cid, ver), image) in missing.iter().zip(images) {
+                        if let Ok((w, h, rgba)) = image {
                             out.push((cid.clone(), *ver, w, h, rgba));
                         }
                     }
