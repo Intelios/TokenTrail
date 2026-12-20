@@ -28,6 +28,8 @@ use crate::widgets::marks::{self, Tints};
 
 const CHART_H: f32 = 210.0;
 const CHAT_ROW_H: f32 = 40.0;
+const CALL_ROW_H: f32 = 26.0;
+const TIMELINE_PAD: f32 = 6.0;
 const TIMELINE_H: f32 = 300.0;
 const CHATS_H: f32 = 440.0;
 const TIMELINE_FIRST: usize = 60;
@@ -1075,7 +1077,7 @@ fn call_row(i: usize, c: &WackCodeCall) -> El {
     row()
         .key(format!("wackcode/call/{i}"))
         .w_full()
-        .h(26.0)
+        .h(CALL_ROW_H)
         .grid_columns(&timeline_tracks())
         .items_center()
         .child(col().items_start().child(theme::glow(dot(7.0, color), color, 8.0)))
@@ -1133,7 +1135,7 @@ fn timeline(s: &State, c: &WackCodeChat) -> El {
     }
     let revealed = s.wackcode.revealed.contains(&session);
     let shown = if revealed { calls.len() } else { calls.len().min(TIMELINE_FIRST) };
-    let mut list = col().key(format!("wackcode/calls/{}", session)).w_full().py(6.0);
+    let mut list = col().key(format!("wackcode/calls/{}", session)).w_full().py(TIMELINE_PAD);
     for (i, call) in calls.iter().take(shown).enumerate() {
         list = list.child(call_row(i, call));
     }
@@ -1142,7 +1144,7 @@ fn timeline(s: &State, c: &WackCodeChat) -> El {
         list = list.child(
             row()
                 .key(format!("wackcode/more/{}", session))
-                .h(26.0)
+                .h(CALL_ROW_H)
                 .items_center()
                 .cursor(Cursor::Pointer)
                 .role("button")
@@ -1158,9 +1160,11 @@ fn timeline(s: &State, c: &WackCodeChat) -> El {
                 ),
         );
     }
+    let rows = shown + usize::from(calls.len() > shown);
+    let height = (rows as f32 * CALL_ROW_H + TIMELINE_PAD * 2.0).min(TIMELINE_H);
     let line = el()
         .w(1.0)
-        .h(TIMELINE_H - 24.0)
+        .h(height)
         .mr(18.0)
         .linear_gradient(
             PI,
@@ -1185,7 +1189,7 @@ fn timeline(s: &State, c: &WackCodeChat) -> El {
                 .key(format!("wackcode/timeline-scroll/{}", session))
                 .grow(1.0)
                 .min_w(0.0)
-                .h(TIMELINE_H)
+                .h(height)
                 .scroll(ScrollSpec::default())
                 .mask_linear(PI, [(0.0, 1.0), (0.88, 1.0), (1.0, 0.0)])
                 .child(list),

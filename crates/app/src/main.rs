@@ -2468,6 +2468,8 @@ mod tests {
         assert!(rt.find(&format!("wackcode/timeline/{first}")).is_some(), "the open row has its timeline");
         assert!(rt.find(&format!("wackcode/more/{first}")).is_some(), "the sixty-call fold is offered");
         let (sx, sy) = rt.find(&format!("wackcode/timeline-scroll/{first}")).unwrap();
+        let long_scroll = rect_of(&rt, &format!("wackcode/timeline-scroll/{first}"));
+        assert!((long_scroll[3] - 300.0).abs() <= 0.5, "a long timeline stops at the 300pt cap: {long_scroll:?}");
         for _ in 0..10 {
             rt.wheel_xy(sx, sy, 0.0, -300.0);
             rt.frame(1.0 / 60.0);
@@ -2603,6 +2605,10 @@ mod tests {
         assert_eq!(calls[0].purpose, "code", "legacy main calls read as code");
         assert_eq!(calls[1].purpose, "title");
         assert!(rt.find("wackcode/calls/session-w").is_some());
+        let scroll = rect_of(&rt, "wackcode/timeline-scroll/session-w");
+        let timeline = rect_of(&rt, "wackcode/timeline/session-w");
+        assert!((scroll[3] - 64.0).abs() <= 0.5, "two calls get a timeline as tall as their rows: {scroll:?}");
+        assert!((timeline[3] - 78.0).abs() <= 0.5, "no blank gap under a short timeline: {timeline:?}");
 
         // Closing keeps the loaded cache; reopening is immediate.
         click(&mut rt, row);
