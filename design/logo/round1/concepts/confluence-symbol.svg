@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
-  <title id="title">Confluence — TokenTrail symbol</title>
-  <g id="symbol" fill="none" stroke="#0b0b0b" stroke-width="32" stroke-linecap="round">
-    <path d="M28 128 H150"/>
-    <path d="M50 40 C92 42 106 102 134 112"/>
-    <path d="M50 216 C92 214 106 154 134 144"/>
-  </g>
-  <circle id="token" cx="176" cy="128" r="58" fill="#0b0b0b"/>
-</svg>
