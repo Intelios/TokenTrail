@@ -7,11 +7,22 @@
 
 /// The derived purpose key. Column references are qualified for the `u` alias
 /// used by WackCode queries.
+#[allow(dead_code)]
 pub(crate) const PURPOSE_KEY: &str = "CASE WHEN COALESCE(u.purpose,'chat')='chat' AND COALESCE(u.mode,'code')='code' \
     THEN 'code' ELSE COALESCE(u.purpose,'chat') END";
 
 /// Housekeeping purposes support a chat rather than do its work; a chat's
 /// headline models are built from every other purpose.
+pub(crate) const HOUSEKEEPING: [&str; 6] = [
+    "compaction",
+    "title",
+    "branch_summary",
+    "goal_verification",
+    "commit_message",
+    "step_summary",
+];
+
+#[allow(dead_code)]
 pub(crate) const WORK_PURPOSE: &str = "COALESCE(u.purpose,'chat') NOT IN ('title','compaction','branch_summary','goal_verification','commit_message','step_summary')";
 
 /// The derived purpose key over WackCode's direct `event` joins: `jp` is the

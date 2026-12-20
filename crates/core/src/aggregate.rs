@@ -9,7 +9,7 @@ use crate::families;
 use crate::project_id::{folder_name, folder_parent, is_folder, is_within};
 use crate::rollup::{self, add_cost, format_day, parse_day, ts_to_day, RollupCache};
 use crate::store::Store;
-use crate::wackcode::{PURPOSE_KEY as WC_KEY, WORK_PURPOSE as WC_WORK};
+use crate::wackcode::HOUSEKEEPING as WC_HOUSEKEEPING;
 
 /// "Total tokens" = input + output + both cache directions. Reasoning tokens
 /// are a subset of output on both Anthropic and OpenAI and never added.
@@ -104,211 +104,486 @@ pub struct WackCodeDetail {
 }
 
 pub fn wackcode_detail(store: &Store, days: i64) -> DbResult<WackCodeDetail> {
-    let conn = store.read_conn();
+    use rusqlite::OptionalExtension;
+
+    let cache = RollupCache::get(store)?;
     let cut = cutoff(days);
-    let totals_sql = format!(
-        "SELECT COALESCE(SUM({T}),0), COALESCE(SUM(input_tokens),0),
-                COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-                COALESCE(SUM(cache_write_tokens),0), COUNT(*),
-                COUNT(DISTINCT session_id), SUM(cost_usd), MIN(ts), MAX(ts),
-                COALESCE(SUM(CASE WHEN u.is_subagent=1 THEN 1 ELSE 0 END),0),
-                COALESCE(SUM(CASE WHEN u.is_subagent=1 THEN {T} ELSE 0 END),0),
-                COUNT(DISTINCT date(ts/1000,'unixepoch'))
-         FROM usage_event u WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    );
-    let t = conn.query_row(&totals_sql, [cut], |r| {
-        Ok((
-            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<f64>>(7)?,
-            r.get::<_, Option<i64>>(8)?, r.get::<_, Option<i64>>(9)?, r.get::<_, i64>(10)?,
-            r.get::<_, i64>(11)?, r.get::<_, i64>(12)?,
-        ))
-    })?;
-
-    // by_purpose runs on the connection already held here — asking the store
-    // for a second one deadlocks a :memory: database (see read_conn). Rows are
-    // grouped by the derived key so code-mode and chat-mode main calls split.
-    let by_purpose = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {K}, COUNT(*), SUM({T}), SUM(cost_usd)
-             FROM usage_event u WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-             GROUP BY 1 ORDER BY SUM({T}) DESC",
-            K = WC_KEY,
-            T = TOKENS,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(UsagePurposeRow {
-                    purpose: r.get(0)?,
-                    requests: r.get(1)?,
-                    tokens: r.get(2)?,
-                    cost_usd: r.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
+    let conn = store.read_conn();
+    let Some(source): Option<i64> = conn
+        .prepare_cached("SELECT id FROM dict_source WHERE text = 'wackcode'")?
+        .query_row([], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(WackCodeDetail {
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            events: 0,
+            sessions: 0,
+            active_days: 0,
+            cost_usd: None,
+            first_ts: None,
+            last_ts: None,
+            subagent_events: 0,
+            subagent_tokens: 0,
+            by_purpose: Vec::new(),
+            by_outcome: Vec::new(),
+            by_mode: Vec::new(),
+            by_model: Vec::new(),
+            by_provider: Vec::new(),
+            by_project: Vec::new(),
+            daily: Vec::new(),
+            sessions_list: Vec::new(),
+        });
     };
 
-    let by_outcome = {
-        let mut stmt = conn.prepare(
-            "SELECT COALESCE(outcome,'completed'), COUNT(*)
-             FROM usage_event u
-             WHERE u.ts >= ?1 AND u.source='wackcode'
-             GROUP BY 1 ORDER BY 2 DESC",
+    // Load `dict_label` once (~20-50 rows) and precompute SQL-COALESCE semantics
+    // (where `ref == 0` is SQL NULL, distinct from `Some("")`).
+    let mut raw_labels: Vec<(i64, String)> = Vec::new();
+    let mut max_id = 0i64;
+    {
+        let mut stmt = conn.prepare_cached("SELECT id, text FROM dict_label")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let text: String = r.get(1)?;
+            if id > 0 && id <= 4096 {
+                max_id = max_id.max(id);
+            }
+            raw_labels.push((id, text));
+        }
+    }
+    let mut texts: Vec<Option<String>> = vec![None]; // 0 = SQL NULL
+    let mut fast_idx = vec![0u16; (max_id as usize) + 1];
+    let mut slow_idx: HashMap<i64, u16> = HashMap::new();
+    for (id, text) in raw_labels {
+        let dense = texts.len() as u16;
+        texts.push(Some(text));
+        if id > 0 && (id as usize) < fast_idx.len() {
+            fast_idx[id as usize] = dense;
+        } else if id != 0 {
+            slow_idx.insert(id, dense);
+        }
+    }
+    let label_idx = |r: i64| -> usize {
+        if r <= 0 {
+            0
+        } else {
+            let u = r as usize;
+            if u < fast_idx.len() {
+                fast_idx[u] as usize
+            } else {
+                slow_idx.get(&r).copied().unwrap_or(0) as usize
+            }
+        }
+    };
+
+    let intern = |name: &str, list: &mut Vec<String>, map: &mut HashMap<String, u16>| -> u16 {
+        if let Some(&id) = map.get(name) {
+            id
+        } else {
+            let id = list.len() as u16;
+            list.push(name.to_string());
+            map.insert(name.to_string(), id);
+            id
+        }
+    };
+
+    let mut mode_names = Vec::new();
+    let mut mode_map = HashMap::new();
+    let code_mode = intern("code", &mut mode_names, &mut mode_map);
+    let _chat_mode = intern("chat", &mut mode_names, &mut mode_map);
+
+    let mut purpose_names = Vec::new();
+    let mut purpose_map = HashMap::new();
+    let code_purpose = intern("code", &mut purpose_names, &mut purpose_map);
+    let chat_purpose = intern("chat", &mut purpose_names, &mut purpose_map);
+
+    let mut outcome_names = Vec::new();
+    let mut outcome_map = HashMap::new();
+    let completed_outcome = intern("completed", &mut outcome_names, &mut outcome_map);
+
+    let mut provider_names = Vec::new();
+    let mut provider_map = HashMap::new();
+    let _unknown_prov = intern("unknown", &mut provider_names, &mut provider_map);
+
+    let n_lbl = texts.len();
+    let mut mode_for = Vec::with_capacity(n_lbl);
+    let mut mode_is_chat_exact = Vec::with_capacity(n_lbl);
+    let mut pur_when_code = Vec::with_capacity(n_lbl);
+    let mut pur_when_other = Vec::with_capacity(n_lbl);
+    let mut pur_is_work = Vec::with_capacity(n_lbl);
+    let mut outcome_coalesced = Vec::with_capacity(n_lbl);
+    // 1 = completed, 2 = failed, 3 = cancelled, 0 = other/NULL (SQL `outcome = '...'`)
+    let mut outcome_exact = Vec::with_capacity(n_lbl);
+    let mut provider_opt = Vec::with_capacity(n_lbl);
+
+    for opt in &texts {
+        let m_str = opt.as_deref().unwrap_or("code");
+        mode_for.push(intern(m_str, &mut mode_names, &mut mode_map));
+        mode_is_chat_exact.push(opt.as_deref() == Some("chat"));
+
+        let p_raw = opt.as_deref().unwrap_or("chat");
+        let (pc, po) = if p_raw == "chat" {
+            (code_purpose, chat_purpose)
+        } else {
+            let pid = intern(p_raw, &mut purpose_names, &mut purpose_map);
+            (pid, pid)
+        };
+        pur_when_code.push(pc);
+        pur_when_other.push(po);
+        pur_is_work.push(!WC_HOUSEKEEPING.contains(&p_raw));
+
+        let o_str = opt.as_deref().unwrap_or("completed");
+        outcome_coalesced.push(if opt.is_none() {
+            completed_outcome
+        } else {
+            intern(o_str, &mut outcome_names, &mut outcome_map)
+        });
+        outcome_exact.push(match opt.as_deref() {
+            Some("completed") => 1u8,
+            Some("failed") => 2u8,
+            Some("cancelled") => 3u8,
+            _ => 0u8,
+        });
+
+        provider_opt.push(opt.as_deref().map(|s| intern(s, &mut provider_names, &mut provider_map)));
+    }
+
+    struct SessAcc {
+        session_ref: i64,
+        project: u16,
+        models: Vec<u16>,
+        events: i64,
+        subagents: i64,
+        tokens: i64,
+        cost_usd: Option<f64>,
+        completed: i64,
+        failed: i64,
+        cancelled: i64,
+        first_ts: i64,
+        last_ts: i64,
+        has_chat_mode: bool,
+    }
+
+    let n_purposes = purpose_names.len();
+    let (mut total_tokens, mut input_tokens, mut output_tokens, mut cache_read_tokens, mut cache_write_tokens) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut events, mut subagent_events, mut subagent_tokens) = (0i64, 0i64, 0i64);
+    let mut cost_usd: Option<f64> = None;
+    let (mut first_ts, mut last_ts): (Option<i64>, Option<i64>) = (None, None);
+
+    let mut outcome_counts = vec![0i64; outcome_names.len()];
+    let mut purpose_agg: Vec<(i64, i64, Option<f64>)> = vec![(0, 0, None); n_purposes];
+    let mut mode_agg: Vec<(i64, i64, Option<f64>)> = vec![(0, 0, None); mode_names.len()];
+    let mut model_agg: Vec<(i64, i64, Option<f64>)> = vec![(0, 0, None); cache.models.len()];
+    let mut provider_agg: Vec<(i64, i64, Option<f64>)> = vec![(0, 0, None); provider_names.len()];
+    let mut project_agg: Vec<(i64, i64, Option<f64>)> = vec![(0, 0, None); cache.projects.len()];
+    let mut daily_agg: BTreeMap<i32, Vec<i64>> = BTreeMap::new();
+    let mut cur_day = i32::MIN;
+    let mut cur_day_tok = vec![0i64; n_purposes];
+    let mut sess_vec: Vec<SessAcc> = Vec::new();
+    let mut sess_map: HashMap<i64, usize> = HashMap::new();
+    let mut last_sess_ref = i64::MIN;
+    let mut last_sess_idx = 0usize;
+
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT ts, session_ref, project_ref, model_ref, provider_ref, provider_name_ref,
+                    purpose_ref, mode_ref, outcome_ref, is_subagent,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+             FROM event
+             WHERE source_ref = ?1 AND ts >= ?2
+             ORDER BY ts",
         )?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(WackCodeOutcomeRow { outcome: r.get(0)?, events: r.get(1)? })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+        let mut rows = stmt.query(rusqlite::params![source, cut])?;
+        while let Some(r) = rows.next()? {
+            let outcome_ref: i64 = r.get(8)?;
+            let out_l = label_idx(outcome_ref);
+            // `by_outcome` counts every WackCode row regardless of hidden models.
+            outcome_counts[outcome_coalesced[out_l] as usize] += 1;
 
-    // one shared shape for the model / provider / project splits
-    let breakdown = |sql: String| -> DbResult<Vec<WackCodeBreakdownRow>> {
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(WackCodeBreakdownRow {
-                    name: r.get(0)?,
-                    events: r.get(1)?,
-                    tokens: r.get(2)?,
-                    cost_usd: r.get(3)?,
+            let ts: i64 = r.get(0)?;
+            let model_ref: i64 = r.get(3)?;
+            let Some((model_id, hidden)) = cache.resolve_raw_model_ref(model_ref, ts) else {
+                continue;
+            };
+            if hidden {
+                continue;
+            }
+            let session_ref: i64 = r.get(1)?;
+            let project_ref: i64 = r.get(2)?;
+            let provider_ref: i64 = r.get(4)?;
+            let provider_name_ref: i64 = r.get(5)?;
+            let purpose_ref: i64 = r.get(6)?;
+            let mode_ref: i64 = r.get(7)?;
+            let is_subagent: i64 = r.get(9)?;
+            let inp: i64 = r.get(10)?;
+            let out: i64 = r.get(11)?;
+            let cr: i64 = r.get(12)?;
+            let cw: i64 = r.get(13)?;
+            let cost: Option<f64> = r.get(14)?;
+            let tokens = inp + out + cr + cw;
+
+            total_tokens += tokens;
+            input_tokens += inp;
+            output_tokens += out;
+            cache_read_tokens += cr;
+            cache_write_tokens += cw;
+            events += 1;
+            if let Some(c) = cost {
+                cost_usd = Some(cost_usd.unwrap_or(0.0) + c);
+            }
+            first_ts = Some(first_ts.map_or(ts, |v| v.min(ts)));
+            last_ts = Some(last_ts.map_or(ts, |v| v.max(ts)));
+            if is_subagent == 1 {
+                subagent_events += 1;
+                subagent_tokens += tokens;
+            }
+            let day = ts_to_day(ts);
+
+            let mode_l = label_idx(mode_ref);
+            let mode_id = mode_for[mode_l];
+            let pur_l = label_idx(purpose_ref);
+            let purpose_id = if mode_id == code_mode {
+                pur_when_code[pur_l]
+            } else {
+                pur_when_other[pur_l]
+            };
+            let prov_id = provider_opt[label_idx(provider_name_ref)]
+                .or(provider_opt[label_idx(provider_ref)])
+                .unwrap_or(0);
+            let proj_id = cache.project_id_for_raw_ref(project_ref);
+
+            let bump = |slot: &mut (i64, i64, Option<f64>)| {
+                slot.0 += 1;
+                slot.1 += tokens;
+                if let Some(c) = cost {
+                    slot.2 = Some(slot.2.unwrap_or(0.0) + c);
+                }
+            };
+            bump(&mut purpose_agg[purpose_id as usize]);
+            bump(&mut mode_agg[mode_id as usize]);
+            bump(&mut model_agg[model_id as usize]);
+            bump(&mut provider_agg[prov_id as usize]);
+            bump(&mut project_agg[proj_id as usize]);
+
+            if day != cur_day {
+                if cur_day != i32::MIN {
+                    let prev = std::mem::replace(&mut cur_day_tok, vec![0; n_purposes]);
+                    daily_agg
+                        .entry(cur_day)
+                        .and_modify(|e| {
+                            for (a, b) in e.iter_mut().zip(&prev) {
+                                *a += *b;
+                            }
+                        })
+                        .or_insert(prev);
+                }
+                cur_day = day;
+            }
+            cur_day_tok[purpose_id as usize] += tokens;
+
+            let sidx = if session_ref == last_sess_ref {
+                last_sess_idx
+            } else {
+                let i = *sess_map.entry(session_ref).or_insert_with(|| {
+                    let idx = sess_vec.len();
+                    sess_vec.push(SessAcc {
+                        session_ref,
+                        project: proj_id,
+                        models: Vec::new(),
+                        events: 0,
+                        subagents: 0,
+                        tokens: 0,
+                        cost_usd: None,
+                        completed: 0,
+                        failed: 0,
+                        cancelled: 0,
+                        first_ts: ts,
+                        last_ts: ts,
+                        has_chat_mode: false,
+                    });
+                    idx
+                });
+                last_sess_ref = session_ref;
+                last_sess_idx = i;
+                i
+            };
+            let ss = &mut sess_vec[sidx];
+            ss.events += 1;
+            ss.subagents += is_subagent;
+            ss.tokens += tokens;
+            if let Some(c) = cost {
+                ss.cost_usd = Some(ss.cost_usd.unwrap_or(0.0) + c);
+            }
+            match outcome_exact[out_l] {
+                1 => ss.completed += 1,
+                2 => ss.failed += 1,
+                3 => ss.cancelled += 1,
+                _ => {}
+            }
+            if ts >= ss.last_ts {
+                ss.last_ts = ts;
+                ss.project = proj_id;
+            }
+            ss.has_chat_mode |= mode_is_chat_exact[mode_l];
+            if pur_is_work[pur_l] && !ss.models.contains(&model_id) {
+                ss.models.push(model_id);
+            }
+        }
+    }
+    if cur_day != i32::MIN {
+        daily_agg
+            .entry(cur_day)
+            .and_modify(|e| {
+                for (a, b) in e.iter_mut().zip(&cur_day_tok) {
+                    *a += *b;
+                }
+            })
+            .or_insert(cur_day_tok);
+    }
+    drop(conn);
+
+    let active_days = daily_agg.len() as i64;
+    let distinct_sessions = sess_vec.iter().filter(|s| s.session_ref != 0).count() as i64;
+
+    let mut by_purpose: Vec<UsagePurposeRow> = purpose_agg
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _, _))| *n > 0)
+        .map(|(i, (requests, tokens, cost_usd))| UsagePurposeRow {
+            purpose: purpose_names[i].clone(),
+            requests,
+            tokens,
+            cost_usd,
+        })
+        .collect();
+    by_purpose.sort_by_key(|r| Reverse(r.tokens));
+
+    let mut by_outcome: Vec<WackCodeOutcomeRow> = outcome_counts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, n)| *n > 0)
+        .map(|(i, events)| WackCodeOutcomeRow { outcome: outcome_names[i].clone(), events })
+        .collect();
+    by_outcome.sort_by_key(|r| Reverse(r.events));
+
+    let collect_breakdown = |agg: Vec<(i64, i64, Option<f64>)>, names: &[String]| -> Vec<WackCodeBreakdownRow> {
+        let mut out: Vec<WackCodeBreakdownRow> = agg
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (n, _, _))| *n > 0)
+            .map(|(i, (events, tokens, cost_usd))| WackCodeBreakdownRow {
+                name: names[i].clone(),
+                events,
+                tokens,
+                cost_usd,
+            })
+            .collect();
+        out.sort_by_key(|r| Reverse(r.tokens));
+        out
+    };
+    let by_mode = collect_breakdown(mode_agg, &mode_names);
+    let by_model = collect_breakdown(model_agg, &cache.models);
+    let by_provider = collect_breakdown(provider_agg, &provider_names);
+    let by_project = collect_breakdown(project_agg, &cache.projects);
+
+    let mut daily = Vec::new();
+    for (day, by_pur) in daily_agg {
+        let date = format_day(day);
+        for (pid, tokens) in by_pur.into_iter().enumerate() {
+            if tokens > 0 {
+                daily.push(DailyPurposeRow { date: date.clone(), purpose: purpose_names[pid].clone(), tokens });
+            }
+        }
+    }
+
+    let session_names = cache.sessions(store)?;
+    // Merge `session_ref == 0` with any literal `"unknown"` session row to match
+    // SQL `GROUP BY COALESCE(u.session_id, 'unknown')`.
+    let mut merged_sessions: HashMap<&str, SessAcc> = HashMap::with_capacity(sess_vec.len());
+    for ss in sess_vec {
+        let sref = ss.session_ref;
+        let name = if sref == 0 {
+            "unknown"
+        } else {
+            session_names.get(&(sref as u32)).map(String::as_str).unwrap_or("unknown")
+        };
+        merged_sessions
+            .entry(name)
+            .and_modify(|e| {
+                e.events += ss.events;
+                e.subagents += ss.subagents;
+                e.tokens += ss.tokens;
+                if let Some(c) = ss.cost_usd {
+                    e.cost_usd = Some(e.cost_usd.unwrap_or(0.0) + c);
+                }
+                e.completed += ss.completed;
+                e.failed += ss.failed;
+                e.cancelled += ss.cancelled;
+                e.first_ts = e.first_ts.min(ss.first_ts);
+                if ss.last_ts >= e.last_ts {
+                    e.last_ts = ss.last_ts;
+                    e.project = ss.project;
+                }
+                e.has_chat_mode |= ss.has_chat_mode;
+                for &m in &ss.models {
+                    if !e.models.contains(&m) {
+                        e.models.push(m);
+                    }
+                }
+            })
+            .or_insert(ss);
+    }
+
+    let mut sessions_list: Vec<WackCodeSessionRow> = merged_sessions
+        .into_iter()
+        .map(|(sid, mut ss)| {
+            ss.models.sort_unstable();
+            let models = ss
+                .models
+                .into_iter()
+                .filter_map(|m| {
+                    let s = &cache.models[m as usize];
+                    (!s.is_empty()).then(|| s.clone())
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    };
-    let by_model = breakdown(format!(
-        "SELECT COALESCE(a.canonical, u.model, 'unknown'), COUNT(*), COALESCE(SUM({T}),0), SUM(u.cost_usd)
-         FROM usage_event u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-         GROUP BY 1 ORDER BY 3 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    ))?;
-    // Custom WackCode connections have uuid ids; the ledger also writes the
-    // display name the user typed, so prefer it and fall back to the raw id.
-    let by_provider = breakdown(format!(
-        "SELECT COALESCE(u.provider_name, u.provider, 'unknown'), COUNT(*), COALESCE(SUM({T}),0), SUM(u.cost_usd)
-         FROM usage_event u
-         WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-         GROUP BY 1 ORDER BY 3 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    ))?;
-    // the mode split includes housekeeping: the panel divides the whole window
-    let by_mode = breakdown(format!(
-        "SELECT COALESCE(u.mode, 'code'), COUNT(*), COALESCE(SUM({T}),0), SUM(u.cost_usd)
-         FROM usage_event u
-         WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-         GROUP BY 1 ORDER BY 3 DESC",
-        T = TOKENS,
-        H = NOT_HIDDEN
-    ))?;
-    let by_project = breakdown(format!(
-        "SELECT {P}, COUNT(*), COALESCE(SUM({T}),0), SUM(u.cost_usd)
-         FROM usage_event u LEFT JOIN project_alias pj ON pj.alias = u.project
-         WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-         GROUP BY 1 ORDER BY 3 DESC",
-        P = PROJECT,
-        T = TOKENS,
-        H = NOT_HIDDEN
-    ))?;
-
-    let daily = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT date(ts/1000,'unixepoch') AS d, {K}, COALESCE(SUM({T}),0)
-             FROM usage_event u WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-             GROUP BY d, 2 ORDER BY d",
-            K = WC_KEY,
-            T = TOKENS,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                Ok(DailyPurposeRow { date: r.get(0)?, purpose: r.get(1)?, tokens: r.get(2)? })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-
-    // One row per WackCode chat. SQLite's bare-column rule makes the project
-    // come from the row that satisfied MAX(u.ts) — the chat's most recent call
-    // — so a project switched mid-chat shows the current one. The model chips
-    // name the models that did the work: housekeeping calls (the auto-titler
-    // above all) stay visible in the expanded timeline only. A chat belongs to
-    // one mode for life, so any chat-mode row settles it.
-    let sessions_list = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT COALESCE(u.session_id, 'unknown'),
-                    {P},
-                    GROUP_CONCAT(DISTINCT CASE WHEN {W} THEN COALESCE(a.canonical, u.model, 'unknown') END),
-                    COUNT(*),
-                    COALESCE(SUM(u.is_subagent), 0),
-                    COALESCE(SUM({T}), 0),
-                    SUM(u.cost_usd),
-                    COALESCE(SUM(outcome='completed'), 0),
-                    COALESCE(SUM(outcome='failed'), 0),
-                    COALESCE(SUM(outcome='cancelled'), 0),
-                    MIN(u.ts),
-                    MAX(u.ts),
-                    CASE WHEN MAX(u.mode='chat') = 1 THEN 'chat' ELSE 'code' END
-             FROM usage_event u
-             LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-             LEFT JOIN project_alias pj ON pj.alias = u.project
-             WHERE u.ts >= ?1 AND u.source='wackcode' AND {H}
-             GROUP BY 1
-             ORDER BY MAX(u.ts) DESC",
-            P = PROJECT,
-            W = WC_WORK,
-            T = TOKENS,
-            H = NOT_HIDDEN
-        ))?;
-        let rows = stmt
-            .query_map([cut], |r| {
-                let models_str: Option<String> = r.get(2)?;
-                let mut models: Vec<String> = models_str
-                    .map(|s| s.split(',').filter(|m| !m.is_empty()).map(String::from).collect())
-                    .unwrap_or_default();
-                models.sort();
-                Ok(WackCodeSessionRow {
-                    session_id: r.get(0)?,
-                    project: r.get(1)?,
-                    models,
-                    events: r.get(3)?,
-                    subagents: r.get(4)?,
-                    tokens: r.get(5)?,
-                    cost_usd: r.get(6)?,
-                    completed: r.get(7)?,
-                    failed: r.get(8)?,
-                    cancelled: r.get(9)?,
-                    first_ts: r.get(10)?,
-                    last_ts: r.get(11)?,
-                    mode: r.get(12)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+                .collect();
+            WackCodeSessionRow {
+                session_id: sid.to_string(),
+                project: cache.projects[ss.project as usize].clone(),
+                models,
+                events: ss.events,
+                subagents: ss.subagents,
+                tokens: ss.tokens,
+                cost_usd: ss.cost_usd,
+                completed: ss.completed,
+                failed: ss.failed,
+                cancelled: ss.cancelled,
+                first_ts: ss.first_ts,
+                last_ts: ss.last_ts,
+                mode: if ss.has_chat_mode { "chat" } else { "code" }.to_string(),
+            }
+        })
+        .collect();
+    sessions_list.sort_by_key(|s| Reverse(s.last_ts));
 
     Ok(WackCodeDetail {
-        total_tokens: t.0,
-        input_tokens: t.1,
-        output_tokens: t.2,
-        cache_read_tokens: t.3,
-        cache_write_tokens: t.4,
-        events: t.5,
-        sessions: t.6,
-        active_days: t.12,
-        cost_usd: t.7,
-        first_ts: t.8,
-        last_ts: t.9,
-        subagent_events: t.10,
-        subagent_tokens: t.11,
+        total_tokens,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        events,
+        sessions: distinct_sessions,
+        active_days,
+        cost_usd,
+        first_ts,
+        last_ts,
+        subagent_events,
+        subagent_tokens,
         by_purpose,
         by_outcome,
         by_mode,
@@ -323,33 +598,61 @@ pub fn wackcode_detail(store: &Store, days: i64) -> DbResult<WackCodeDetail> {
 /// The chronological call timeline behind one chat row. Ignores the range —
 /// an expanded chat always shows its whole life, not just the window.
 pub fn wackcode_session_calls(store: &Store, session_id: &str) -> DbResult<Vec<WackCodeCallRow>> {
+    use rusqlite::OptionalExtension;
+
+    let cache = RollupCache::get(store)?;
     let conn = store.read_conn();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.ts, {K}, u.subagent_id,
-                COALESCE(a.canonical, u.model, 'unknown'),
-                COALESCE(u.outcome, 'completed'),
-                COALESCE({T}, 0), COALESCE(u.duration_ms, 0)
-         FROM usage_event u LEFT JOIN model_alias a ON a.alias = u.model AND u.ts >= a.from_ts AND u.ts < a.until_ts
-         WHERE u.source='wackcode' AND u.session_id = ?1 AND {H}
+    let Some(source): Option<i64> = conn
+        .prepare_cached("SELECT id FROM dict_source WHERE text = 'wackcode'")?
+        .query_row([], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(session): Option<i64> = conn
+        .prepare_cached("SELECT id FROM dict_session WHERE text = ?1")?
+        .query_row([session_id], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT u.ts,
+                CASE WHEN COALESCE(jp.text,'chat')='chat' AND COALESCE(dm.text,'code')='code'
+                     THEN 'code' ELSE COALESCE(jp.text,'chat') END,
+                dsub.text, u.model_ref, COALESCE(dout.text,'completed'),
+                COALESCE({T},0), COALESCE(u.duration_ms,0)
+         FROM event u
+         LEFT JOIN dict_label jp ON jp.id = u.purpose_ref
+         LEFT JOIN dict_label dm ON dm.id = u.mode_ref
+         LEFT JOIN dict_session dsub ON dsub.id = u.subagent_ref
+         LEFT JOIN dict_label dout ON dout.id = u.outcome_ref
+         WHERE u.source_ref = ?1 AND u.session_ref = ?2
          ORDER BY u.ts",
-        K = WC_KEY,
-        T = TOKENS,
-        H = NOT_HIDDEN
+        T = TOKENS
     ))?;
-    let rows = stmt
-        .query_map([session_id], |r| {
-            Ok(WackCodeCallRow {
-                ts: r.get(0)?,
-                purpose: r.get(1)?,
-                subagent_id: r.get(2)?,
-                model: r.get(3)?,
-                outcome: r.get(4)?,
-                tokens: r.get(5)?,
-                duration_ms: r.get(6)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut rows = stmt.query(rusqlite::params![source, session])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ts: i64 = r.get(0)?;
+        let model_ref: i64 = r.get(3)?;
+        let Some((mid, hidden)) = cache.resolve_raw_model_ref(model_ref, ts) else {
+            continue;
+        };
+        if hidden {
+            continue;
+        }
+        out.push(WackCodeCallRow {
+            ts,
+            purpose: r.get(1)?,
+            subagent_id: r.get(2)?,
+            model: cache.models[mid as usize].clone(),
+            outcome: r.get(4)?,
+            tokens: r.get(5)?,
+            duration_ms: r.get(6)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Rows whose model is user-hidden are excluded from every aggregate. A row is

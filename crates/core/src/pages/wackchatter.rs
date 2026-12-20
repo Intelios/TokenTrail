@@ -1,7 +1,7 @@
 //! The WackChatter page: current-library statistics from its transcripts,
 //! alongside the WackChatter ledger's measured token usage.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -14,9 +14,8 @@ use crate::collectors::wackchatter::library_key;
 use crate::collectors::clean_model;
 use crate::models::ModelAlias;
 use crate::pages::overview::Range;
-use crate::pages::{
-    days_between, next_date, utc_date, EVENT_NOT_HIDDEN, EVENT_ROW,
-};
+use crate::pages::{days_between, next_date, utc_date};
+use crate::rollup::{format_day, ts_to_day, RollupCache};
 use crate::store::{open_readonly, Store};
 use crate::wackchatter::{
     character_aura, character_files, current_library_path, file_version, has, names, pinned_colors,
@@ -684,51 +683,57 @@ fn source_usage(
     start_ms: Option<i64>,
     now: i64,
 ) -> Result<UsageSummary, String> {
+    let cache = RollupCache::get(store).map_err(|e| e.to_string())?;
     let conn = store.read_conn();
     let Some(source): Option<i64> = conn
-        .query_row("SELECT id FROM dict_source WHERE text = 'wackchatter'", [], |r| r.get(0))
+        .prepare_cached("SELECT id FROM dict_source WHERE text = 'wackchatter'")
+        .map_err(|e| e.to_string())?
+        .query_row([], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?
     else {
         return Ok((0, 0, 0, None, Vec::new(), Vec::new(), WackOutcomes::default(), false));
     };
     let labels: HashMap<i64, String> = {
-        let mut stmt = conn.prepare("SELECT id, text FROM dict_label").map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached("SELECT id, text FROM dict_label").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
     let sql = format!(
-        "SELECT date(u.ts/1000,'unixepoch') AS day, u.purpose_ref, u.outcome_ref, u.estimated, \
+        "SELECT u.ts, u.model_ref, u.purpose_ref, u.outcome_ref, u.estimated, \
          {TOKENS} AS tokens, u.output_tokens, u.cost_usd \
-         FROM {EVENT_ROW} \
+         FROM event u \
          WHERE u.source_ref = ?1 AND (?2 IS NULL OR u.ts >= ?2) AND u.ts <= ?3 \
-           AND EXISTS (SELECT 1 FROM wackchatter_membership m WHERE m.event_id=u.source_event_id AND m.library_id=?4) \
-           AND {EVENT_NOT_HIDDEN}"
+           AND EXISTS (SELECT 1 FROM wackchatter_membership m WHERE m.event_id=u.source_event_id AND m.library_id=?4)"
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt.query(params![source, start_ms, now, library_id]).map_err(|e| e.to_string())?;
     let mut calls = 0i64;
     let mut measured_total = 0i64;
     let mut estimated_total = 0i64;
     let mut cost: Option<f64> = None;
-    let mut features: HashMap<String, (i64, i64, i64)> = HashMap::new();
-    let mut daily: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
+    let mut features: HashMap<i64, (i64, i64, i64)> = HashMap::new();
+    let mut daily_int: BTreeMap<i32, HashMap<i64, (i64, i64)>> = BTreeMap::new();
     let mut outcomes = WackOutcomes::default();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let day: String = row.get(0).map_err(|e| e.to_string())?;
-        let purpose_ref: i64 = row.get(1).map_err(|e| e.to_string())?;
-        let outcome_ref: i64 = row.get(2).map_err(|e| e.to_string())?;
-        let estimated: i64 = row.get(3).map_err(|e| e.to_string())?;
-        let tokens: i64 = row.get(4).map_err(|e| e.to_string())?;
-        let output: i64 = row.get(5).map_err(|e| e.to_string())?;
-        let row_cost: Option<f64> = row.get(6).map_err(|e| e.to_string())?;
-        let purpose = labels
-            .get(&purpose_ref)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "chat".into());
+        let ts: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let model_ref: i64 = row.get(1).map_err(|e| e.to_string())?;
+        if cache.resolve_raw_model_ref(model_ref, ts).is_none_or(|(_, hidden)| hidden) {
+            continue;
+        }
+        let purpose_ref: i64 = row.get(2).map_err(|e| e.to_string())?;
+        let outcome_ref: i64 = row.get(3).map_err(|e| e.to_string())?;
+        let estimated: i64 = row.get(4).map_err(|e| e.to_string())?;
+        let tokens: i64 = row.get(5).map_err(|e| e.to_string())?;
+        let output: i64 = row.get(6).map_err(|e| e.to_string())?;
+        let row_cost: Option<f64> = row.get(7).map_err(|e| e.to_string())?;
+        let purpose_key = if labels.get(&purpose_ref).is_some_and(|s| !s.is_empty()) {
+            purpose_ref
+        } else {
+            0
+        };
         let outcome = labels.get(&outcome_ref).map(String::as_str).unwrap_or("");
         calls += 1;
         let (measured, est) = if estimated == 0 { (tokens, 0) } else { (0, output) };
@@ -739,12 +744,12 @@ fn source_usage(
                 *cost.get_or_insert(0.0) += c;
             }
         }
-        let f = features.entry(purpose.clone()).or_insert((0, 0, 0));
+        let f = features.entry(purpose_key).or_insert((0, 0, 0));
         f.0 += measured;
         f.1 += est;
         f.2 += 1;
-        let d = daily.entry(day).or_default();
-        let e = d.entry(purpose).or_insert((0, 0));
+        let d = daily_int.entry(ts_to_day(ts)).or_default();
+        let e = d.entry(purpose_key).or_insert((0, 0));
         e.0 += measured;
         e.1 += est;
         match outcome {
@@ -754,44 +759,61 @@ fn source_usage(
             _ => {}
         }
     }
-    let mut feature_names: Vec<String> = features.keys().cloned().collect();
+    // Fold `purpose_key == 0` with any literal `"chat"` label ref into one key by name.
+    let mut by_name: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    let label_name = |k: i64| -> &str {
+        if k == 0 {
+            "chat"
+        } else {
+            labels.get(&k).map(String::as_str).unwrap_or("chat")
+        }
+    };
+    for (&k, &(m, e, c)) in &features {
+        let slot = by_name.entry(label_name(k).to_string()).or_insert((0, 0, 0));
+        slot.0 += m;
+        slot.1 += e;
+        slot.2 += c;
+    }
+    let mut feature_names: Vec<String> = by_name.keys().cloned().collect();
     feature_names.sort_by(|a, b| {
         feature_rank(a)
             .cmp(&feature_rank(b))
-            .then_with(|| features[b].0.cmp(&features[a].0))
+            .then_with(|| by_name[b].0.cmp(&by_name[a].0))
             .then_with(|| a.cmp(b))
     });
+    let feature_index: HashMap<&str, usize> =
+        feature_names.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
     let feature_list: Vec<WackFeature> = feature_names
         .iter()
         .map(|name| {
-            let (tokens, estimated, calls) = features[name];
+            let (tokens, estimated, calls) = by_name[name];
             WackFeature { name: name.clone(), tokens, estimated, calls }
         })
         .collect();
-    let first_day = match start_ms {
-        Some(ms) => Some(utc_date(ms)),
-        None => daily.keys().next().cloned(),
+    let first_day_num = match start_ms {
+        Some(ms) => Some(ms.div_euclid(86_400_000) as i32),
+        None => daily_int.keys().next().copied(),
     };
-    let days = if let Some(first) = first_day {
-        let end = utc_date(now);
-        date_run(&first, &end)
-            .into_iter()
-            .map(|date| {
-                let mut by_feature = vec![0i64; feature_names.len()];
-                let mut tokens = 0i64;
-                let mut estimated = 0i64;
-                if let Some(d) = daily.get(&date) {
-                    for (i, name) in feature_names.iter().enumerate() {
-                        if let Some((m, e)) = d.get(name) {
-                            by_feature[i] = *m;
-                            tokens += *m;
-                            estimated += *e;
-                        }
+    let days = if let Some(first) = first_day_num {
+        let end = now.div_euclid(86_400_000) as i32;
+        let last = first.max(end);
+        let mut out = Vec::with_capacity((last - first + 1) as usize);
+        for day in first..=last {
+            let mut by_feature = vec![0i64; feature_names.len()];
+            let mut tokens = 0i64;
+            let mut estimated = 0i64;
+            if let Some(d) = daily_int.get(&day) {
+                for (&k, &(m, e)) in d {
+                    if let Some(&i) = feature_index.get(label_name(k)) {
+                        by_feature[i] += m;
+                        tokens += m;
+                        estimated += e;
                     }
                 }
-                WackFeatureDay { date, tokens, estimated, by_feature }
-            })
-            .collect()
+            }
+            out.push(WackFeatureDay { date: format_day(day), tokens, estimated, by_feature });
+        }
+        out
     } else {
         Vec::new()
     };
@@ -841,149 +863,143 @@ fn build_range(
     };
     let sent_expr = "COALESCE(NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].send_date'),''), NULLIF(json_extract(m.swipe_info,'$['||m.swipe_id||'].gen_finished'),''))";
     let sent_ms = format!("CAST(strftime('%s',{sent_expr}) AS INTEGER)*1000");
-    let msg_base = format!(
-        "WITH msg AS (SELECT m.chat_id,m.id,m.position,m.is_user,m.is_system,m.swipe_id,m.swipes,m.swipe_info,\
-         c.created AS chat_created,c.character_id AS owner,{kind} AS kind,{speaker} AS speaker,\
-         {sent_expr} AS sent,{sent_ms} AS sent_ms FROM messages m JOIN chats c ON c.id=m.chat_id)"
-    );
-    let visible = "(is_system=0 AND (is_user=1 OR (is_user=0 AND position>0)))";
-    let total_pred = format!(
-        "{visible} AND ((?1 IS NULL AND (sent_ms IS NULL OR sent_ms <= ?2)) OR (?1 IS NOT NULL AND sent_ms IS NOT NULL AND sent_ms >= ?1 AND sent_ms <= ?2))"
-    );
-    let dated_pred = format!("{visible} AND sent_ms IS NOT NULL AND (?1 IS NULL OR sent_ms >= ?1) AND sent_ms <= ?2");
 
-    let (user_messages, replies, chats, groups): (i64, i64, i64, i64) = db
-        .query_row(
-            &format!(
-                "{msg_base} SELECT COALESCE(SUM(is_user=1),0), COALESCE(SUM(is_user=0 AND position>0),0), \
-                 COUNT(DISTINCT chat_id), COUNT(DISTINCT CASE WHEN kind='group' THEN chat_id END) \
-                 FROM msg WHERE {total_pred}"
-            ),
-            params![start_ms, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .map_err(|e| e.to_string())?;
-    let messages = user_messages + replies;
+    // One single scan of `messages JOIN chats` extracts `sent_ms` once per
+    // message and fills range totals, daily/character counts, local hours,
+    // 12-month sparklines and all-time streak dates together.
+    let months = last_months(&today, 12);
+    let month_ym: Vec<(i32, u32)> = months
+        .iter()
+        .filter_map(|m| {
+            let (y, mo) = m.split_once('-')?;
+            Some((y.parse().ok()?, mo.parse().ok()?))
+        })
+        .collect();
+    let spark_start = months.first().map(|m| midnight_ms(&format!("{m}-01")));
 
-    let mut daily: BTreeMap<String, i64> = BTreeMap::new();
+    let mut user_messages = 0i64;
+    let mut replies = 0i64;
+    let mut chats_set: HashSet<String> = HashSet::new();
+    let mut groups_set: HashSet<String> = HashSet::new();
+    let mut daily_int: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut char_daily_int: BTreeMap<i32, BTreeMap<String, i64>> = BTreeMap::new();
+    let mut hour_buckets: HashMap<i64, i64> = HashMap::new();
+    let mut replies_by_char: HashMap<String, i64> = HashMap::new();
+    let mut chats_by_char_set: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut spark: HashMap<String, [i64; 12]> = HashMap::new();
+    let mut all_daily_int: BTreeMap<i32, i64> = BTreeMap::new();
+
     {
-        let mut stmt = db
-            .prepare(&format!("{msg_base} SELECT date(sent_ms/1000,'unixepoch') AS day, COUNT(*) FROM msg WHERE {dated_pred} GROUP BY 1"))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![start_ms, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (day, n) = row.map_err(|e| e.to_string())?;
-            daily.insert(day, n);
-        }
-    }
-    let mut char_daily: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
-    {
-        let mut stmt = db
-            .prepare(&format!(
-                "{msg_base} SELECT date(sent_ms/1000,'unixepoch') AS day, \
-                 CASE WHEN kind='group' THEN CASE WHEN is_user=0 THEN speaker ELSE NULL END ELSE owner END AS character, COUNT(*) \
-                 FROM msg WHERE {dated_pred} GROUP BY 1,2"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![start_ms, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (day, id, n) = row.map_err(|e| e.to_string())?;
-            if let Some(id) = id {
-                char_daily.entry(day).or_default().insert(id, n);
+        let sql = format!(
+            "SELECT m.chat_id, m.position, m.is_user, c.character_id, {kind}, {speaker}, {sent_ms} \
+             FROM messages m JOIN chats c ON c.id=m.chat_id \
+             WHERE m.is_system=0 AND (m.is_user=1 OR (m.is_user=0 AND m.position>0))"
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let chat_id: String = row.get(0).map_err(|e| e.to_string())?;
+            let position: i64 = row.get(1).map_err(|e| e.to_string())?;
+            let is_user: i64 = row.get(2).map_err(|e| e.to_string())?;
+            let owner: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let msg_kind: Option<String> = row.get(4).map_err(|e| e.to_string())?;
+            let msg_speaker: Option<String> = row.get(5).map_err(|e| e.to_string())?;
+            let ms: Option<i64> = row.get(6).map_err(|e| e.to_string())?;
+
+            let is_reply = is_user == 0 && position > 0;
+            let is_group = msg_kind.as_deref() == Some("group");
+
+            if let Some(t) = ms {
+                if t <= now {
+                    let day = ts_to_day(t);
+                    *all_daily_int.entry(day).or_insert(0) += 1;
+
+                    if is_reply {
+                        if let (Some(sp), Some(ss)) = (msg_speaker.as_deref(), spark_start) {
+                            if t >= ss {
+                                let (y, mo, _) = RollupCache::civil_ymd(day);
+                                if let Some(idx) = month_ym.iter().position(|&ym| ym == (y, mo)) {
+                                    spark.entry(sp.to_string()).or_insert([0; 12])[idx] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let in_total = match (start_ms, ms) {
+                (None, None) => true,
+                (None, Some(t)) => t <= now,
+                (Some(s), Some(t)) => t >= s && t <= now,
+                (Some(_), None) => false,
+            };
+            if in_total {
+                if is_user == 1 {
+                    user_messages += 1;
+                } else if is_reply {
+                    replies += 1;
+                }
+                if is_group {
+                    groups_set.insert(chat_id.clone());
+                }
+                chats_set.insert(chat_id.clone());
+            }
+
+            if let Some(t) = ms {
+                let in_dated = start_ms.is_none_or(|s| t >= s) && t <= now;
+                if in_dated {
+                    let day = ts_to_day(t);
+                    *daily_int.entry(day).or_insert(0) += 1;
+                    *hour_buckets.entry(t / 3_600_000).or_insert(0) += 1;
+
+                    let character = if is_group {
+                        if is_user == 0 { msg_speaker.as_deref() } else { None }
+                    } else {
+                        owner.as_deref()
+                    };
+                    if let Some(cid) = character {
+                        *char_daily_int.entry(day).or_default().entry(cid.to_string()).or_insert(0) += 1;
+                        chats_by_char_set.entry(cid.to_string()).or_default().insert(chat_id);
+                    }
+                    if is_reply {
+                        if let Some(sp) = msg_speaker {
+                            *replies_by_char.entry(sp).or_insert(0) += 1;
+                        }
+                    }
+                }
             }
         }
     }
+
+    let messages = user_messages + replies;
+    let chats = chats_set.len() as i64;
+    let groups = groups_set.len() as i64;
+
+    let daily: BTreeMap<String, i64> =
+        daily_int.into_iter().map(|(d, n)| (format_day(d), n)).collect();
+    let char_daily: BTreeMap<String, BTreeMap<String, i64>> =
+        char_daily_int.into_iter().map(|(d, m)| (format_day(d), m)).collect();
+    let all_daily: BTreeMap<String, i64> =
+        all_daily_int.into_iter().map(|(d, n)| (format_day(d), n)).collect();
 
     // Local wall-clock histogram from UTC hour buckets.
     let mut hours = [0i64; 24];
     let mut weekdays = [0i64; 7];
     let mut dated_messages = 0i64;
-    {
-        let mut stmt = db
-            .prepare(&format!("{msg_base} SELECT CAST(sent_ms/3600000 AS INTEGER) AS h, COUNT(*) FROM msg WHERE {dated_pred} GROUP BY 1"))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![start_ms, now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (h, n) = row.map_err(|e| e.to_string())?;
-            if let Ok(t) = Timestamp::from_millisecond(h * 3_600_000) {
-                let z = t.to_zoned(tz.clone());
-                hours[z.hour().rem_euclid(24) as usize] += n;
-                weekdays[z.weekday().to_monday_zero_offset() as usize] += n;
-                dated_messages += n;
-            }
+    for (h, n) in hour_buckets {
+        if let Ok(t) = Timestamp::from_millisecond(h * 3_600_000) {
+            let z = t.to_zoned(tz.clone());
+            hours[z.hour().rem_euclid(24) as usize] += n;
+            weekdays[z.weekday().to_monday_zero_offset() as usize] += n;
+            dated_messages += n;
         }
     }
 
-    let mut replies_by_char: HashMap<String, i64> = HashMap::new();
-    {
-        let mut stmt = db
-            .prepare(&format!("{msg_base} SELECT speaker AS id, COUNT(*) FROM msg WHERE {dated_pred} AND is_user=0 AND position>0 AND speaker IS NOT NULL GROUP BY 1"))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![start_ms, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, n) = row.map_err(|e| e.to_string())?;
-            replies_by_char.insert(id, n);
-        }
-    }
-    let mut chats_by_char: HashMap<String, i64> = HashMap::new();
-    {
-        let mut stmt = db
-            .prepare(&format!(
-                "{msg_base} SELECT character, COUNT(DISTINCT chat_id) FROM (\
-                 SELECT CASE WHEN kind='group' THEN CASE WHEN is_user=0 THEN speaker ELSE NULL END ELSE owner END AS character, chat_id \
-                 FROM msg WHERE {dated_pred}) WHERE character IS NOT NULL GROUP BY 1"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![start_ms, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, n) = row.map_err(|e| e.to_string())?;
-            chats_by_char.insert(id, n);
-        }
-    }
-    let months = last_months(&today, 12);
-    let mut spark: HashMap<String, [i64; 12]> = HashMap::new();
-    if let Some(first_month) = months.first() {
-        let spark_start = midnight_ms(&format!("{first_month}-01"));
-        let mut stmt = db
-            .prepare(&format!(
-                "{msg_base} SELECT speaker, strftime('%Y-%m', sent_ms/1000, 'unixepoch') AS mon, COUNT(*) \
-                 FROM msg WHERE is_system=0 AND is_user=0 AND position>0 AND speaker IS NOT NULL \
-                   AND sent_ms IS NOT NULL AND sent_ms >= ?1 AND sent_ms <= ?2 GROUP BY 1,2"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![spark_start, now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, mon, n) = row.map_err(|e| e.to_string())?;
-            if let Some(i) = months.iter().position(|m| *m == mon) {
-                spark.entry(id).or_insert([0; 12])[i] += n;
-            }
-        }
-    }
     let mut cast: Vec<WackCastActivity> = replies_by_char
         .into_iter()
         .filter(|(_, n)| *n > 0)
         .map(|(id, replies)| WackCastActivity {
-            chats: chats_by_char.get(&id).copied().unwrap_or(0),
+            chats: chats_by_char_set.get(&id).map_or(0, |s| s.len() as i64),
             spark: spark.remove(&id).unwrap_or([0; 12]),
             character_id: id,
             replies,
@@ -1041,24 +1057,6 @@ fn build_range(
         .collect();
     models.sort_by(|a, b| b.swipes.cmp(&a.swipes).then_with(|| a.model.cmp(&b.model)));
     let swipes: i64 = models.iter().map(|m| m.swipes).sum();
-
-    // All-time activity for UTC streaks, independent of the selected range.
-    let mut all_daily: BTreeMap<String, i64> = BTreeMap::new();
-    {
-        let mut stmt = db
-            .prepare(&format!(
-                "{msg_base} SELECT date(sent_ms/1000,'unixepoch') AS day, COUNT(*) FROM msg \
-                 WHERE {visible} AND sent_ms IS NOT NULL AND sent_ms <= ?1 GROUP BY 1"
-            ))
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (day, n) = row.map_err(|e| e.to_string())?;
-            all_daily.insert(day, n);
-        }
-    }
     let (current_streak, longest_streak) = streaks(&all_daily, &today);
     let active_days = daily.len() as i64;
     let range_days = match range {

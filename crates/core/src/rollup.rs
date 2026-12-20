@@ -215,7 +215,9 @@ pub(crate) struct RollupCache {
 
     // Lookup tables for boundary-hour event resolution and direct `event` queries.
     source_ref_map: HashMap<i64, u16>,
+    model_ref_fast: Vec<u16>,
     model_ref_map: HashMap<i64, u16>,
+    project_ref_fast: Vec<u16>,
     project_ref_map: HashMap<i64, u16>,
     model_static: Vec<Option<(u16, bool)>>,
     alias_segments: HashMap<u16, Vec<(i64, i64, u16, bool)>>,
@@ -331,11 +333,63 @@ impl RollupCache {
         self.source_ref_map.get(&source_ref).copied()
     }
 
+    /// Map a SQLite `project_ref` to its canonical project index in `self.projects`,
+    /// matching SQL `COALESCE(pj.canonical, u.project, 'unknown')`.
+    #[inline]
+    pub(crate) fn project_id_for_raw_ref(&self, project_ref: i64) -> u16 {
+        let unknown = self.unknown_project.unwrap_or(0);
+        if project_ref == 0 {
+            return unknown;
+        }
+        let raw = if project_ref > 0 && (project_ref as usize) < self.project_ref_fast.len() {
+            self.project_ref_fast[project_ref as usize]
+        } else {
+            self.project_ref_map.get(&project_ref).copied().unwrap_or(0)
+        };
+        if raw == 0 {
+            unknown
+        } else {
+            self.project_canonical_map[raw as usize]
+        }
+    }
+
+    /// Like [`Self::project_id_for_raw_ref`], also folding an empty raw string
+    /// `""` to `"unknown"` (matching `pages::wackcode`).
+    #[inline]
+    pub(crate) fn project_id_for_raw_ref_nonempty(&self, project_ref: i64) -> u16 {
+        let unknown = self.unknown_project.unwrap_or(0);
+        if project_ref == 0 {
+            return unknown;
+        }
+        let raw = if project_ref > 0 && (project_ref as usize) < self.project_ref_fast.len() {
+            self.project_ref_fast[project_ref as usize]
+        } else {
+            self.project_ref_map.get(&project_ref).copied().unwrap_or(0)
+        };
+        if raw != 0 && !self.raw_projects[raw as usize].is_empty() {
+            self.project_canonical_map[raw as usize]
+        } else {
+            unknown
+        }
+    }
+
+    /// Civil `(year, month, day)` for a UTC day number (days since 1970-01-01).
+    pub(crate) fn civil_ymd(day: i32) -> (i32, u32, u32) {
+        civil_from_days(day as i64)
+    }
+
     /// Resolve a raw SQLite `(model_ref, ts)` pair to `(display_model_id, is_hidden)`.
-    /// Used by direct `event` queries (`comparison_timing`, `milestone_achievements`).
+    /// Used by direct `event` queries (`comparison_timing`, `milestone_achievements`, WackCode).
+    #[inline]
     pub(crate) fn resolve_raw_model_ref(&self, model_ref: i64, ts: i64) -> Option<(u16, bool)> {
         let raw = if model_ref == 0 {
             0
+        } else if model_ref > 0 && (model_ref as usize) < self.model_ref_fast.len() {
+            let idx = self.model_ref_fast[model_ref as usize];
+            if idx == 0 {
+                return None;
+            }
+            idx
         } else {
             *self.model_ref_map.get(&model_ref)?
         };
@@ -576,6 +630,7 @@ impl RollupCache {
 
         let mut raw_models = vec![String::new()]; // 0 = NULL
         let mut model_ref_map = HashMap::new();
+        let mut model_ref_fast = Vec::new();
         let mut model_ref_to_raw_name = HashMap::new();
         let mut raw_model_to_sql_ref: Vec<i64> = vec![0];
         {
@@ -589,6 +644,13 @@ impl RollupCache {
                 raw_models.push(text);
                 raw_model_to_sql_ref.push(id);
                 model_ref_map.insert(id, idx);
+                if id > 0 && id <= 8192 {
+                    let u = id as usize;
+                    if model_ref_fast.len() <= u {
+                        model_ref_fast.resize(u + 1, 0);
+                    }
+                    model_ref_fast[u] = idx;
+                }
             }
         }
 
@@ -717,6 +779,7 @@ impl RollupCache {
 
         let mut raw_projects = vec![String::new()]; // 0 = NULL
         let mut project_ref_map = HashMap::new();
+        let mut project_ref_fast = Vec::new();
         {
             let mut stmt = conn.prepare_cached("SELECT id, text FROM dict_folder ORDER BY id")?;
             let mut rows = stmt.query([])?;
@@ -726,6 +789,13 @@ impl RollupCache {
                 let idx = raw_projects.len() as u16;
                 raw_projects.push(text);
                 project_ref_map.insert(id, idx);
+                if id > 0 && id <= 8192 {
+                    let u = id as usize;
+                    if project_ref_fast.len() <= u {
+                        project_ref_fast.resize(u + 1, 0);
+                    }
+                    project_ref_fast[u] = idx;
+                }
             }
         }
 
@@ -769,7 +839,9 @@ impl RollupCache {
             pre_1970: Vec::new(),
             rows: Vec::new(),
             source_ref_map,
+            model_ref_fast,
             model_ref_map,
+            project_ref_fast,
             project_ref_map,
             model_static,
             alias_segments,

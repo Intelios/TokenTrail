@@ -2,15 +2,16 @@
 //! provider, project and chat. One snapshot holds a range's figures and chat
 //! rows; a chat's complete call timeline is loaded separately when it opens.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rusqlite::OptionalExtension;
 
 use crate::aggregate::{self, DbResult, TOKENS};
 use crate::pages::overview::Range;
 use crate::pages::{
-    day_run, fold_quiet, project_names, project_palette, Column, ProjectPaint,
+    fold_quiet, project_names, project_palette, Column, ProjectPaint,
 };
+use crate::rollup::{format_day, ts_to_day, RollupCache};
 use crate::store::Store;
 use crate::wackcode::PURPOSE_KEY_DIRECT;
 
@@ -168,7 +169,9 @@ fn empty_page(range: Range, has_history: bool) -> WackCodePage {
 }
 
 fn source_id(conn: &rusqlite::Connection) -> DbResult<Option<i64>> {
-    conn.query_row("SELECT id FROM dict_source WHERE text = 'wackcode'", [], |r| r.get(0)).optional()
+    conn.prepare_cached("SELECT id FROM dict_source WHERE text = 'wackcode'")?
+        .query_row([], |r| r.get(0))
+        .optional()
 }
 
 fn purpose_rank(name: &str) -> usize {
@@ -179,51 +182,177 @@ fn sort_shares(rows: &mut [WackCodeShare]) {
     rows.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.name.cmp(&b.name)));
 }
 
+/// Dense precomputed lookup tables for `dict_label`, so the per-event WackCode
+/// scan resolves purpose, mode, outcome and provider by array index with zero
+/// string comparisons or allocations.
+struct LabelTables {
+    /// Direct map for small `dict_label.id` (almost always < 256); 0 means none/empty.
+    fast_idx: Vec<u16>,
+    slow_idx: HashMap<i64, u16>,
+    mode_names: Vec<String>,
+    mode_for_label: Vec<u16>,
+    purpose_names: Vec<String>,
+    purpose_when_code: Vec<u16>,
+    purpose_when_other: Vec<u16>,
+    purpose_housekeeping: Vec<bool>,
+    /// 0 = completed, 1 = failed, 2 = cancelled, 3 = other
+    outcome_kind: Vec<u8>,
+    provider_names: Vec<String>,
+    provider_nonempty: Vec<Option<u16>>,
+}
+
+impl LabelTables {
+    fn load(conn: &rusqlite::Connection) -> DbResult<Self> {
+        let mut raw_labels: Vec<(i64, String)> = Vec::new();
+        let mut max_id = 0i64;
+        {
+            let mut stmt = conn.prepare_cached("SELECT id, text FROM dict_label")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let text: String = r.get(1)?;
+                if id > 0 && id <= 4096 {
+                    max_id = max_id.max(id);
+                }
+                raw_labels.push((id, text));
+            }
+        }
+
+        let mut texts = vec![String::new()]; // dense index 0 = empty / NULL
+        let mut fast_idx = vec![0u16; (max_id as usize) + 1];
+        let mut slow_idx = HashMap::new();
+        for (id, text) in raw_labels {
+            let dense = texts.len() as u16;
+            texts.push(text);
+            if id > 0 && (id as usize) < fast_idx.len() {
+                fast_idx[id as usize] = dense;
+            } else if id != 0 {
+                slow_idx.insert(id, dense);
+            }
+        }
+
+        let intern = |name: &str, list: &mut Vec<String>, map: &mut HashMap<String, u16>| -> u16 {
+            if let Some(&id) = map.get(name) {
+                id
+            } else {
+                let id = list.len() as u16;
+                list.push(name.to_string());
+                map.insert(name.to_string(), id);
+                id
+            }
+        };
+
+        let mut mode_names = Vec::new();
+        let mut mode_map = HashMap::new();
+        let code_mode = intern("code", &mut mode_names, &mut mode_map);
+        let _chat_mode = intern("chat", &mut mode_names, &mut mode_map);
+
+        let mut purpose_names = Vec::new();
+        let mut purpose_map = HashMap::new();
+        let code_purpose = intern("code", &mut purpose_names, &mut purpose_map);
+        let chat_purpose = intern("chat", &mut purpose_names, &mut purpose_map);
+
+        let mut provider_names = Vec::new();
+        let mut provider_map = HashMap::new();
+        let _unknown_prov = intern("unknown", &mut provider_names, &mut provider_map);
+
+        let n = texts.len();
+        let mut mode_for_label = Vec::with_capacity(n);
+        let mut purpose_when_code = Vec::with_capacity(n);
+        let mut purpose_when_other = Vec::with_capacity(n);
+        let mut outcome_kind = Vec::with_capacity(n);
+        let mut provider_nonempty = Vec::with_capacity(n);
+
+        for text in &texts {
+            let t = text.as_str();
+            let mid = if t.is_empty() {
+                code_mode
+            } else {
+                intern(t, &mut mode_names, &mut mode_map)
+            };
+            mode_for_label.push(mid);
+
+            let (pc, po) = if t.is_empty() || t == "chat" {
+                (code_purpose, chat_purpose)
+            } else {
+                let pid = intern(t, &mut purpose_names, &mut purpose_map);
+                (pid, pid)
+            };
+            purpose_when_code.push(pc);
+            purpose_when_other.push(po);
+
+            let ok = match t {
+                "" | "completed" => 0,
+                "failed" => 1,
+                "cancelled" => 2,
+                _ => 3,
+            };
+            outcome_kind.push(ok);
+
+            let pv = if t.is_empty() {
+                None
+            } else {
+                Some(intern(t, &mut provider_names, &mut provider_map))
+            };
+            provider_nonempty.push(pv);
+        }
+
+        let purpose_housekeeping = purpose_names
+            .iter()
+            .map(|p| HOUSEKEEPING.contains(&p.as_str()))
+            .collect();
+
+        Ok(Self {
+            fast_idx,
+            slow_idx,
+            mode_names,
+            mode_for_label,
+            purpose_names,
+            purpose_when_code,
+            purpose_when_other,
+            purpose_housekeeping,
+            outcome_kind,
+            provider_names,
+            provider_nonempty,
+        })
+    }
+
+    #[inline]
+    fn idx(&self, label_ref: i64) -> usize {
+        if label_ref <= 0 {
+            return 0;
+        }
+        let u = label_ref as usize;
+        if u < self.fast_idx.len() {
+            self.fast_idx[u] as usize
+        } else {
+            self.slow_idx.get(&label_ref).copied().unwrap_or(0) as usize
+        }
+    }
+}
+
 pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
+    let cache = RollupCache::get(store)?;
     let cut = aggregate::cutoff(range.days());
     let conn = store.read_conn();
     let Some(source) = source_id(&conn)? else {
         return Ok(empty_page(range, false));
     };
 
-    let labels: HashMap<i64, String> = {
-        let mut stmt = conn.prepare("SELECT id, text FROM dict_label")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let folders: HashMap<i64, String> = {
-        let mut stmt = conn.prepare("SELECT id, text FROM dict_folder")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let sessions: HashMap<i64, String> = {
-        let mut stmt = conn.prepare("SELECT id, text FROM dict_session")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let project_aliases: HashMap<String, String> = {
-        let mut stmt = conn.prepare("SELECT alias, canonical FROM project_alias")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    let label_of = |id: i64| labels.get(&id).map(String::as_str).unwrap_or("");
-    let project_of = |id: i64| -> String {
-        let raw = folders.get(&id).map(String::as_str).unwrap_or("");
-        if raw.is_empty() {
-            "unknown".into()
-        } else {
-            project_aliases.get(raw).cloned().unwrap_or_else(|| raw.to_string())
-        }
-    };
+    let labels = LabelTables::load(&conn)?;
+    let empty_session_ref: Option<i64> = conn
+        .prepare_cached("SELECT id FROM dict_session WHERE text = ''")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
 
     struct ChatAcc {
         session_ref: i64,
-        project: String,
-        mode: String,
+        project: u16,
+        mode: u16,
         has_chat: bool,
-        models: HashMap<String, i64>,
+        models: Vec<(u16, i64)>,
         calls: i64,
-        subagents: HashSet<i64>,
+        subagents: Vec<i64>,
         tokens: i64,
         cost_usd: Option<f64>,
         completed: i64,
@@ -231,8 +360,10 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
         cancelled: i64,
         first_ts: i64,
         last_ts: i64,
+        last_event_id: Vec<u8>,
     }
 
+    let n_purposes = labels.purpose_names.len();
     let mut total_tokens = 0i64;
     let mut cost_usd: Option<f64> = None;
     let mut calls = 0i64;
@@ -241,198 +372,265 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
     let mut cancelled = 0i64;
     let mut subagent_tokens = 0i64;
     let mut subagent_calls = 0i64;
-    let mut purpose_totals: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut daily: HashMap<String, HashMap<String, (i64, i64)>> = HashMap::new();
-    let mut model_totals: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut mode_totals: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut provider_totals: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut project_totals: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut chats: HashMap<i64, ChatAcc> = HashMap::new();
+    let mut purpose_totals = vec![(0i64, 0i64); n_purposes];
+    // Rows stream in `ORDER BY u.ts` (monotonically non-decreasing `day`), so
+    // accumulate the current day in a tiny dense Vec and flush only on day change.
+    let mut daily: HashMap<i32, Vec<(i64, i64)>> = HashMap::new();
+    let mut cur_day = i32::MIN;
+    let mut cur_day_purposes = vec![(0i64, 0i64); n_purposes];
+    let mut min_day: Option<i32> = None;
+    let mut model_totals = vec![(0i64, 0i64); cache.models.len()];
+    let mut mode_totals = vec![(0i64, 0i64); labels.mode_names.len()];
+    let mut provider_totals = vec![(0i64, 0i64); labels.provider_names.len()];
+    let mut project_totals = vec![(0i64, 0i64); cache.projects.len()];
+    let mut chat_vec: Vec<ChatAcc> = Vec::new();
+    let mut chat_map: HashMap<i64, usize> = HashMap::new();
+    let mut last_sess_ref = 0i64;
+    let mut last_chat_idx = 0usize;
 
     {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT u.ts, date(u.ts/1000,'unixepoch'), u.session_ref, u.project_ref,
-                    COALESCE(a.canonical,jm.text,'unknown'), u.provider_ref, u.provider_name_ref,
-                    u.purpose_ref, u.mode_ref, u.outcome_ref, u.subagent_ref,
-                    {T}, u.cost_usd
-             FROM {E} {A}
-             WHERE u.source_ref = ?1 AND u.ts >= ?2 AND {H}
-             ORDER BY u.ts, u.source_event_id",
-            T = TOKENS,
-            E = EVENT,
-            A = MODEL_ALIAS,
-            H = HIDDEN
+        // Walks `idx_event_source_ts` `(source_ref, ts)` directly in `ts` order
+        // with zero joins, zero temp B-tree sort and zero per-row `date()` calls.
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT u.ts, u.session_ref, u.project_ref, u.model_ref, u.provider_ref,
+                    u.provider_name_ref, u.purpose_ref, u.mode_ref, u.outcome_ref,
+                    u.subagent_ref, {TOKENS}, u.cost_usd, u.source_event_id
+             FROM event u
+             WHERE u.source_ref = ?1 AND u.ts >= ?2
+             ORDER BY u.ts"
         ))?;
         let mut rows = stmt.query(rusqlite::params![source, cut])?;
         while let Some(row) = rows.next()? {
             let ts: i64 = row.get(0)?;
-            let date: String = row.get(1)?;
-            let session_ref: i64 = row.get(2)?;
-            let project_ref: i64 = row.get(3)?;
-            let model: String = row.get(4)?;
-            let provider_ref: i64 = row.get(5)?;
-            let provider_name_ref: i64 = row.get(6)?;
-            let purpose_ref: i64 = row.get(7)?;
-            let mode_ref: i64 = row.get(8)?;
-            let outcome_ref: i64 = row.get(9)?;
-            let subagent_ref: i64 = row.get(10)?;
-            let tokens: i64 = row.get(11)?;
-            let cost: Option<f64> = row.get(12)?;
+            let model_ref: i64 = row.get(3)?;
+            let Some((model_id, hidden)) = cache.resolve_raw_model_ref(model_ref, ts) else {
+                continue;
+            };
+            if hidden {
+                continue;
+            }
+            let session_ref: i64 = row.get(1)?;
+            let project_ref: i64 = row.get(2)?;
+            let provider_ref: i64 = row.get(4)?;
+            let provider_name_ref: i64 = row.get(5)?;
+            let purpose_ref: i64 = row.get(6)?;
+            let mode_ref: i64 = row.get(7)?;
+            let outcome_ref: i64 = row.get(8)?;
+            let subagent_ref: i64 = row.get(9)?;
+            let tokens: i64 = row.get(10)?;
+            let cost: Option<f64> = row.get(11)?;
 
-            let raw_purpose = match label_of(purpose_ref) {
-                "" => "chat",
-                x => x,
+            let mode_id = labels.mode_for_label[labels.idx(mode_ref)];
+            let pur_l = labels.idx(purpose_ref);
+            let purpose_id = if mode_id == 0 {
+                labels.purpose_when_code[pur_l]
+            } else {
+                labels.purpose_when_other[pur_l]
             };
-            let mode = match label_of(mode_ref) {
-                "" => "code",
-                x => x,
-            };
-            let purpose = if raw_purpose == "chat" && mode == "code" { "code" } else { raw_purpose };
-            let outcome = match label_of(outcome_ref) {
-                "" => "completed",
-                x => x,
-            };
-            let provider = {
-                let name = label_of(provider_name_ref);
-                if !name.is_empty() {
-                    name
-                } else {
-                    let raw = label_of(provider_ref);
-                    if raw.is_empty() { "unknown" } else { raw }
-                }
-            };
-            let project = project_of(project_ref);
+            let outcome = labels.outcome_kind[labels.idx(outcome_ref)];
+            let provider_id = labels.provider_nonempty[labels.idx(provider_name_ref)]
+                .or(labels.provider_nonempty[labels.idx(provider_ref)])
+                .unwrap_or(0);
+            let project_id = cache.project_id_for_raw_ref_nonempty(project_ref);
+            let day = ts_to_day(ts);
 
             total_tokens += tokens;
             calls += 1;
             if let Some(c) = cost {
                 cost_usd = Some(cost_usd.unwrap_or(0.0) + c);
             }
-            let is_subagent = subagent_ref != 0
-                && sessions.get(&subagent_ref).is_some_and(|s| !s.is_empty());
+            let is_subagent = subagent_ref != 0 && Some(subagent_ref) != empty_session_ref;
             if is_subagent {
                 subagent_calls += 1;
                 subagent_tokens += tokens;
             }
             match outcome {
-                "failed" => failed += 1,
-                "cancelled" => cancelled += 1,
-                "completed" => completed += 1,
+                0 => completed += 1,
+                1 => failed += 1,
+                2 => cancelled += 1,
                 _ => {}
             }
 
-            let pt = purpose_totals.entry(purpose.to_string()).or_default();
+            let pt = &mut purpose_totals[purpose_id as usize];
             pt.0 += 1;
             pt.1 += tokens;
-            let cell = daily.entry(date).or_default().entry(purpose.to_string()).or_default();
-            cell.0 += 1;
-            cell.1 += tokens;
-            let mt = model_totals.entry(model.clone()).or_default();
+
+            if day != cur_day {
+                if cur_day != i32::MIN {
+                    let prev = std::mem::replace(&mut cur_day_purposes, vec![(0, 0); n_purposes]);
+                    daily
+                        .entry(cur_day)
+                        .and_modify(|e| {
+                            for (a, b) in e.iter_mut().zip(&prev) {
+                                a.0 += b.0;
+                                a.1 += b.1;
+                            }
+                        })
+                        .or_insert(prev);
+                }
+                cur_day = day;
+                min_day = Some(min_day.map_or(day, |m| m.min(day)));
+            }
+            let dp = &mut cur_day_purposes[purpose_id as usize];
+            dp.0 += 1;
+            dp.1 += tokens;
+
+            let mt = &mut model_totals[model_id as usize];
             mt.0 += 1;
             mt.1 += tokens;
-            let md = mode_totals.entry(mode.to_string()).or_default();
+            let md = &mut mode_totals[mode_id as usize];
             md.0 += 1;
             md.1 += tokens;
-            let pv = provider_totals.entry(provider.to_string()).or_default();
+            let pv = &mut provider_totals[provider_id as usize];
             pv.0 += 1;
             pv.1 += tokens;
-            let pj = project_totals.entry(project.clone()).or_default();
+            let pj = &mut project_totals[project_id as usize];
             pj.0 += 1;
             pj.1 += tokens;
 
             if session_ref != 0 {
-                let chat = chats.entry(session_ref).or_insert_with(|| ChatAcc {
-                    session_ref,
-                    project: project.clone(),
-                    mode: mode.to_string(),
-                    has_chat: false,
-                    models: HashMap::new(),
-                    calls: 0,
-                    subagents: HashSet::new(),
-                    tokens: 0,
-                    cost_usd: None,
-                    completed: 0,
-                    failed: 0,
-                    cancelled: 0,
-                    first_ts: ts,
-                    last_ts: ts,
-                });
-                chat.project = project;
-                chat.mode = mode.to_string();
-                chat.has_chat |= mode == "chat";
+                let cidx = if session_ref == last_sess_ref {
+                    last_chat_idx
+                } else {
+                    let idx = *chat_map.entry(session_ref).or_insert_with(|| {
+                        let i = chat_vec.len();
+                        chat_vec.push(ChatAcc {
+                            session_ref,
+                            project: project_id,
+                            mode: mode_id,
+                            has_chat: false,
+                            models: Vec::new(),
+                            calls: 0,
+                            subagents: Vec::new(),
+                            tokens: 0,
+                            cost_usd: None,
+                            completed: 0,
+                            failed: 0,
+                            cancelled: 0,
+                            first_ts: ts,
+                            last_ts: ts,
+                            last_event_id: Vec::new(),
+                        });
+                        i
+                    });
+                    last_sess_ref = session_ref;
+                    last_chat_idx = idx;
+                    idx
+                };
+                let chat = &mut chat_vec[cidx];
+                let eid = row.get_ref(12)?.as_bytes().unwrap_or(&[]);
+                if ts > chat.last_ts || (ts == chat.last_ts && eid >= chat.last_event_id.as_slice()) {
+                    chat.last_ts = ts;
+                    chat.project = project_id;
+                    chat.mode = mode_id;
+                    chat.last_event_id.clear();
+                    chat.last_event_id.extend_from_slice(eid);
+                }
+                chat.has_chat |= mode_id == 1;
                 chat.calls += 1;
-                if is_subagent {
-                    chat.subagents.insert(subagent_ref);
+                if is_subagent && !chat.subagents.contains(&subagent_ref) {
+                    chat.subagents.push(subagent_ref);
                 }
                 chat.tokens += tokens;
                 if let Some(c) = cost {
                     chat.cost_usd = Some(chat.cost_usd.unwrap_or(0.0) + c);
                 }
                 match outcome {
-                    "failed" => chat.failed += 1,
-                    "cancelled" => chat.cancelled += 1,
-                    "completed" => chat.completed += 1,
+                    0 => chat.completed += 1,
+                    1 => chat.failed += 1,
+                    2 => chat.cancelled += 1,
                     _ => {}
                 }
-                chat.last_ts = ts;
-                if !HOUSEKEEPING.contains(&purpose) {
-                    *chat.models.entry(model).or_insert(0) += tokens;
+                if !labels.purpose_housekeeping[purpose_id as usize] {
+                    if let Some(m) = chat.models.iter_mut().find(|(m, _)| *m == model_id) {
+                        m.1 += tokens;
+                    } else {
+                        chat.models.push((model_id, tokens));
+                    }
                 }
             }
         }
     }
+    if cur_day != i32::MIN {
+        daily
+            .entry(cur_day)
+            .and_modify(|e| {
+                for (a, b) in e.iter_mut().zip(&cur_day_purposes) {
+                    a.0 += b.0;
+                    a.1 += b.1;
+                }
+            })
+            .or_insert(cur_day_purposes);
+    }
+    drop(conn);
 
     if calls == 0 {
-        let has_history = conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM {E} WHERE u.source_ref = ?1 AND {H})",
-                E = EVENT,
-                H = HIDDEN
-            ),
-            [source],
-            |r| r.get::<_, i64>(0),
-        )? > 0;
+        let mut has_history = false;
+        let wc_src = cache.resolve_source_ref(source);
+        if let Some(src_idx) = wc_src {
+            cache.window(store, None)?.for_each_visible(|r| {
+                if r.source == src_idx {
+                    has_history = true;
+                }
+            });
+        }
         return Ok(empty_page(range, has_history));
     }
 
-    let mut purposes: Vec<WackCodeShare> = purpose_totals
+    let mut active_purposes: Vec<(u16, WackCodeShare)> = purpose_totals
         .into_iter()
-        .map(|(name, (n, tokens))| WackCodeShare { name, tokens, calls: n })
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(i, (n, tokens))| {
+            (i as u16, WackCodeShare { name: labels.purpose_names[i].clone(), tokens, calls: n })
+        })
         .collect();
-    purposes.sort_by(|a, b| {
+    active_purposes.sort_by(|(_, a), (_, b)| {
         purpose_rank(&a.name)
             .cmp(&purpose_rank(&b.name))
             .then_with(|| b.tokens.cmp(&a.tokens))
             .then_with(|| a.name.cmp(&b.name))
     });
+    let purpose_ids: Vec<u16> = active_purposes.iter().map(|(id, _)| *id).collect();
+    let purposes: Vec<WackCodeShare> = active_purposes.into_iter().map(|(_, s)| s).collect();
 
-    let first_active = daily.keys().min().cloned();
-    let days = day_run(range, first_active.as_deref())
-        .into_iter()
-        .map(|date| {
-            let cells = daily.get(&date);
-            let mut tokens = 0;
-            let mut day_calls = 0;
-            let by_purpose = purposes
-                .iter()
-                .map(|p| {
-                    let (n, t) = cells.and_then(|d| d.get(&p.name)).copied().unwrap_or((0, 0));
-                    tokens += t;
-                    day_calls += n;
-                    t
-                })
-                .collect();
-            WackCodeDay { date, tokens, calls: day_calls, by_purpose }
-        })
-        .collect();
+    let today_day = aggregate::now_ms().div_euclid(86_400_000) as i32;
+    let first_day = match range {
+        Range::All => min_day.unwrap_or(today_day),
+        _ => cut.div_euclid(86_400_000) as i32,
+    };
+    let last_day = first_day.max(today_day);
+    let mut days = Vec::with_capacity((last_day - first_day + 1) as usize);
+    for day in first_day..=last_day {
+        let row_vec = daily.get(&day);
+        let mut tokens = 0;
+        let mut day_calls = 0;
+        let by_purpose = purpose_ids
+            .iter()
+            .map(|&pid| {
+                let (n, t) = row_vec.map_or((0, 0), |v| v[pid as usize]);
+                tokens += t;
+                day_calls += n;
+                t
+            })
+            .collect();
+        days.push(WackCodeDay { date: format_day(day), tokens, calls: day_calls, by_purpose });
+    }
     let active_days = daily.len() as i64;
 
-    let shares = |map: HashMap<String, (i64, i64)>| -> Vec<WackCodeShare> {
-        map.into_iter().map(|(name, (calls, tokens))| WackCodeShare { name, tokens, calls }).collect()
-    };
-    let mut models = shares(model_totals);
+    let mut models: Vec<WackCodeShare> = model_totals
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(i, (n, tokens))| WackCodeShare { name: cache.models[i].clone(), tokens, calls: n })
+        .collect();
     sort_shares(&mut models);
-    let mut modes = shares(mode_totals);
+    let mut modes: Vec<WackCodeShare> = mode_totals
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(i, (n, tokens))| WackCodeShare { name: labels.mode_names[i].clone(), tokens, calls: n })
+        .collect();
     modes.sort_by(|a, b| {
         let rank = |m: &str| match m {
             "code" => 0,
@@ -441,14 +639,23 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
         };
         rank(&a.name).cmp(&rank(&b.name)).then_with(|| b.tokens.cmp(&a.tokens)).then_with(|| a.name.cmp(&b.name))
     });
-    let mut providers = shares(provider_totals);
+    let mut providers: Vec<WackCodeShare> = provider_totals
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(i, (n, tokens))| WackCodeShare { name: labels.provider_names[i].clone(), tokens, calls: n })
+        .collect();
     sort_shares(&mut providers);
-    let mut raw_projects: Vec<(String, i64, i64)> =
-        project_totals.into_iter().map(|(name, (calls, tokens))| (name, calls, tokens)).collect();
+    let mut raw_projects: Vec<(String, i64, i64)> = project_totals
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (n, _))| *n > 0)
+        .map(|(i, (n, tokens))| (cache.projects[i].clone(), n, tokens))
+        .collect();
     raw_projects.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    let chat_count = chats.len() as i64;
-    drop(conn);
+    let chat_count = chat_vec.len() as i64;
+    let sessions = cache.sessions(store)?;
 
     // The range-wide ranking and palette keep WackCode's project names and
     // dots identical to the Projects page for the same range.
@@ -456,8 +663,8 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
         .into_iter()
         .map(|(p, _)| p)
         .collect();
-    let labels = project_names(&ranked_projects);
-    let label_of: HashMap<String, String> = ranked_projects.iter().cloned().zip(labels).collect();
+    let proj_labels = project_names(&ranked_projects);
+    let label_of: HashMap<String, String> = ranked_projects.iter().cloned().zip(proj_labels).collect();
     let (palette, project_pins) = project_palette(store, &ranked_projects)?;
     let paint_of = |project: &str| palette.get(project).cloned().unwrap_or_default();
 
@@ -470,20 +677,20 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
         })
         .collect();
 
-    let mut chat_rows: Vec<WackCodeChat> = chats
-        .into_values()
-        .map(|c| {
-            let mut models: Vec<(String, i64)> = c.models.into_iter().collect();
-            models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let session_id = sessions.get(&c.session_ref).cloned().unwrap_or_default();
-            let project_label = label_of.get(&c.project).cloned().unwrap_or_else(|| c.project.clone());
-            let project_paint = paint_of(&c.project);
+    let mut chat_rows: Vec<WackCodeChat> = chat_vec
+        .into_iter()
+        .map(|mut c| {
+            c.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cache.models[a.0 as usize].cmp(&cache.models[b.0 as usize])));
+            let session_id = sessions.get(&(c.session_ref as u32)).cloned().unwrap_or_default();
+            let project = cache.projects[c.project as usize].clone();
+            let project_label = label_of.get(&project).cloned().unwrap_or_else(|| project.clone());
+            let project_paint = paint_of(&project);
             WackCodeChat {
                 session_id,
-                project: c.project,
+                project,
                 project_label,
                 project_paint,
-                models: models.into_iter().map(|(m, _)| m).collect(),
+                models: c.models.into_iter().map(|(m, _)| cache.models[m as usize].clone()).collect(),
                 calls: c.calls,
                 subagents: c.subagents.len() as i64,
                 tokens: c.tokens,
@@ -493,7 +700,7 @@ pub fn wackcode_page(store: &Store, range: Range) -> DbResult<WackCodePage> {
                 cancelled: c.cancelled,
                 first_ts: c.first_ts,
                 last_ts: c.last_ts,
-                mode: if c.has_chat { "chat".to_string() } else { c.mode },
+                mode: if c.has_chat { "chat".to_string() } else { labels.mode_names[c.mode as usize].clone() },
             }
         })
         .collect();
@@ -531,12 +738,13 @@ pub fn wackcode_calls(store: &Store, session_id: &str) -> DbResult<Vec<WackCodeC
         return Ok(Vec::new());
     };
     let Some(session) = conn
-        .query_row("SELECT id FROM dict_session WHERE text = ?1", [session_id], |r| r.get::<_, i64>(0))
+        .prepare_cached("SELECT id FROM dict_session WHERE text = ?1")?
+        .query_row([session_id], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(Vec::new());
     };
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT u.ts, {K}, NULLIF(dsub.text,''),
                 COALESCE(a.canonical,jm.text,'unknown'),
                 COALESCE(dout.text,'completed'),
