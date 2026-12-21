@@ -260,6 +260,15 @@ const SCENES: &[Scene] = &[
         s.page = Page::Families;
         s.families.page = Some(Arc::new(fixture::families(Range::All)));
     }),
+    ("families-hover", |s| {
+        synced(s);
+        s.page = Page::Families;
+        let page = fixture::families(Range::All);
+        if let Some(top) = page.rows.iter().filter(|r| !r.is_other).max_by_key(|r| r.tokens) {
+            s.families.share_hover = Some(top.family.clone());
+        }
+        s.families.page = Some(Arc::new(page));
+    }),
     ("families-open", |s| {
         synced(s);
         s.page = Page::Families;
@@ -2121,6 +2130,40 @@ mod tests {
         let bar = rect_of(&rt, "families/share/bar");
         let (sum, _) = family_share_widths(&rt);
         assert!((sum - bar[2]).abs() < 1.0, "no growth under Reduce Motion: {sum} vs {}", bar[2]);
+    }
+
+    #[test]
+    fn a_family_share_segment_shows_a_frosted_tooltip_above_the_bar() {
+        let mut rt = families_runtime(false);
+        let page = fixture::families(Range::All);
+        let claude = page.rows.iter().find(|r| r.family == "Claude").unwrap();
+        let says = |rt: &Runtime<State>, what: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(what)))
+        };
+        let inside_bar = |tip: [f32; 4], bar: [f32; 4]| {
+            assert!(tip[1] + tip[3] <= bar[1] - 8.0, "sits above the bar: tip {tip:?}, bar {bar:?}");
+            assert!(tip[0] >= bar[0] - 1.0 && tip[0] + tip[2] <= bar[0] + bar[2] + 1.0, "stays inside the bar: tip {tip:?}, bar {bar:?}");
+        };
+
+        hover(&mut rt, "families/share/seg/Claude");
+        assert_eq!(rt.state.families.share_hover.as_deref(), Some("Claude"));
+        assert!(rt.find("families/share/tip").is_some(), "the tooltip opens");
+        inside_bar(rect_of(&rt, "families/share/tip"), rect_of(&rt, "families/share/bar"));
+        assert!(says(&rt, "Claude"));
+        assert!(says(&rt, &crate::format::tokens_exact(claude.tokens)));
+        assert!(says(&rt, &format!("{} models", claude.models.len())));
+
+        hover(&mut rt, "families/share/seg/more");
+        assert_eq!(rt.state.families.share_hover.as_deref(), Some("5 more"));
+        inside_bar(rect_of(&rt, "families/share/tip"), rect_of(&rt, "families/share/bar"));
+        assert!(says(&rt, "5 more families"));
+
+        rt.pointer_move(620.0, 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.families.share_hover, None);
+        assert!(rt.find("families/share/tip").is_none());
     }
 
     #[test]

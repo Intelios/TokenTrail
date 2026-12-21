@@ -14,6 +14,7 @@ use crate::shell::{figure, nav_word, page_caption, page_head, page_title, rise, 
 use crate::state::{MODEL_RANGES, Measure as UiMeasure, State};
 use crate::theme::{self, GUTTER};
 use crate::aurora::Palette;
+use crate::widgets::columns;
 use crate::widgets::family_chart;
 use crate::widgets::marks;
 
@@ -30,14 +31,6 @@ fn ui_measure(m: UiMeasure) -> Measure {
         UiMeasure::Tokens => Measure::Tokens,
         UiMeasure::Cost => Measure::Cost,
         UiMeasure::Calls => Measure::Calls,
-    }
-}
-
-fn exact(v: f64, m: Measure) -> String {
-    match m {
-        Measure::Tokens => format!("{} tokens", format::tokens_exact(v as i64)),
-        Measure::Cost => format!("{} est.", format::cost_exact(v)),
-        Measure::Calls => format!("{} calls", format::grouped(v as i64)),
     }
 }
 
@@ -371,6 +364,10 @@ fn segments<'a>(rows: &[&'a FamilyRow], m: Measure) -> Vec<Segment<'a>> {
     out
 }
 
+const SHARE_BAR_H: f32 = 46.0;
+const SHARE_TIP_W: f32 = 224.0;
+const SHARE_TIP_GAP: f32 = 12.0;
+
 fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
     let segs = segments(rows, m);
     let word = match m {
@@ -390,20 +387,6 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
     let shown_total: f64 = shown.iter().sum();
     let arrival = s.arrival_progress();
     let displayed = |i: usize| if shown_total > 0.0 { shown[i] / shown_total * arrival } else { 0.0 };
-    let hovered = s.families.share_hover.as_deref().and_then(|name| {
-        segs.iter().find(|x| x.name == name).map(|seg| {
-            let names = if seg.rows.len() == 1 {
-                seg.name.clone()
-            } else {
-                seg.rows
-                    .iter()
-                    .map(|r| r.family.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            };
-            format!("{} — {}", names, exact(seg.value, m))
-        })
-    });
     let heading = row()
         .items_center()
         .gap(14.0)
@@ -432,20 +415,13 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
             .font(theme::LABEL)
             .color(theme::mute()),
         );
-    let heading = if let Some(h) = hovered {
-        heading.child(text(h).font(theme::LABEL).color(theme::text()))
-    } else {
-        heading
-    };
-
     let bar = row()
         .key("families/share/bar")
         .w_full()
-        .h(46.0)
+        .h(SHARE_BAR_H)
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(Color::WHITE.alpha(0.04))
-        .mt(20.0)
         .children(segs.iter().enumerate().map(|(i, seg)| {
             let first = seg.rows[0];
             let color = theme::family_color(&first.family, first.color_rank);
@@ -467,7 +443,7 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
             let key = if seg.more { "more".to_string() } else { seg.name.clone() };
             let fill = if seg.more { fill } else { opens(fill, &seg.name) };
             fill.key(format!("families/share/seg/{key}"))
-                .h(46.0)
+                .h(SHARE_BAR_H)
                 .w_frac(displayed(i) as f32)
                 .min_w(0.0)
                 .clip_x()
@@ -561,13 +537,87 @@ fn shares(s: &State, rows: &[&FamilyRow], total: f64, m: Measure) -> El {
                 )
         }));
 
+    let mut stage = col()
+        .key("families/share/stage")
+        .w_full()
+        .mt(20.0)
+        .child(bar);
+    if let Some(i) = s.families.share_hover.as_deref().and_then(|name| segs.iter().position(|x| x.name == name)) {
+        let seg = &segs[i];
+        let first = seg.rows[0];
+        let models: usize = seg.rows.iter().map(|r| r.models.len()).sum();
+        let tokens: i64 = seg.rows.iter().map(|r| r.tokens).sum();
+        let calls: i64 = seg.rows.iter().map(|r| r.calls).sum();
+        let cost = seg.rows.iter().fold(None, |acc, r| match (acc, r.cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (None, Some(b)) => Some(b),
+            (a, None) => a,
+        });
+        let name = if seg.more {
+            format!("{} more {}", seg.rows.len(), if seg.rows.len() == 1 { "family" } else { "families" })
+        } else {
+            seg.name.clone()
+        };
+        let name_color = if seg.more { theme::text() } else { theme::family_text(&first.family, first.color_rank) };
+        let share_word = match m {
+            Measure::Tokens => "tokens",
+            Measure::Cost => "est. cost",
+            Measure::Calls => "calls",
+        };
+        let stat = |label: &str, value: String| {
+            row()
+                .justify_between()
+                .gap(24.0)
+                .child(text(label.to_string()).font(theme::LABEL).color(theme::figure()))
+                .child(text(value).font(theme::MONO_SM).color(theme::text()))
+        };
+        let tip = columns::tip("families/share", SHARE_TIP_W)
+            .inert()
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(text(name).font(theme::LABEL).color(name_color))
+                    .child(
+                        text(format!("· {} model{}", models, if models == 1 { "" } else { "s" }))
+                            .font(theme::LABEL)
+                            .color(theme::dim()),
+                    ),
+            )
+            .child(
+                row()
+                    .items_end()
+                    .gap(8.0)
+                    .mt(5.0)
+                    .mb(8.0)
+                    .child(text(display_pct(seg.value, total)).font(theme::SMALL_STAT).color(theme::bright()))
+                    .child(text(format!("of {share_word}")).font(theme::CAPTION).color(theme::dim()).mb(2.0)),
+            )
+            .child(
+                col()
+                    .gap(5.0)
+                    .child(stat("tokens", format::tokens_exact(tokens)))
+                    .child(stat("est. cost", format::cost(cost)))
+                    .child(stat("calls", format::grouped(calls))),
+            );
+        let start = segs[..i].iter().map(|x| x.value).sum::<f64>() / total.max(1.0);
+        let mid = (start + seg.value / total.max(1.0) / 2.0) as f32;
+        let tip = if mid > 0.60 {
+            tip.pin(None, None, None, Some(SHARE_BAR_H + SHARE_TIP_GAP))
+                .right_frac((1.0 - mid - 0.06).max(0.0))
+        } else {
+            tip.pin(None, None, None, Some(SHARE_BAR_H + SHARE_TIP_GAP))
+                .left_frac((mid - 0.06).max(0.0))
+        };
+        stage = stage.child(tip);
+    }
+
     col()
         .key("families/share")
         .w_full()
         .px(GUTTER)
         .pt(42.0)
         .child(heading)
-        .child(bar)
+        .child(stage)
         .child(labels)
 }
 
