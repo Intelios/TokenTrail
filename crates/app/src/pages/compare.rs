@@ -18,7 +18,7 @@ use crate::shell::{self, figure, nav_word, page_caption, page_head, page_title, 
 use crate::state::{CompareLens, CompareSide, MODEL_RANGES, Page, RaceMode, State};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;
-use crate::widgets::{compare_chart, marks};
+use crate::widgets::{compare_chart, marks, milestone_chart};
 
 fn tokens(v: f64) -> String {
     format::tokens(v.round().max(0.0) as i64)
@@ -203,6 +203,7 @@ fn swap_button(enabled: bool) -> El {
                 if s.compare.first.is_some() && s.compare.second.is_some() {
                     std::mem::swap(&mut s.compare.first, &mut s.compare.second);
                     s.compare.hover = None;
+                    s.compare.milestone_hover = None;
                 }
             })
     } else {
@@ -535,14 +536,178 @@ fn preview_panel(page: &ComparePage, tints: &marks::Tints, model: &str, height: 
 fn board(s: &State, page: &ComparePage, m: &Matchup, tints: &marks::Tints, chart_h: f32) -> El {
     let colors = [tints.color(&m.first.model), tints.color(&m.second.model)];
     let texts = [tints.text(&m.first.model), tints.text(&m.second.model)];
-    let mut body = col().key("compare/board").w_full();
+    let mut body = col().key("compare/board").w_full().pb(56.0);
     body = body.child(rise(mileage(s, m, colors, texts), 1));
     let race = col().grow(1.0).min_w(420.0).child(race_panel(s, m, colors, texts, chart_h));
     body = body.child(rise(
         row().w_full().px(GUTTER).pt(12.0).gap(44.0).items_start().flex_wrap().child(race).child(detail_panel(s, page, m, colors, texts, chart_h)),
         2,
     ));
+    body = body.child(rise(milestones(s, m, colors), 3));
     body
+}
+
+fn hit_days(g: &tt_core::pages::compare::ModelGrowth, tier: &str) -> Option<i64> {
+    g.hits.iter().find(|h| h.tier == tier).map(|h| h.days)
+}
+
+fn counted_days(s: &State, key: &str, days: Option<i64>) -> String {
+    match days {
+        None => "not yet".into(),
+        Some(0) => "same day".into(),
+        Some(d) => format!("{}d", s.counted(key, d as f64).round().max(0.0) as i64),
+    }
+}
+
+/// The milestone race: how many wall-clock days each model needed for 1m,
+/// 10m, 100m, 500m and 1b measured tokens, counted from its own first use.
+/// All time by nature — a windowed milestone means nothing, so the range
+/// picker leaves this section alone.
+fn milestones(s: &State, m: &Matchup, colors: [Color; 2]) -> El {
+    let ms = &m.milestones;
+    let head = row()
+        .w_full()
+        .items_baseline()
+        .gap(12.0)
+        .child(text("milestones").font(theme::CAPTION).color(theme::dim()))
+        .child(text("wall-clock days from first measured use · all time").font(theme::LABEL).color(theme::axis()));
+    let legend = row()
+        .gap(18.0)
+        .mt(10.0)
+        .child(
+            row().items_center().gap(7.0)
+                .child(el().size(14.0, 3.0).radius(1.5).fill(colors[0]).drop_shadow(0.0, 0.0, 8.0, colors[0].alpha(0.5)))
+                .child(text(m.first.model.clone()).font(theme::MONO_XS).color(theme::dim())),
+        )
+        .child(
+            row().items_center().gap(7.0)
+                .child(el().size(14.0, 3.0).radius(1.5).fill(Color::BLACK).border(1.0, colors[1]))
+                .child(text(m.second.model.clone()).font(theme::MONO_XS).color(theme::dim())),
+        );
+    let chart = milestone_chart::view(
+        ms,
+        [m.first.model.as_str(), m.second.model.as_str()],
+        colors,
+        s.compare.milestone_hover,
+        330.0,
+    );
+
+    // One cell per tier: both sides' days, the faster one in its colour.
+    let mut strip = row().w_full().mt(16.0).pt(14.0).border(1.0, Color::WHITE.alpha(0.0));
+    strip = strip.child(el().absolute(0.0, -14.0).w_full().h(1.0).fill(Color::WHITE.alpha(0.05)));
+    for &(target, tier) in &tt_core::pages::compare::MILESTONE_TIERS {
+        let _ = target;
+        let da = hit_days(&ms.first, tier);
+        let db = hit_days(&ms.second, tier);
+        let winner = match (da, db) {
+            (Some(a), Some(b)) if a < b => Some(0),
+            (Some(a), Some(b)) if b < a => Some(1),
+            (Some(_), None) => Some(0),
+            (None, Some(_)) => Some(1),
+            _ => None,
+        };
+        let cell = col()
+            .key(format!("compare/milestones/cell/{tier}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .child(text(tier.to_string()).font(theme::MONO_XXS).color(theme::axis()))
+            .child(
+                row()
+                    .items_baseline()
+                    .gap(6.0)
+                    .mt(6.0)
+                    .child(
+                        text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.first.model), da))
+                            .font(theme::SMALL_STAT)
+                            .color(if winner == Some(0) { colors[0] } else { theme::mute() }),
+                    )
+                    .child(text("/").font(theme::LABEL).color(theme::axis()))
+                    .child(
+                        text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.second.model), db))
+                            .font(theme::SMALL_STAT)
+                            .color(if winner == Some(1) { colors[1] } else { theme::mute() }),
+                    ),
+            );
+        strip = strip.child(cell);
+    }
+
+    let story = milestone_story(m);
+    col()
+        .key("compare/milestones")
+        .w_full()
+        .px(GUTTER)
+        .pt(30.0)
+        .child(head)
+        .child(legend)
+        .child(chart)
+        .child(strip)
+        .child(text(story).font(theme::LABEL).color(theme::dim()).mt(14.0))
+}
+
+/// The one-sentence readout under the strip: who ran ahead, by how much at
+/// the widest tier, and how far the trailing model is from what it lacks.
+fn milestone_story(m: &Matchup) -> String {
+    let ms = &m.milestones;
+    let mut wins = [0i64; 2];
+    let mut widest: Option<(i64, &str, u8)> = None;
+    for &(_, tier) in &tt_core::pages::compare::MILESTONE_TIERS {
+        match (hit_days(&ms.first, tier), hit_days(&ms.second, tier)) {
+            (Some(a), Some(b)) if a < b => {
+                wins[0] += 1;
+                if widest.is_none_or(|(g, _, _)| b - a > g) {
+                    widest = Some((b - a, tier, 0));
+                }
+            }
+            (Some(a), Some(b)) if b < a => {
+                wins[1] += 1;
+                if widest.is_none_or(|(g, _, _)| a - b > g) {
+                    widest = Some((a - b, tier, 1));
+                }
+            }
+            (Some(_), None) => wins[0] += 1,
+            (None, Some(_)) => wins[1] += 1,
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    match (wins[0], wins[1]) {
+        (0, 0) => {}
+        (a, b) if a >= b => {
+            let name = &m.first.model;
+            let what = if b == 0 {
+                "hit every milestone first".to_string()
+            } else {
+                format!("hit {a} of the milestones first")
+            };
+            let mut sentence = format!("{name} {what}");
+            if let Some((gap, tier, 0)) = widest {
+                sentence.push_str(&format!(" — {gap} days sooner to {tier}"));
+            }
+            parts.push(sentence);
+        }
+        (a, b) => {
+            let name = &m.second.model;
+            let what = if a == 0 {
+                "hit every milestone first".to_string()
+            } else {
+                format!("hit {b} of the milestones first")
+            };
+            let mut sentence = format!("{name} {what}");
+            if let Some((gap, tier, 1)) = widest {
+                sentence.push_str(&format!(" — {gap} days sooner to {tier}"));
+            }
+            parts.push(sentence);
+        }
+    }
+    for (g, name) in [(&ms.first, &m.first.model), (&ms.second, &m.second.model)] {
+        if let Some((_, target, current)) = g.next_tier {
+            parts.push(format!("{name} is at {} of {}", format::tokens(current), format::tokens(target)));
+        }
+    }
+    if parts.is_empty() {
+        return "neither model has reached a milestone yet".into();
+    }
+    parts.join(". ") + "."
 }
 
 fn spend_nav(s: &State) -> El {
@@ -556,6 +721,7 @@ fn spend_nav(s: &State) -> El {
                 if s.compare.spend != spend {
                     s.compare.spend = spend;
                     s.compare.hover = None;
+                    s.compare.milestone_hover = None;
                 }
             },
         )
@@ -686,6 +852,7 @@ fn race_panel(s: &State, m: &Matchup, colors: [Color; 2], _texts: [Color; 2], ch
             move |s: &mut State, _: &mut rune::Tx| {
                 s.compare.mode = mode;
                 s.compare.hover = None;
+                s.compare.milestone_hover = None;
             },
         )
     }));

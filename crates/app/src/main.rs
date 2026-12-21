@@ -605,6 +605,18 @@ const SCENES: &[Scene] = &[
         }
         s.compare.page = Some(Arc::new(page));
     }),
+    ("compare-milestone-hover", |s| {
+        synced(s);
+        s.page = Page::Compare;
+        let page = fixture::compare();
+        if let Some(m) = &page.matchup {
+            s.compare.first = Some(m.first.model.clone());
+            s.compare.second = Some(m.second.model.clone());
+            s.compare.choosing = None;
+        }
+        s.compare.milestone_hover = Some(18);
+        s.compare.page = Some(Arc::new(page));
+    }),
     ("live-compare", |s| {
         synced(s);
         s.page = Page::Compare;
@@ -2246,6 +2258,7 @@ mod tests {
                     },
                     places: Places::default(),
                     speed: Speed::default(),
+                    milestones: tt_core::pages::compare::Milestones::default(),
                 }),
             }
         }

@@ -8,6 +8,7 @@ pub mod feed;
 pub mod glyphs;
 pub mod logos;
 pub mod marks;
+pub mod milestone_chart;
 pub mod months;
 pub mod project_stack;
 pub mod ridge;

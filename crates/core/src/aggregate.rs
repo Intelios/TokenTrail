@@ -2281,6 +2281,25 @@ pub fn measured_model_hour_buckets(
     Ok(by_hour.into_iter().collect())
 }
 
+/// Measured tokens per UTC day for one model, all time (`day` is the rollup's
+/// UTC day number). Estimated rows never contribute and hidden rows are
+/// already out of `for_each_visible`, so the Compare milestone walk can trust
+/// every total it sums.
+pub fn measured_model_daily(store: &Store, model: &str) -> DbResult<BTreeMap<i32, i64>> {
+    let cache = RollupCache::get(store)?;
+    let Some(mid) = cache.model_id(model) else {
+        return Ok(BTreeMap::new());
+    };
+    let win = cache.window(store, None)?;
+    let mut by_day: BTreeMap<i32, i64> = BTreeMap::new();
+    win.for_each_visible(|r| {
+        if r.model == mid && !r.is_estimated() {
+            *by_day.entry(r.day).or_insert(0) += r.tokens();
+        }
+    });
+    Ok(by_day)
+}
+
 /// Compare two canonical display names in one trailing window. `None` means
 /// that a name is unknown, hidden, or the inputs are not two distinct models.
 pub fn model_comparison(

@@ -8,8 +8,8 @@ use tt_core::families::family_for;
 use tt_core::logos::for_model;
 use tt_core::pages::activity::{activity_page, ActivityPage, DayCell, History as ActivityHistory, HourBucket, SessionInterval};
 use tt_core::pages::compare::{
-    compare_page, ComparePage, Matchup, Mileage, MileageKind, ModelChoice, PlaceShare, Places, ProjectPlace,
-    Race, RaceColumn, RaceGap, Side, SideTiming, Speed, SpeedPair, Spend, NameTokens,
+    compare_page, ComparePage, Matchup, Mileage, MileageKind, MilestoneHit, Milestones, ModelChoice, ModelGrowth,
+    PlaceShare, Places, ProjectPlace, Race, RaceColumn, RaceGap, Side, SideTiming, Speed, SpeedPair, Spend, NameTokens,
 };
 use tt_core::pages::families::{families_page, FamiliesPage, FamilyRow};
 use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, Handover};
@@ -174,17 +174,67 @@ pub fn compare() -> ComparePage {
             running_second: fb,
         });
     }
+    // The milestone race: opus ran through every tier in its first six weeks;
+    // gpt trailed from the start and is still short of a billion. Both curves
+    // total what their sides claim, so the tape and the chart agree.
+    let growth = |first_date: &str,
+                  anchors: &[(i64, i64)],
+                  len: i64,
+                  hits: &[(&'static str, i64, i64)],
+                  next_tier: Option<(&'static str, i64, i64)>| {
+        let daily_cumulative: Vec<i64> = (0..len)
+            .map(|d| {
+                if d <= anchors[0].0 {
+                    return anchors[0].1;
+                }
+                for w in anchors.windows(2) {
+                    if d >= w[0].0 && d <= w[1].0 {
+                        let span = (w[1].0 - w[0].0).max(1) as f64;
+                        let t = (d - w[0].0) as f64 / span;
+                        // Log-space interpolation, so growth reads steady on
+                        // the chart's log axis.
+                        let a = (w[0].1 as f64).max(1.0).ln();
+                        let b = (w[1].1 as f64).max(1.0).ln();
+                        return (a + (b - a) * t).exp() as i64;
+                    }
+                }
+                anchors.last().map(|a| a.1).unwrap_or(0)
+            })
+            .collect();
+        ModelGrowth {
+            first_date: first_date.into(),
+            days_since_first: len - 1,
+            daily_cumulative,
+            hits: hits.iter().map(|&(tier, target, days)| MilestoneHit { tier, target, days }).collect(),
+            total: anchors.last().map(|a| a.1).unwrap_or(0),
+            next_tier,
+        }
+    };
+    let first_growth = growth(
+        "2026-08-28",
+        &[(0, 300_000), (1, 12_000_000), (6, 110_000_000), (18, 520_000_000), (41, 1_100_000_000), (95, 22_000_000_000)],
+        96,
+        &[("1m", 1_000_000, 0), ("10m", 10_000_000, 1), ("100m", 100_000_000, 6), ("500m", 500_000_000, 18), ("1b", 1_000_000_000, 41)],
+        None,
+    );
+    let second_growth = growth(
+        "2026-09-04",
+        &[(0, 150_000), (3, 11_000_000), (19, 105_000_000), (87, 510_000_000), (95, 740_000_000)],
+        96,
+        &[("1m", 1_000_000, 0), ("10m", 10_000_000, 3), ("100m", 100_000_000, 19), ("500m", 500_000_000, 87)],
+        Some(("1b", 1_000_000_000, 740_000_000)),
+    );
     ComparePage {
         range: Range::All,
         catalog: vec![
             ModelChoice { model: "claude-opus-5-5".into(), tokens: 22_000_000_000, calls: 314_285, active_days: 47, harnesses: 3, cost_usd: Some(165_000.0) },
-            ModelChoice { model: "gpt-5.4".into(), tokens: 15_000_000_000, calls: 214_285, active_days: 47, harnesses: 2, cost_usd: Some(56_250.0) },
+            ModelChoice { model: "gpt-5.4".into(), tokens: 740_000_000, calls: 10_571, active_days: 47, harnesses: 2, cost_usd: Some(2_775.0) },
             ModelChoice { model: "deepseek-v4.1-flash".into(), tokens: 3_300_000_000, calls: 48_000, active_days: 31, harnesses: 2, cost_usd: Some(4_000.0) },
             ModelChoice { model: "gemini-4-neon".into(), tokens: 1_000_000_000, calls: 12_000, active_days: 19, harnesses: 1, cost_usd: Some(2_500.0) },
         ],
         matchup: Some(Matchup {
             first: side("claude-opus-5-5", 22_000_000_000, 7.5, 15),
-            second: side("gpt-5.4", 15_000_000_000, 3.75, 17),
+            second: side("gpt-5.4", 740_000_000, 3.75, 17),
             mileage: Mileage {
                 spend: Spend::Ten,
                 kind: MileageKind::Paid,
@@ -226,6 +276,7 @@ pub fn compare() -> ComparePage {
                 output_tps: Some(SpeedPair { first: Some(74.0), second: Some(96.0), first_calls: 1800, second_calls: 1600, leader: Some(1) }),
                 generation_tps: Some(SpeedPair { first: Some(97.0), second: Some(112.0), first_calls: 1400, second_calls: 1300, leader: Some(1) }),
             },
+            milestones: Milestones { first: first_growth, second: second_growth },
         }),
     }
 }

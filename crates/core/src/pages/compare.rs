@@ -200,6 +200,48 @@ pub struct Places {
     pub pins: Vec<String>,
 }
 
+/// The token milestones the race chart measures speed against, ascending.
+pub const MILESTONE_TIERS: [(i64, &str); 5] = [
+    (1_000_000, "1m"),
+    (10_000_000, "10m"),
+    (100_000_000, "100m"),
+    (500_000_000, "500m"),
+    (1_000_000_000, "1b"),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MilestoneHit {
+    pub tier: &'static str,
+    pub target: i64,
+    /// Whole UTC days from the model's first measured use to the first day
+    /// its cumulative measured tokens reached the tier. 0 is `same day`.
+    pub days: i64,
+}
+
+/// One model's cumulative measured growth since its first use, all time.
+/// Milestones ignore the page's range: a windowed number would be meaningless.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelGrowth {
+    /// UTC date (`YYYY-MM-DD`) of the model's first measured use.
+    pub first_date: String,
+    /// Whole UTC days from the first to the latest day with measured use.
+    pub days_since_first: i64,
+    /// Cumulative measured tokens; index is the UTC day since first use.
+    /// Length `days_since_first + 1`, zero-filled through quiet gaps.
+    pub daily_cumulative: Vec<i64>,
+    /// Reached tiers in ascending order; an unreached tier never appears.
+    pub hits: Vec<MilestoneHit>,
+    pub total: i64,
+    /// The first unreached tier as `(tier, target, current)`, for progress.
+    pub next_tier: Option<(&'static str, i64, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Milestones {
+    pub first: ModelGrowth,
+    pub second: ModelGrowth,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeedPair {
     pub first: Option<f64>,
@@ -225,6 +267,7 @@ pub struct Matchup {
     pub race: Race,
     pub places: Places,
     pub speed: Speed,
+    pub milestones: Milestones,
 }
 
 impl Matchup {
@@ -321,6 +364,10 @@ impl Matchup {
             race,
             places,
             speed,
+            milestones: Milestones {
+                first: self.milestones.second.clone(),
+                second: self.milestones.first.clone(),
+            },
         }
     }
 }
@@ -646,6 +693,46 @@ fn places(
     }
 }
 
+/// The cumulative walk behind the milestone race: UTC days keyed dense from
+/// the model's first measured use, crossings marked in whole days since it.
+/// Hour buckets would only matter inside the first day, and the strip already
+/// calls everything there `same day`, so day granularity is exact for the UI.
+fn growth(by_day: &BTreeMap<i32, i64>) -> ModelGrowth {
+    let (Some((&first_day, _)), Some((&last_day, _))) = (by_day.iter().next(), by_day.iter().next_back()) else {
+        return ModelGrowth::default();
+    };
+    let len = (last_day - first_day + 1) as usize;
+    let mut daily_cumulative = vec![0i64; len];
+    let mut total = 0i64;
+    // Forward-fill: a quiet day holds the running total, so the curve flattens
+    // instead of dropping and `position` lands on the first crossing day.
+    for (i, slot) in daily_cumulative.iter_mut().enumerate() {
+        if let Some(&tokens) = by_day.get(&(first_day + i as i32)) {
+            total += tokens;
+        }
+        *slot = total;
+    }
+    let mut hits = Vec::new();
+    let mut next_tier = None;
+    for &(target, tier) in &MILESTONE_TIERS {
+        match daily_cumulative.iter().position(|&c| c >= target) {
+            Some(i) => hits.push(MilestoneHit { tier, target, days: i as i64 }),
+            None => {
+                next_tier = Some((tier, target, total));
+                break;
+            }
+        }
+    }
+    ModelGrowth {
+        first_date: crate::rollup::format_day(first_day),
+        days_since_first: (len as i64) - 1,
+        daily_cumulative,
+        hits,
+        total,
+        next_tier,
+    }
+}
+
 fn matchup(
     store: &Store,
     comparison: aggregate::ModelComparison,
@@ -659,6 +746,8 @@ fn matchup(
     let (paints, pins) = range_palette(store, range)?;
     let race = race(&comparison.daily, &comparison.rivalry);
     let places = places(&comparison.a, &comparison.b, &paints, pins);
+    let first_growth = growth(&aggregate::measured_model_daily(store, &comparison.a.model)?);
+    let second_growth = growth(&aggregate::measured_model_daily(store, &comparison.b.model)?);
     let first = side(comparison.a, &first_buckets, tz);
     let second = side(comparison.b, &second_buckets, tz);
     Ok(Matchup {
@@ -666,6 +755,7 @@ fn matchup(
         race,
         speed: speed(&first.timing, &second.timing),
         places,
+        milestones: Milestones { first: first_growth, second: second_growth },
         first,
         second,
     })
@@ -847,6 +937,55 @@ mod tests {
     }
 
     #[test]
+    fn growth_marks_crossings_in_whole_days_since_first_use() {
+        let mut by_day = BTreeMap::new();
+        // Day 100: 1m and 10m land on the first day itself (`same day`).
+        by_day.insert(100, 12_000_000);
+        // Days 101-103 are quiet; the curve zero-fills them without moving.
+        by_day.insert(104, 200_000_000);
+        // Day 105 crosses 500m and 1b together, in one big day.
+        by_day.insert(105, 900_000_000);
+        let g = growth(&by_day);
+        assert_eq!(g.days_since_first, 5);
+        assert_eq!(g.daily_cumulative.len(), 6);
+        assert_eq!(g.daily_cumulative[3], 12_000_000, "quiet days hold the total");
+        assert_eq!(g.total, 1_112_000_000);
+        let days: Vec<(&str, i64)> = g.hits.iter().map(|h| (h.tier, h.days)).collect();
+        assert_eq!(days, [("1m", 0), ("10m", 0), ("100m", 4), ("500m", 5), ("1b", 5)]);
+        assert_eq!(g.next_tier, None);
+    }
+
+    #[test]
+    fn growth_names_the_first_unreached_tier_with_progress() {
+        let mut by_day = BTreeMap::new();
+        by_day.insert(200, 600_000);
+        by_day.insert(201, 500_000);
+        let g = growth(&by_day);
+        assert_eq!(g.hits.len(), 1);
+        assert_eq!(g.hits[0].tier, "1m");
+        assert_eq!(g.hits[0].days, 1);
+        assert_eq!(g.next_tier, Some(("10m", 10_000_000, 1_100_000)));
+        assert_eq!(g.first_date, crate::rollup::format_day(200));
+    }
+
+    #[test]
+    fn growth_of_no_usage_is_empty() {
+        let g = growth(&BTreeMap::new());
+        assert!(g.hits.is_empty() && g.daily_cumulative.is_empty() && g.next_tier.is_none());
+    }
+
+    #[test]
+    fn oriented_swaps_milestone_sides_without_changing_them() {
+        let mut by_day = BTreeMap::new();
+        by_day.insert(100, 2_000_000);
+        let g = growth(&by_day);
+        let m = Milestones { first: g.clone(), second: ModelGrowth::default() };
+        let swapped = Milestones { first: m.second.clone(), second: m.first.clone() };
+        assert_eq!(swapped.first, ModelGrowth::default());
+        assert_eq!(swapped.second, g);
+    }
+
+    #[test]
     fn estimated_rows_stay_out_of_every_measured_figure() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let now = aggregate::now_ms();
@@ -901,5 +1040,9 @@ mod tests {
         }).sum();
         assert_eq!(total, 150, "the race draws measured tokens only");
         assert_eq!(page.catalog.iter().find(|c| c.model == "claude-opus-4-6").unwrap().tokens, 100);
+        assert_eq!(m.milestones.first.total, 100, "the growth curve counts measured tokens only");
+        assert_eq!(m.milestones.second.total, 50);
+        assert!(m.milestones.first.hits.is_empty(), "a 100-token model reaches no tier");
+        assert_eq!(m.milestones.first.next_tier, Some(("1m", 1_000_000, 100)));
     }
 }

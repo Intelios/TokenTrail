@@ -453,6 +453,8 @@ pub struct CompareUi {
     /// The model under the pointer in either picker, shown in the preview.
     pub preview: Option<String>,
     pub hover: Option<usize>,
+    /// The day under the pointer in the milestone race, since first use.
+    pub milestone_hover: Option<usize>,
     pub page: Option<Arc<ComparePage>>,
     pub error: Option<String>,
     query: Latest<CompareResult>,
@@ -472,6 +474,7 @@ impl Default for CompareUi {
             search_second: TextEdit::default(),
             preview: None,
             hover: None,
+            milestone_hover: None,
             page: None,
             error: None,
             query: Latest::default(),
@@ -1257,6 +1260,7 @@ impl State {
         }
         self.compare.range = range;
         self.compare.hover = None;
+        self.compare.milestone_hover = None;
         self.remembered.set_range(RangePref::Compare, range);
     }
 
@@ -1844,6 +1848,9 @@ pub fn land_compare(
         let data_moved = old_key != Some((new_key, new_pair));
         if data_moved || c.hover.is_some_and(|h| page.matchup.as_ref().is_none_or(|m| h >= m.race.columns.len())) {
             c.hover = None;
+        }
+        if data_moved {
+            c.milestone_hover = None;
         }
         c.page = Some(Arc::new(page));
         changed = true;
