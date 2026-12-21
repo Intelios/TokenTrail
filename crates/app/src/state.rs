@@ -1351,14 +1351,19 @@ impl State {
     }
 
     /// Show `page` from the nav. Its own word while one of its cards is open
-    /// goes back to the list. The back history starts over.
+    /// goes back to the list fresh at the top — unlike "← all models", which
+    /// keeps the list where it was scrolled. The back history starts over.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
         // Any nav word leaves a deep link behind; the link handler sets its own
         // after `go`.
         self.wackchatter.link = None;
         if page == self.page {
             if self.place() != Place::Page(page) {
-                self.back_to_list(page, tx);
+                self.history.clear();
+                self.leave();
+                self.offset.set(0.0);
+                tx.scroll_to_instant(format!("page/{}", page.label()), 0.0, 0.0);
+                self.counter = None;
             }
             return;
         }
@@ -1526,9 +1531,8 @@ impl State {
     }
 
     /// A page's list, as it was left when a link led away from it ("← all
-    /// models", or its nav word): scrolled to the same place, with its
-    /// measure, search and filters untouched. Nothing counts. The back
-    /// history starts over.
+    /// models"): scrolled to the same place, with its measure, search and
+    /// filters untouched. Nothing counts. The back history starts over.
     pub fn back_to_list(&mut self, page: Page, tx: &mut Tx) {
         let offset = self.history.iter().rev().find(|v| v.place == Place::Page(page)).map_or(0.0, |v| v.offset);
         self.history.clear();

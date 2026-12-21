@@ -1141,6 +1141,54 @@ mod tests {
         assert!((back - scrolled).abs() < 1.0, "back at {scrolled}, not {back}");
     }
 
+    /// The models nav word opens the list at its top, as TT1's did, while
+    /// "← all models" keeps the list where it was scrolled.
+    #[test]
+    fn the_nav_word_starts_the_list_at_the_top_but_the_back_link_keeps_its_place() {
+        let mut rt = models_runtime();
+        let scroll_list = |rt: &mut Runtime<State>| {
+            let (x, y) = rt.find("models/head").unwrap();
+            for _ in 0..12 {
+                rt.wheel_xy(x, y, 0.0, -120.0);
+                rt.frame(1.0 / 60.0);
+            }
+            settle(rt);
+            rt.scroll_offset_f64("page/models").unwrap().1
+        };
+        let open_card = |rt: &mut Runtime<State>| {
+            click(rt, "models/row/claude-opus-4-6");
+            rt.update(|s, _| {
+                s.models.snap = Some(state::CardSnap {
+                    model: "claude-opus-4-6".into(),
+                    range: Range::All,
+                    card: Some(Arc::new(fixture::model_card_for(Range::All))),
+                })
+            });
+            settle(rt);
+        };
+
+        // From a card, the nav word: back to the list, at its top.
+        let scrolled = scroll_list(&mut rt);
+        assert!(scrolled > 400.0, "the list scrolled ({scrolled})");
+        open_card(&mut rt);
+        click(&mut rt, "nav/models");
+        settle(&mut rt);
+        assert!(rt.state.models.card.is_none(), "the nav word closed the card");
+        assert!(rt.state.history.is_empty());
+        let at_nav = rt.scroll_offset_f64("page/models").unwrap().1;
+        assert_eq!(at_nav, 0.0, "the nav word opens the list at its top, not {at_nav}");
+
+        // The back link, by contrast: the list is as it was scrolled.
+        let scrolled = scroll_list(&mut rt);
+        assert!(scrolled > 400.0, "the list scrolled ({scrolled})");
+        open_card(&mut rt);
+        click(&mut rt, "card/back");
+        settle(&mut rt);
+        assert!(rt.state.models.card.is_none());
+        let at_back = rt.scroll_offset_f64("page/models").unwrap().1;
+        assert!((at_back - scrolled).abs() < 1.0, "the back link keeps the list at {scrolled}, not {at_back}");
+    }
+
     #[test]
     fn escape_the_back_button_and_the_nav_word_leave_a_card() {
         let mut rt = models_runtime();
@@ -1527,13 +1575,14 @@ mod tests {
         assert_eq!(rt.state.place(), state::Place::Page(Page::Models));
         assert!(rt.state.history.is_empty());
 
-        // "← all projects" goes to the list and forgets the way here.
+        // "← all projects" goes to the list, scrolled as it was, and forgets
+        // the way here.
         open_project_card(&mut rt, TT);
         assert_eq!(rt.state.history.len(), 1);
         click(&mut rt, "pcard/back");
         assert_eq!(rt.state.place(), state::Place::Page(Page::Projects));
         assert!(rt.state.history.is_empty());
-        // So does the nav word, from a card.
+        // The nav word too goes to the list and forgets the way, at the top.
         open_project_card(&mut rt, TT);
         click(&mut rt, "nav/projects");
         assert_eq!(rt.state.place(), state::Place::Page(Page::Projects));
