@@ -422,6 +422,7 @@ fn table(s: &State, rows: &[&ModelRow], tints: &Tints<'_>) -> El {
 fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints<'_>) -> El {
     let (family, frank) = tints.of(&r.model);
     let color = theme::family_color(family, frank);
+    let text_color = theme::family_text(family, frank);
     // The two biggest, then how many more: every row stays one line tall.
     const SHOWN: usize = 2;
     let mut harnesses = row().gap(6.0).items_center().children(r.harnesses.iter().take(SHOWN).map(|(source, tokens)| {
@@ -446,10 +447,10 @@ fn model_row(rank: usize, r: &ModelRow, m: Measure, tints: &Tints<'_>) -> El {
         .on_press(move |s: &mut State| s.open_card(model.clone()))
         .child(cell().child(marks::rank_tile(rank + 1, family, frank)))
         .child(cell().gap(9.0).child(logos::mark(r.logo, color, logos::SMALL)).child(
-            text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(theme::family_text(family, frank)).truncate(),
+            text(r.model.clone()).font(theme::BODY).color(theme::text()).group_color(text_color).truncate(),
         ))
         .child(cell().clip_fade_x_edges(0.0, 16.0).child(harnesses))
-        .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens)))
+        .child(cell().child(figure(format::tokens(r.tokens), m == Measure::Tokens).group_color(text_color)))
         .child(cell().pl(24.0).child(sparkline::view(&r.model, &r.trend, color)))
         .child(cell().child(figure(format::grouped(r.calls), m == Measure::Calls)))
         .child(cell().child(figure(format::tokens(avg), false)))
