@@ -2884,6 +2884,9 @@ const PROJECT_IGNORE_ADDITIONS: &[(i64, &str)] = &[
     // Windows keeps both its temp folder and app data here.
     #[cfg(windows)]
     (4, "~/AppData/"),
+    // WorkBuddy opens a dated workspace folder here for a chat started
+    // without a project.
+    (5, "~/WorkBuddy AI/"),
 ];
 
 fn seed_project_ignores(conn: &Connection) -> rusqlite::Result<()> {
@@ -4976,8 +4979,19 @@ mod tests {
     }
 
     #[test]
+    fn workbuddy_default_workspace_counts_as_unknown() {
+        let store = test_store();
+        let workspace = project_id::home_dir().join("WorkBuddy AI/2026-12-23-20-30-26");
+        let folder_s = workspace.to_string_lossy().to_string();
+        store.insert_events(&[ev("1", Some(&folder_s))]).unwrap();
+        store.ensure_project_aliases().unwrap();
+        assert_eq!(store.project_canonical(&folder_s), "unknown");
+    }
+
+    #[test]
     fn builtin_ignore_additions_reach_existing_installs_but_never_resurrect_deleted_rules() {
         const DEEPSEEK: &str = "~/Documents/deepseek-harness/";
+        const WORKBUDDY: &str = "~/WorkBuddy AI/";
         let dir = tmp_dir("ignore-upgrade");
         let path = dir.join("usage.db");
         {
@@ -4991,7 +5005,27 @@ mod tests {
             store.remove_project_ignore(DEEPSEEK).unwrap();
             store.remove_project_ignore("~/Documents/Codex/").unwrap();
         }
-        // Put the database back in the state an install from before the rule had.
+        // Put the database back in the state an install from before the later
+        // generations had, then let one later generation arrive on its own.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE ingest_state SET watermark = 4 WHERE source='project_ignore_version'",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            store.ensure_project_aliases().unwrap();
+            let rules = store.get_project_ignores().unwrap();
+            assert!(
+                rules.iter().any(|r| r.prefix == WORKBUDDY && r.builtin),
+                "the rule of a later generation reaches an existing install"
+            );
+            assert!(!rules.iter().any(|r| r.prefix == DEEPSEEK), "a deleted rule stays deleted");
+        }
+        // And in the state an install from before any added rule had.
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute(
