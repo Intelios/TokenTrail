@@ -64,6 +64,7 @@ fn main() {
         ("vibe", vibe::collect),
         ("wackchatter", wackchatter::collect),
         ("wackcode", wackcode::collect),
+        ("workbuddy", workbuddy::collect),
     ];
     for pass in ["cold", "warm"] {
         let all = Instant::now();

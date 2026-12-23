@@ -2202,6 +2202,7 @@ fn settings_sources(now: i64) -> SourcesPage {
         row("deepseek_harness", &[("deepseek harness", "~/.dsh/sessions", true)], kept(2_442, 47, 12, 0.0)),
         row("opencode", &[("opencode", "~/.local/share/opencode", true)], kept(239, 118, 85, 0.0)),
         row("vibe", &[("vibe", "~/.vibe/logs/session", true)], kept(86, 46, 45, 0.0)),
+        row("workbuddy", &[("workbuddy", "~/.workbuddy-ai/projects", true)], kept(4, 0, 0, 0.0)),
         row("gemini", &[("gemini cli", "~/.gemini/tmp", false)], None),
     ];
     SourcesPage {

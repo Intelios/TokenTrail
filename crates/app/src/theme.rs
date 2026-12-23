@@ -129,6 +129,7 @@ pub fn source_color(source: &str) -> Color {
         "vibe" => 0xcc5500,
         "wackchatter" => 0xc2ee4a,
         "wackcode" => 0x00c2c2,
+        "workbuddy" => 0x2edb74,
         _ => 0x8a8578,
     })
 }
@@ -147,6 +148,7 @@ pub fn source_label(source: &str) -> &'static str {
         "vibe" => "vibe",
         "wackchatter" => "wackchatter",
         "wackcode" => "wackcode",
+        "workbuddy" => "workbuddy",
         _ => "other",
     }
 }
@@ -172,6 +174,7 @@ pub fn family_stops(family: &str, rank: usize) -> Vec<Color> {
         "MiMo" => flat(0xff6900),
         "SWE" => flat(0x5e6ad2),
         "Minimax" | "MiniMax" => flat(0xff3763),
+        "Hunyuan" => flat(0x0052d9),
         _ => flat(MODEL_PALETTE[rank % MODEL_PALETTE.len()]),
     }
 }

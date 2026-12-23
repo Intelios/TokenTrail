@@ -14,6 +14,7 @@ pub enum Source {
     Vibe,
     WackChatter,
     WackCode,
+    Workbuddy,
 }
 
 impl Source {
@@ -30,6 +31,7 @@ impl Source {
             Source::Vibe => "vibe",
             Source::WackChatter => "wackchatter",
             Source::WackCode => "wackcode",
+            Source::Workbuddy => "workbuddy",
         }
     }
 
@@ -46,6 +48,7 @@ impl Source {
             Source::Vibe => "Vibe",
             Source::WackChatter => "WackChatter",
             Source::WackCode => "WackCode",
+            Source::Workbuddy => "WorkBuddy",
         }
     }
 
@@ -64,6 +67,7 @@ impl Source {
             "vibe" => Some(Source::Vibe),
             "wackchatter" => Some(Source::WackChatter),
             "wackcode" => Some(Source::WackCode),
+            "workbuddy" => Some(Source::Workbuddy),
             _ => None,
         }
     }

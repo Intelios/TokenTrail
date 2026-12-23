@@ -9,6 +9,7 @@ pub mod opencode;
 pub mod vibe;
 pub mod wackchatter;
 pub mod wackcode;
+pub mod workbuddy;
 pub mod zcode;
 
 use crate::models::{IngestStats, Source, SourceStatus};
@@ -31,6 +32,7 @@ pub fn sync_all(store: &Store, home: &Path) -> Vec<IngestStats> {
         ("vibe", vibe::collect),
         ("wackchatter", wackchatter::collect),
         ("wackcode", wackcode::collect),
+        ("workbuddy", workbuddy::collect),
     ];
     runs.into_iter()
         .map(|(name, f)| match f(store, home) {
@@ -52,6 +54,7 @@ pub fn source_status(home: &Path) -> Vec<SourceStatus> {
         (Source::Vibe, vibe::root(home)),
         // Discovery and retained usage live here; the library itself can move.
         (Source::WackChatter, home.join(".wackchatter")),
+        (Source::Workbuddy, workbuddy::root(home)),
     ];
     let mut rows: Vec<SourceStatus> = paths
         .into_iter()
