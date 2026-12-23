@@ -99,14 +99,14 @@ impl Scale {
         h - (v / self.top) as f32 * h
     }
 
-    fn levels(&self) -> Vec<f64> {
+    pub fn levels(&self) -> Vec<f64> {
         let n = (self.top / self.step).round() as usize;
         (0..=n).map(|k| k as f64 * self.step).collect()
     }
 }
 
 /// A line that fades out at both ends: the void has no hard edges.
-fn soft_line(alpha: f32) -> El {
+pub fn soft_line(alpha: f32) -> El {
     el().w_full().linear_gradient(
         PI / 2.0,
         [(0.0, Color::TRANSPARENT), (0.06, Color::WHITE.alpha(alpha)), (0.94, Color::WHITE.alpha(alpha)), (1.0, Color::TRANSPARENT)],
@@ -147,7 +147,7 @@ pub fn ticks(key: &str, scale: &Scale, h: f32, color: Color, align: Align) -> El
 }
 
 /// An axis level: whole steps read "8M", not "8.0M".
-fn tick(v: f64) -> String {
+pub fn tick(v: f64) -> String {
     let t = format::tokens(v.round() as i64);
     match t.find(".0") {
         Some(i) if t[i + 2..].starts_with(|c: char| c.is_alphabetic()) => format!("{}{}", &t[..i], &t[i + 2..]),

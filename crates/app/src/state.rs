@@ -428,6 +428,14 @@ pub enum RaceMode {
     Running,
 }
 
+/// The milestone chart's y-axis scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MilestoneScale {
+    #[default]
+    Log,
+    Linear,
+}
+
 /// Which seat the chooser is filling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareSide {
@@ -447,6 +455,7 @@ pub struct CompareUi {
     pub spend: SpendAmount,
     pub lens: CompareLens,
     pub mode: RaceMode,
+    pub milestone_scale: MilestoneScale,
     pub choosing: Option<CompareSide>,
     pub search_first: TextEdit,
     pub search_second: TextEdit,
@@ -469,6 +478,7 @@ impl Default for CompareUi {
             spend: SpendAmount::Ten,
             lens: CompareLens::Tape,
             mode: RaceMode::Daily,
+            milestone_scale: MilestoneScale::Log,
             choosing: Some(CompareSide::First),
             search_first: TextEdit::default(),
             search_second: TextEdit::default(),

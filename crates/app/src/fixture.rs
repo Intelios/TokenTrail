@@ -177,52 +177,15 @@ pub fn compare() -> ComparePage {
     // The milestone race: opus ran through every tier in its first six weeks;
     // gpt trailed from the start and is still short of a billion. Both curves
     // total what their sides claim, so the tape and the chart agree.
-    let growth = |first_date: &str,
-                  anchors: &[(i64, i64)],
-                  len: i64,
-                  hits: &[(&'static str, i64, i64)],
-                  next_tier: Option<(&'static str, i64, i64)>| {
-        let daily_cumulative: Vec<i64> = (0..len)
-            .map(|d| {
-                if d <= anchors[0].0 {
-                    return anchors[0].1;
-                }
-                for w in anchors.windows(2) {
-                    if d >= w[0].0 && d <= w[1].0 {
-                        let span = (w[1].0 - w[0].0).max(1) as f64;
-                        let t = (d - w[0].0) as f64 / span;
-                        // Log-space interpolation, so growth reads steady on
-                        // the chart's log axis.
-                        let a = (w[0].1 as f64).max(1.0).ln();
-                        let b = (w[1].1 as f64).max(1.0).ln();
-                        return (a + (b - a) * t).exp() as i64;
-                    }
-                }
-                anchors.last().map(|a| a.1).unwrap_or(0)
-            })
-            .collect();
-        ModelGrowth {
-            first_date: first_date.into(),
-            days_since_first: len - 1,
-            daily_cumulative,
-            hits: hits.iter().map(|&(tier, target, days)| MilestoneHit { tier, target, days }).collect(),
-            total: anchors.last().map(|a| a.1).unwrap_or(0),
-            next_tier,
-        }
-    };
-    let first_growth = growth(
+    let first_growth = synth_growth(
         "2026-08-28",
         &[(0, 300_000), (1, 12_000_000), (6, 110_000_000), (18, 520_000_000), (41, 1_100_000_000), (95, 22_000_000_000)],
         96,
-        &[("1m", 1_000_000, 0), ("10m", 10_000_000, 1), ("100m", 100_000_000, 6), ("500m", 500_000_000, 18), ("1b", 1_000_000_000, 41)],
-        None,
     );
-    let second_growth = growth(
+    let second_growth = synth_growth(
         "2026-09-04",
-        &[(0, 150_000), (3, 11_000_000), (19, 105_000_000), (87, 510_000_000), (95, 740_000_000)],
+        &[(0, 150_000), (2, 2_200_000), (3, 11_000_000), (19, 105_000_000), (87, 510_000_000), (95, 740_000_000)],
         96,
-        &[("1m", 1_000_000, 0), ("10m", 10_000_000, 3), ("100m", 100_000_000, 19), ("500m", 500_000_000, 87)],
-        Some(("1b", 1_000_000_000, 740_000_000)),
     );
     ComparePage {
         range: Range::All,
@@ -279,6 +242,92 @@ pub fn compare() -> ComparePage {
             milestones: Milestones { first: first_growth, second: second_growth },
         }),
     }
+}
+
+/// Build a self-consistent synthetic growth curve whose milestone hits are
+/// derived straight from `daily_cumulative`, just as core's `growth()` does.
+fn synth_growth(first_date: &str, anchors: &[(i64, i64)], len: i64) -> ModelGrowth {
+    let daily_cumulative: Vec<i64> = (0..len)
+        .map(|d| {
+            if d <= anchors[0].0 {
+                return anchors[0].1;
+            }
+            for w in anchors.windows(2) {
+                if d >= w[0].0 && d <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).max(1) as f64;
+                    let t = (d - w[0].0) as f64 / span;
+                    let a = (w[0].1 as f64).max(1.0).ln();
+                    let b = (w[1].1 as f64).max(1.0).ln();
+                    return (a + (b - a) * t).exp() as i64;
+                }
+            }
+            anchors.last().map(|a| a.1).unwrap_or(0)
+        })
+        .collect();
+    let total = daily_cumulative.last().copied().unwrap_or(0);
+    let mut hits = Vec::new();
+    let mut next_tier = None;
+    for &(target, tier) in &tt_core::pages::compare::MILESTONE_TIERS {
+        match daily_cumulative.iter().position(|&c| c >= target) {
+            Some(i) => hits.push(MilestoneHit { tier, target, days: i as i64 }),
+            None => {
+                next_tier = Some((tier, target, total));
+                break;
+            }
+        }
+    }
+    ModelGrowth {
+        first_date: first_date.into(),
+        days_since_first: (len - 1).max(0),
+        daily_cumulative,
+        hits,
+        total,
+        next_tier,
+    }
+}
+
+/// A same-family pair where both models blew past 1m and 10m on day 0, with
+/// one mature heavy model (2.5B over 108d) against a younger sibling (132M over 12d).
+pub fn compare_sameday() -> ComparePage {
+    let mut page = compare();
+    if let Some(m) = page.matchup.as_mut() {
+        m.first.model = "GLM-5.3".into();
+        m.first.tokens = 2_500_000_000;
+        m.second.model = "GLM-5.4".into();
+        m.second.tokens = 132_000_000;
+        m.milestones = Milestones {
+            first: synth_growth(
+                "2026-09-01",
+                &[
+                    (0, 58_000_000),
+                    (1, 118_000_000),
+                    (5, 185_000_000),
+                    (10, 310_000_000),
+                    (17, 520_000_000),
+                    (35, 1_040_000_000),
+                    (65, 1_650_000_000),
+                    (90, 1_950_000_000),
+                    (108, 2_500_000_000),
+                ],
+                109,
+            ),
+            second: synth_growth(
+                "2026-12-06",
+                &[
+                    (0, 40_000_000),
+                    (5, 56_000_000),
+                    (7, 102_000_000),
+                    (12, 132_000_000),
+                ],
+                13,
+            ),
+        };
+    }
+    page.catalog = vec![
+        ModelChoice { model: "GLM-5.3".into(), tokens: 2_500_000_000, calls: 35_000, active_days: 72, harnesses: 2, cost_usd: Some(2_400.0) },
+        ModelChoice { model: "GLM-5.4".into(), tokens: 132_000_000, calls: 1_900, active_days: 11, harnesses: 1, cost_usd: Some(140.0) },
+    ];
+    page
 }
 
 pub fn overview(range: Range) -> OverviewPage {

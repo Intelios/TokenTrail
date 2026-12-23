@@ -15,10 +15,10 @@ use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
 use crate::shell::{self, figure, nav_word, page_caption, page_head, page_title, rise};
-use crate::state::{CompareLens, CompareSide, MODEL_RANGES, Page, RaceMode, State};
+use crate::state::{CompareLens, CompareSide, MODEL_RANGES, MilestoneScale, Page, RaceMode, State};
 use crate::theme::{self, GUTTER, ProjectColors};
 use crate::aurora::Palette;
-use crate::widgets::{compare_chart, marks, milestone_chart};
+use crate::widgets::{columns, compare_chart, marks, milestone_chart};
 
 fn tokens(v: f64) -> String {
     format::tokens(v.round().max(0.0) as i64)
@@ -543,7 +543,7 @@ fn board(s: &State, page: &ComparePage, m: &Matchup, tints: &marks::Tints, chart
         row().w_full().px(GUTTER).pt(12.0).gap(44.0).items_start().flex_wrap().child(race).child(detail_panel(s, page, m, colors, texts, chart_h)),
         2,
     ));
-    body = body.child(rise(milestones(s, m, colors), 3));
+    body = body.child(rise(milestones(s, m, colors, texts), 3));
     body
 }
 
@@ -554,7 +554,7 @@ fn hit_days(g: &tt_core::pages::compare::ModelGrowth, tier: &str) -> Option<i64>
 fn counted_days(s: &State, key: &str, days: Option<i64>) -> String {
     match days {
         None => "not yet".into(),
-        Some(0) => "same day".into(),
+        Some(0) => "day 0".into(),
         Some(d) => format!("{}d", s.counted(key, d as f64).round().max(0.0) as i64),
     }
 }
@@ -563,38 +563,93 @@ fn counted_days(s: &State, key: &str, days: Option<i64>) -> String {
 /// 10m, 100m, 500m and 1b measured tokens, counted from its own first use.
 /// All time by nature — a windowed milestone means nothing, so the range
 /// picker leaves this section alone.
-fn milestones(s: &State, m: &Matchup, colors: [Color; 2]) -> El {
+fn milestones(s: &State, m: &Matchup, colors: [Color; 2], texts: [Color; 2]) -> El {
     let ms = &m.milestones;
+    let scales = row().gap(16.0).children(
+        [(MilestoneScale::Log, "log"), (MilestoneScale::Linear, "linear")].map(|(scale, label)| {
+            nav_word(
+                format!("compare/milestones/scale/{label}"),
+                label,
+                s.compare.milestone_scale == scale,
+                theme::NAV_SM,
+                move |s: &mut State, _: &mut rune::Tx| {
+                    s.compare.milestone_scale = scale;
+                    s.compare.milestone_hover = None;
+                },
+            )
+        }),
+    );
     let head = row()
         .w_full()
-        .items_baseline()
-        .gap(12.0)
-        .child(text("milestones").font(theme::CAPTION).color(theme::dim()))
-        .child(text("wall-clock days from first measured use · all time").font(theme::LABEL).color(theme::axis()));
-    let legend = row()
-        .gap(18.0)
+        .items_end()
+        .justify_between()
+        .gap(16.0)
+        .child(
+            row()
+                .items_baseline()
+                .gap(12.0)
+                .child(text("milestones").font(theme::CAPTION).color(theme::dim()))
+                .child(
+                    text("wall-clock days from first measured use · all time")
+                        .font(theme::LABEL)
+                        .color(theme::axis()),
+                ),
+        )
+        .child(scales);
+    let swatch = |c: Color| if c.luminance() < 0.16 { c.mix(Color::WHITE, 0.28) } else { c };
+    let sw0 = swatch(colors[0]);
+    let sw1 = swatch(colors[1]);
+    let mut legend = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(16.0)
         .mt(10.0)
         .child(
-            row().items_center().gap(7.0)
-                .child(el().size(14.0, 3.0).radius(1.5).fill(colors[0]).drop_shadow(0.0, 0.0, 8.0, colors[0].alpha(0.5)))
-                .child(text(m.first.model.clone()).font(theme::MONO_XS).color(theme::dim())),
-        )
-        .child(
-            row().items_center().gap(7.0)
-                .child(el().size(14.0, 3.0).radius(1.5).fill(Color::BLACK).border(1.0, colors[1]))
-                .child(text(m.second.model.clone()).font(theme::MONO_XS).color(theme::dim())),
+            row()
+                .gap(18.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .child(
+                            theme::halo(
+                                el().size(14.0, 3.0).radius(1.5).fill(sw0),
+                                sw0.alpha(0.5),
+                                8.0,
+                            ),
+                        )
+                        .child(text(m.first.model.clone()).font(theme::MONO_XS).color(theme::dim())),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .child(
+                            row()
+                                .gap(2.5)
+                                .child(el().size(6.0, 2.5).radius(1.25).fill(sw1.alpha(0.9)))
+                                .child(el().size(6.0, 2.5).radius(1.25).fill(sw1.alpha(0.9))),
+                        )
+                        .child(text(m.second.model.clone()).font(theme::MONO_XS).color(theme::dim())),
+                ),
         );
+    if let Some(note) = milestone_chart::day0_note(ms) {
+        legend = legend.child(text(note).font(theme::MONO_XXS).color(theme::axis()));
+    }
     let chart = milestone_chart::view(
         ms,
         [m.first.model.as_str(), m.second.model.as_str()],
         colors,
+        texts,
+        s.compare.milestone_scale,
         s.compare.milestone_hover,
         330.0,
     );
 
     // One cell per tier: both sides' days, the faster one in its colour.
-    let mut strip = row().w_full().mt(16.0).pt(14.0).border(1.0, Color::WHITE.alpha(0.0));
-    strip = strip.child(el().absolute(0.0, -14.0).w_full().h(1.0).fill(Color::WHITE.alpha(0.05)));
+    let mut strip = row().w_full().gap(16.0).mt(16.0).pt(14.0);
+    strip = strip.child(columns::soft_line(0.08).absolute(0.0, 0.0).h(1.0));
     for &(target, tier) in &tt_core::pages::compare::MILESTONE_TIERS {
         let _ = target;
         let da = hit_days(&ms.first, tier);
@@ -606,28 +661,31 @@ fn milestones(s: &State, m: &Matchup, colors: [Color; 2]) -> El {
             (None, Some(_)) => Some(1),
             _ => None,
         };
+        let value = if da.is_none() && db.is_none() {
+            text("not yet").font(theme::SMALL_STAT).color(theme::mute()).mt(6.0)
+        } else {
+            row()
+                .items_baseline()
+                .gap(6.0)
+                .mt(6.0)
+                .child(
+                    text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.first.model), da))
+                        .font(theme::SMALL_STAT)
+                        .color(if winner == Some(0) { texts[0] } else { theme::mute() }),
+                )
+                .child(text("/").font(theme::LABEL).color(theme::axis()))
+                .child(
+                    text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.second.model), db))
+                        .font(theme::SMALL_STAT)
+                        .color(if winner == Some(1) { texts[1] } else { theme::mute() }),
+                )
+        };
         let cell = col()
             .key(format!("compare/milestones/cell/{tier}"))
             .grow(1.0)
             .min_w(0.0)
             .child(text(tier.to_string()).font(theme::MONO_XXS).color(theme::axis()))
-            .child(
-                row()
-                    .items_baseline()
-                    .gap(6.0)
-                    .mt(6.0)
-                    .child(
-                        text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.first.model), da))
-                            .font(theme::SMALL_STAT)
-                            .color(if winner == Some(0) { colors[0] } else { theme::mute() }),
-                    )
-                    .child(text("/").font(theme::LABEL).color(theme::axis()))
-                    .child(
-                        text(counted_days(s, &format!("compare/milestones/{tier}/{}", m.second.model), db))
-                            .font(theme::SMALL_STAT)
-                            .color(if winner == Some(1) { colors[1] } else { theme::mute() }),
-                    ),
-            );
+            .child(value);
         strip = strip.child(cell);
     }
 
