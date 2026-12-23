@@ -10,10 +10,14 @@ are needed.
 - `<projects>/<folder>/<session>.jsonl` is one session's transcript. The folder
   name is the session's working folder with its path separators replaced by
   `-`; each line carries `cwd` itself, so the folder name is never decoded.
-- A model call is one assistant `message` line. Its `providerData` holds
-  `messageId` (the model response's id), `model` (the name used on the call),
-  `requestModelId` (the model picked in WorkBuddy), a normalised `usage` block
-  and the gateway's `rawUsage` payload.
+- A model call is one assistant `message` line, or for a step that calls
+  tools one `function_call` line. Its `providerData` holds `messageId` (the
+  model response's id), `model` (the name used on the call), `requestModelId`
+  (the model picked in WorkBuddy), a normalised `usage` block and the
+  gateway's `rawUsage` payload. A step with parallel tool calls writes one
+  `function_call` line per tool; they share the call's `messageId`, and only
+  one of them carries the usage block. Project chats are mostly tool-calling
+  steps and write no assistant `message` line for them.
 - Event identity is `(source=workbuddy, messageId)`, independent of file
   names, line order and timestamps. A line with no `messageId` falls back to
   its session id and its own line id.
@@ -41,10 +45,11 @@ TokenTrail keeps them apart:
 - `outputTokens` is the output as reported; `reasoning_tokens` is kept beside
   it and never added on top.
 
-Only assistant `message` lines with a usage block are counted. User messages,
-reasoning items, the context gauge (`context-usage`), terminal-state markers,
-titles, file snapshots and the `model-usage` and `credit-usage` lines a late
-billing update writes are skipped. A call whose counts are all zero is
+Only assistant `message` lines with a usage block and `function_call` lines
+with the call's usage are counted. User messages, reasoning items, the context
+gauge (`context-usage`), terminal-state markers, titles, file snapshots, tool
+results (`function_call_result`) and the `model-usage` and `credit-usage` lines
+a late billing update writes are skipped. A call whose counts are all zero is
 skipped. No count is estimated.
 
 ## Reading
@@ -68,9 +73,9 @@ what was already stored. A sync with nothing new writes nothing.
 - The app home is found from the home directory: `~/.workbuddy-ai`, or
   `%USERPROFILE%\.workbuddy-ai` on Windows. A home moved with
   `WORKBUDDY_CONFIG_DIR` is not followed.
-- Tool-using and subagent sessions, and models from makers other than the
-  three above, were not run on a device with TokenTrail. The harness writes
-  the same usage block for every model.
+- Subagent sessions and models from makers other than the three above were not
+  run on a device with TokenTrail. The harness writes the same usage block for
+  every model.
 - Call duration and time to first token are in WorkBuddy's rotating runtime
   logs, which are not read.
 
@@ -96,10 +101,12 @@ Hunyuan models (`hy4…`, `hunyuan…`) group under the Hunyuan family.
 
 ## Validation
 
-`cargo test -p tokentrail-core workbuddy` covers the token rules, the lines
-that are skipped, a half-written line, a replaced file, subagent transcripts,
-a machine without WorkBuddy, and the source's registration, on a fixture
-built from real transcripts with their text replaced.
+`cargo test -p tokentrail-core workbuddy` covers the token rules, assistant
+messages and tool-calling `function_call` steps, the lines that are skipped, a
+half-written line, a replaced file, the format re-read that picks up tool-call
+usage already on disk, subagent transcripts, a machine without WorkBuddy, and
+the source's registration, on a fixture built from real transcripts with their
+text replaced.
 
 An opt-in smoke test reads the local WorkBuddy files into a temporary
 database, checks a second read finds nothing, and, while WorkBuddy still keeps

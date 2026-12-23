@@ -1,13 +1,16 @@
 //! WorkBuddy AI keeps one JSONL transcript per session under
-//! ~/.workbuddy-ai/projects, and a model call is one assistant `message` line
-//! whose `providerData` holds the call's ids, model and usage. WorkBuddy's
-//! gateway reports every model in one shape: the input total includes cached
-//! tokens and cache writes, and the output includes reasoning.
+//! ~/.workbuddy-ai/projects, and a model call is one assistant `message` line,
+//! or for a tool-calling step one `function_call` line, whose `providerData`
+//! holds the call's ids, model and usage. A step with parallel tool calls
+//! writes one `function_call` per tool; all share the call's `messageId`, and
+//! only one of them carries the usage block. WorkBuddy's gateway reports every
+//! model in one shape: the input total includes cached tokens and cache writes,
+//! and the output includes reasoning.
 //!
-//! The other lines carry no usage: the context gauge, reasoning items and
-//! the bookkeeping types a session is stitched together from.
+//! The other lines carry no usage: the context gauge, reasoning items, tool
+//! results and the bookkeeping types a session is stitched together from.
 use crate::collectors::jsonl::{for_each_line, Int, Obj, Text};
-use crate::collectors::{clean_model, walk_ext};
+use crate::collectors::{clean_model, reread_once, walk_ext};
 use crate::models::{Source, UsageEvent};
 use crate::store::Store;
 use serde::Deserialize;
@@ -17,6 +20,11 @@ pub fn root(home: &Path) -> PathBuf {
     home.join(".workbuddy-ai/projects")
 }
 
+/// Bump FORMAT whenever what this collector stores changes; see
+/// `collectors::reread_once`. Format 2 counts usage on tool-calling
+/// `function_call` lines, not only assistant `message` lines.
+const FORMAT: i64 = 2;
+
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let root = root(home);
     if !root.exists() {
@@ -24,6 +32,7 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     }
     let files = walk_ext(&root, "jsonl");
     store.ingest(|b| {
+        reread_once(b, "workbuddy", FORMAT, "workbuddy")?;
         let offsets = b.offsets("workbuddy");
         for path in files {
             let key = path.display().to_string();
@@ -111,7 +120,12 @@ struct RawUsage {
 
 fn parse_line(line: &str, is_sub_path: bool) -> Option<UsageEvent> {
     let v: Line = serde_json::from_str(line).ok()?;
-    if v.type_.0.as_deref() != Some("message") || v.role.0.as_deref() != Some("assistant") {
+    let is_call = match v.type_.0.as_deref() {
+        Some("message") => v.role.0.as_deref() == Some("assistant"),
+        Some("function_call") => true,
+        _ => false,
+    };
+    if !is_call {
         return None;
     }
     let pd = v.provider_data.0?;
@@ -228,6 +242,13 @@ mod tests {
 
     const CALL: &str = r#"{"id":"i1","timestamp":1798057833723,"type":"message","role":"assistant","sessionId":"s","cwd":"/p","providerData":{"messageId":"m1","model":"hy4","requestModelId":"hy4std","usage":{"requests":1,"inputTokens":1000,"outputTokens":10,"totalTokens":1010,"inputTokensDetails":[{"cached_tokens":200}],"outputTokensDetails":[{"reasoning_tokens":4}]},"rawUsage":{"prompt_tokens":1000,"completion_tokens":10,"cache_creation_input_tokens":0,"prompt_cache_write_tokens":300}}}"#;
 
+    /// A tool-calling step writes its usage on one `function_call` line, with
+    /// no assistant `message` line for that step at all.
+    const TOOL_CALL: &str = r#"{"id":"i2","timestamp":1798057834723,"type":"function_call","callId":"TaskCreate_0","name":"TaskCreate","arguments":"{}","sessionId":"s","cwd":"/p","providerData":{"messageId":"m2","model":"hy4","requestModelId":"hy4std","usage":{"requests":1,"inputTokens":1000,"outputTokens":10,"totalTokens":1010,"inputTokensDetails":[{"cached_tokens":200}],"outputTokensDetails":[{"reasoning_tokens":4}]},"rawUsage":{"prompt_tokens":1000,"completion_tokens":10,"cache_creation_input_tokens":0,"prompt_cache_write_tokens":300}}}"#;
+
+    /// The other `function_call` lines of the same parallel step carry no usage.
+    const PARALLEL_TOOL_CALL: &str = r#"{"id":"i3","timestamp":1798057834724,"type":"function_call","callId":"TaskCreate_1","name":"TaskCreate","arguments":"{}","sessionId":"s","cwd":"/p","providerData":{"messageId":"m2","model":"hy4","requestModelId":"hy4std"}}"#;
+
     #[test]
     fn measured_counts_keep_cache_reads_and_writes_out_of_input() {
         let home = test_home("workbuddy");
@@ -293,6 +314,67 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_steps_are_calls_too() {
+        let ev = parse_line(TOOL_CALL, false).unwrap();
+        assert_eq!((ev.cache_write_tokens, ev.cache_read_tokens, ev.input_tokens), (300, 200, 500));
+        assert_eq!(ev.reasoning_tokens, Some(4));
+        assert_eq!(ev.source_event_id, "m2");
+        assert_eq!(ev.model.as_deref(), Some("hy4"));
+        // The rest of a parallel step's function_call lines carry no usage.
+        assert!(parse_line(PARALLEL_TOOL_CALL, false).is_none());
+        // Tool results never name a call.
+        let result = TOOL_CALL.replace("\"type\":\"function_call\"", "\"type\":\"function_call_result\"");
+        assert!(parse_line(&result, false).is_none());
+
+        let home = test_home("workbuddy-tool-call");
+        let store = test_store("workbuddy-tool-call");
+        let path = transcript(&home);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                CALL.replace("\"/p\"", "\"/Users/jack/proj\""),
+                TOOL_CALL.replace("\"/p\"", "\"/Users/jack/proj\""),
+                PARALLEL_TOOL_CALL.replace("\"/p\"", "\"/Users/jack/proj\""),
+            ),
+        )
+        .unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 2);
+        let rows = rows(&store);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].0, 1798057834723);
+        let (project, sub): (String, i64) = store
+            .read_conn()
+            .query_row("SELECT project, is_subagent FROM usage_event WHERE source_event_id = 'm2'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((project.as_str(), sub), ("/Users/jack/proj", 0));
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+    }
+
+    /// An install that synced before format 2 skipped the already-read
+    /// `function_call` lines; one re-read picks them up without duplicating
+    /// the calls it had stored.
+    #[test]
+    fn format_2_rereads_tool_call_steps_once() {
+        let home = test_home("workbuddy-format");
+        let store = test_store("workbuddy-format");
+        let path = transcript(&home);
+        std::fs::write(&path, format!("{CALL}\n")).unwrap();
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}{TOOL_CALL}\n")).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        store.set_offset("workbuddy", &path.display().to_string(), len);
+        store.set_watermark("workbuddy_format", 1);
+        assert_eq!(collect(&store, &home).unwrap(), 1);
+        assert_eq!(rows(&store).len(), 2);
+        assert_eq!(store.get_watermark("workbuddy_format"), FORMAT);
+        assert_eq!(collect(&store, &home).unwrap(), 0);
+    }
+
+    #[test]
     fn a_cache_write_leaves_the_uncached_input() {
         let ev = parse_line(CALL, false).unwrap();
         assert_eq!((ev.cache_write_tokens, ev.cache_read_tokens, ev.input_tokens), (300, 200, 500));
@@ -314,6 +396,9 @@ mod tests {
     fn lines_without_a_measured_call_are_skipped() {
         // a user message, even one that carries a call's fields
         assert!(parse_line(&CALL.replace("\"assistant\"", "\"user\""), false).is_none());
+        // a user message's function_call-like line does not count either
+        let user_tool = TOOL_CALL.replace("\"function_call\"", "\"message\"");
+        assert!(parse_line(&user_tool, false).is_none());
         // the usage line a late billing update writes for a call already read
         assert!(parse_line(&CALL.replace("\"type\":\"message\"", "\"type\":\"model-usage\""), false).is_none());
         // a call that used nothing
