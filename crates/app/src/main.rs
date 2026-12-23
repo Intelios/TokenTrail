@@ -2189,6 +2189,40 @@ mod tests {
         assert!(rt.find("families/share/tip").is_none());
     }
 
+    /// Hovering the family card's chart only brings in the hover band and
+    /// tooltip: its bars keep their place, so their entrance never replays.
+    #[test]
+    fn hovering_the_family_chart_keeps_its_bars_still() {
+        let mut rt = families_runtime(true);
+        scroll_down(&mut rt, 1);
+        settle(&mut rt);
+        assert!(!rt.animating(), "settled before hover");
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("family-chart/bar/")))
+            .expect("a daily bar")
+            .key
+            .unwrap();
+        let before = rt.presented(&bar).expect("the bar is drawn");
+        assert!(before.1 > 0.99, "the bars are in: {before:?}");
+
+        hover(&mut rt, "family-chart/hover");
+        assert!(rt.state.families.card.as_ref().unwrap().hover.is_some());
+        assert!(rt.find("family-chart/tip").is_some(), "the day's tooltip opens");
+        let during = rt.presented(&bar).expect("the bar is still drawn");
+        assert!((during.0[1] - before.0[1]).abs() < 0.5, "the bar stays put on hover: {before:?} -> {during:?}");
+        assert!(during.1 > 0.99, "the bar stays in on hover: {during:?}");
+
+        let (x, _) = rt.find("family-chart/hover").unwrap();
+        rt.pointer_move(x, 40.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.families.card.as_ref().unwrap().hover, None);
+        let after = rt.presented(&bar).expect("the bar is still drawn");
+        assert!((after.0[1] - before.0[1]).abs() < 0.5, "the bar stays put on leave: {before:?} -> {after:?}");
+        assert!(after.1 > 0.99, "the bar stays in on leave: {after:?}");
+    }
+
     #[test]
     fn the_family_chart_answers_the_pointer() {
         let mut rt = families_runtime(true);

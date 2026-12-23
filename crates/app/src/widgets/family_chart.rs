@@ -219,7 +219,8 @@ fn bars(
         .clip_y()
         .children(bars);
     // One glow for them all: one a bar is two hundred blurs a frame.
-    el().absolute(0.0, 0.0)
+    el().key("family-chart/bars-glow")
+        .absolute(0.0, 0.0)
         .w_full()
         .h(h)
         .clip_y()
