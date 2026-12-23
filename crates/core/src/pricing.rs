@@ -677,6 +677,25 @@ mod tests {
     }
 
     #[test]
+    fn workbuddy_models_price() {
+        // WorkBuddy writes the name on the call. Its free tier of Hy4 flash is
+        // the same model, so it carries the list price like any other source.
+        let kimi = rates_for("kimi-k3.2-flash").unwrap();
+        assert_eq!((kimi.input, kimi.output, kimi.cache_read), (0.3, 1.2, 0.006));
+        // The rest of its catalogue is on models.dev, its free tier of Hy4
+        // flash included, as the model it is.
+        let flash = rates_for("hy4-flash").unwrap();
+        assert_eq!((flash.input, flash.output, flash.cache_read), (0.07, 0.281, 0.003));
+        assert_eq!(rates_for("hy4-flash-free"), Some(flash));
+        let m4 = rates_for("minimax-m4").unwrap();
+        assert_eq!((m4.input, m4.output, m4.cache_read), (0.8, 3.1, 0.05));
+        // A model WorkBuddy lends from another maker keeps that maker's list price.
+        assert_eq!(rates_for("deepseek-v4.1-flash").map(|r| r.input), Some(0.3));
+        // The ids of its Fast and Max picks name no model of their own.
+        assert!(rates_for("max-model").is_none());
+    }
+
+    #[test]
     fn deepseek_v41_flash_prices() {
         // V4.1 Flash lists at $0.15/$0.60 off-peak and 2x at peak; the table
         // carries peak rates like the other deepseek entries. "deepseek-flash"

@@ -30,6 +30,9 @@ const FAMILY_RULES: &[(&str, &str)] = &[
     ("qwen", "Qwen"),
     ("glm", "GLM"),
     ("mimo", "MiMo"),
+    // Tencent Hunyuan: the Hy line, by its API and WorkBuddy's spellings
+    ("hunyuan", "Hunyuan"),
+    ("hy4", "Hunyuan"),
     // Minimax
     ("minimax", "Minimax"),
     ("abab", "Minimax"),
@@ -115,6 +118,10 @@ mod tests {
         assert_eq!(family_for("minimax-m3.1-flash"), "Minimax");
         assert_eq!(family_for("minimax/minimax-m3.1-flash"), "Minimax");
         assert_eq!(family_for("abab6.5s"), "Minimax");
+        assert_eq!(family_for("hunyuan-hy4"), "Hunyuan");
+        assert_eq!(family_for("hy4-flash-free"), "Hunyuan");
+        assert_eq!(family_for("tencent/hy4-preview"), "Hunyuan");
+        assert_eq!(family_for("hybrid-net"), "Other");
     }
 
     #[test]
