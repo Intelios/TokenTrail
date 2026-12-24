@@ -130,6 +130,7 @@ pub fn source_color(source: &str) -> Color {
         "wackchatter" => 0xc2ee4a,
         "wackcode" => 0x00c2c2,
         "workbuddy" => 0x2edb74,
+        "grok_build" => 0xe8e8e8,
         _ => 0x8a8578,
     })
 }
@@ -149,6 +150,7 @@ pub fn source_label(source: &str) -> &'static str {
         "wackchatter" => "wackchatter",
         "wackcode" => "wackcode",
         "workbuddy" => "workbuddy",
+        "grok_build" => "grok build",
         _ => "other",
     }
 }

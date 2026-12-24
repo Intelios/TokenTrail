@@ -65,6 +65,7 @@ fn main() {
         ("wackchatter", wackchatter::collect),
         ("wackcode", wackcode::collect),
         ("workbuddy", workbuddy::collect),
+        ("grok_build", grok_build::collect),
     ];
     for pass in ["cold", "warm"] {
         let all = Instant::now();

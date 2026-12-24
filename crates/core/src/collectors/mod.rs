@@ -4,6 +4,7 @@ pub mod codex;
 pub mod deepseek_harness;
 pub mod devin;
 pub mod gemini;
+pub mod grok_build;
 pub mod jsonl;
 pub mod opencode;
 pub mod vibe;
@@ -33,6 +34,7 @@ pub fn sync_all(store: &Store, home: &Path) -> Vec<IngestStats> {
         ("wackchatter", wackchatter::collect),
         ("wackcode", wackcode::collect),
         ("workbuddy", workbuddy::collect),
+        ("grok_build", grok_build::collect),
     ];
     runs.into_iter()
         .map(|(name, f)| match f(store, home) {
@@ -76,6 +78,13 @@ pub fn source_status(home: &Path) -> Vec<SourceStatus> {
     }));
     rows.extend(wackcode::roots(home).into_iter().map(|(name, p)| SourceStatus {
         source: Source::WackCode.as_str().into(),
+        display: name.into(),
+        path: p.display().to_string(),
+        found: p.exists(),
+    }));
+    // Grok Build and legacy Cursor are the one source, each daemon its own row.
+    rows.extend(grok_build::roots(home).into_iter().map(|(name, p)| SourceStatus {
+        source: Source::GrokBuild.as_str().into(),
         display: name.into(),
         path: p.display().to_string(),
         found: p.exists(),

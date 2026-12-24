@@ -2203,6 +2203,11 @@ fn settings_sources(now: i64) -> SourcesPage {
         row("opencode", &[("opencode", "~/.local/share/opencode", true)], kept(239, 118, 85, 0.0)),
         row("vibe", &[("vibe", "~/.vibe/logs/session", true)], kept(86, 46, 45, 0.0)),
         row("workbuddy", &[("workbuddy", "~/.workbuddy-ai/projects", true)], kept(4, 0, 0, 0.0)),
+        row(
+            "grok_build",
+            &[("grok build", "~/.grok/agent-host-daemon", true), ("cursor", "~/.cursor-agents", false)],
+            kept(4, 0, 0, 0.0),
+        ),
         row("gemini", &[("gemini cli", "~/.gemini/tmp", false)], None),
     ];
     SourcesPage {

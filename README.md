@@ -29,6 +29,7 @@ TokenTrail is a desktop app that reads the usage logs your AI coding tools alrea
 | DeepSeek Harness | Session logs, including subagents |
 | Vibe (Mistral) | Vibe 3 session journals, including subagents ([details](docs/vibe-integration.md)) |
 | WorkBuddy (Tencent) | Session transcripts, including subagents ([details](docs/workbuddy-integration.md)) |
+| Grok Build (formerly Cursor) | The agent-host daemon log, never its chats ([details](docs/grok-build-integration.md)) |
 | WackChatter | Its usage ledger and libraries ([details](docs/wackchatter-integration.md)) |
 | ZCode | Its local usage database |
 | Gemini CLI | Session history |

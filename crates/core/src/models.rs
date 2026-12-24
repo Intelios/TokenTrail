@@ -15,6 +15,7 @@ pub enum Source {
     WackChatter,
     WackCode,
     Workbuddy,
+    GrokBuild,
 }
 
 impl Source {
@@ -32,6 +33,7 @@ impl Source {
             Source::WackChatter => "wackchatter",
             Source::WackCode => "wackcode",
             Source::Workbuddy => "workbuddy",
+            Source::GrokBuild => "grok_build",
         }
     }
 
@@ -49,6 +51,7 @@ impl Source {
             Source::WackChatter => "WackChatter",
             Source::WackCode => "WackCode",
             Source::Workbuddy => "WorkBuddy",
+            Source::GrokBuild => "Grok Build",
         }
     }
 
@@ -68,6 +71,7 @@ impl Source {
             "wackchatter" => Some(Source::WackChatter),
             "wackcode" => Some(Source::WackCode),
             "workbuddy" => Some(Source::Workbuddy),
+            "grok_build" => Some(Source::GrokBuild),
             _ => None,
         }
     }
