@@ -388,13 +388,15 @@ mod tests {
         let cases = [
             ("devin/swe-2-max", Some(Brand::Cognition)),
             ("hy4:cloud", Some(Brand::Hunyuan)),
-            ("ergo:cloud", Some(Brand::Nova)),
+            ("ergo:cloud", Some(Brand::Ergo)),
+            ("Amazon-FMR/Ergo", Some(Brand::Ergo)),
+            ("bedrock/us.amazon.ergo-1.0", Some(Brand::Ergo)),
             ("beam:cloud", Some(Brand::Reflection)),
             ("longcat-2.5-preview-free", Some(Brand::Longcat)),
             ("meta/muse-ember-1.1:free", Some(Brand::Meta)),
             ("deepseek-v4.1-flash:1017-cloud", Some(Brand::Deepseek)),
             ("stealth/ox-alpha", None),
-            ("subq-savant-1.4", None),
+            ("subq-savant-1.4", Some(Brand::Subquadratic)),
         ];
         let now = aggregate::now_ms();
         let events: Vec<_> = cases.iter().map(|(m, _)| event(m, Source::Opencode, m, now - DAY, 100)).collect();

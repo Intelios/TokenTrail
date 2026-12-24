@@ -2217,8 +2217,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wackcore-catalog"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?branch=main#30b3d28fb5c47e708235d6abcacbab91a20b7160"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?branch=main#745445d3b38dd0c4953d82ef9296cd4f680723cb"
 dependencies = [
  "serde",
  "serde_json",
@@ -2228,13 +2228,13 @@ dependencies = [
 
 [[package]]
 name = "wackcore-identity"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?branch=main#30b3d28fb5c47e708235d6abcacbab91a20b7160"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?branch=main#745445d3b38dd0c4953d82ef9296cd4f680723cb"
 
 [[package]]
 name = "wackcore-logos"
-version = "0.1.0"
-source = "git+https://github.com/Intelios/WackCore?branch=main#30b3d28fb5c47e708235d6abcacbab91a20b7160"
+version = "1.0.0"
+source = "git+https://github.com/Intelios/WackCore?branch=main#745445d3b38dd0c4953d82ef9296cd4f680723cb"
 dependencies = [
  "regex",
 ]
