@@ -1364,9 +1364,10 @@ impl State {
         }
     }
 
-    /// Show `page` from the nav. Its own word while one of its cards is open
-    /// goes back to the list fresh at the top — unlike "← all models", which
-    /// keeps the list where it was scrolled. The back history starts over.
+    /// Show `page` from the nav. A card left open — on this page, or on the
+    /// page being left — goes back to the list fresh at the top, unlike
+    /// "← all models", which keeps the list where it was scrolled. The back
+    /// history starts over.
     pub fn go(&mut self, page: Page, tx: &mut Tx) {
         // Any nav word leaves a deep link behind; the link handler sets its own
         // after `go`.
@@ -1380,6 +1381,13 @@ impl State {
                 self.counter = None;
             }
             return;
+        }
+        // Leaving a card for another page: coming back shows the list at its
+        // top, as this page's own nav word would have.
+        if self.place() != Place::Page(self.page) {
+            let leaving = self.page;
+            self.leave();
+            tx.scroll_to_instant(format!("page/{}", leaving.label()), 0.0, 0.0);
         }
         self.history.clear();
         self.page = page;

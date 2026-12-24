@@ -1233,6 +1233,65 @@ mod tests {
         assert!((at_back - scrolled).abs() < 1.0, "the back link keeps the list at {scrolled}, not {at_back}");
     }
 
+    /// Leaving a card for another page, then coming back, shows the list at
+    /// its top with no card open — the same as clicking that page's own word.
+    #[test]
+    fn leaving_a_card_for_another_page_comes_back_to_the_list_at_the_top() {
+        let leave_and_return = |rt: &mut Runtime<State>, page: Page, list_key: &str| {
+            click(rt, "nav/activity");
+            settle(rt);
+            assert_eq!(rt.state.page, Page::Activity);
+            click(rt, &format!("nav/{}", page.label()));
+            settle(rt);
+            assert_eq!(rt.state.page, page);
+            assert_eq!(rt.state.place(), state::Place::Page(page), "coming back shows the list");
+            assert!(rt.state.history.is_empty());
+            let at = rt.scroll_offset_f64(list_key).unwrap().1;
+            assert_eq!(at, 0.0, "the list opens at its top, not {at}");
+        };
+
+        let mut rt = models_runtime();
+        let (x, y) = rt.find("models/head").unwrap();
+        for _ in 0..12 {
+            rt.wheel_xy(x, y, 0.0, -120.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let scrolled = rt.scroll_offset_f64("page/models").unwrap().1;
+        assert!(scrolled > 400.0, "the list scrolled ({scrolled})");
+        click(&mut rt, "models/row/claude-opus-4-6");
+        rt.update(|s, _| {
+            s.models.snap = Some(state::CardSnap {
+                model: "claude-opus-4-6".into(),
+                range: Range::All,
+                card: Some(Arc::new(fixture::model_card_for(Range::All))),
+            })
+        });
+        settle(&mut rt);
+        assert!(rt.state.models.card.is_some());
+        leave_and_return(&mut rt, Page::Models, "page/models");
+        assert!(rt.state.models.card.is_none(), "the model card stayed closed");
+
+        let mut rt = families_runtime(false);
+        scroll_down(&mut rt, 8);
+        let card = fixture::family_card_for(Range::All);
+        rt.update(move |s, _| {
+            s.open_family(card.family.clone());
+            state::land_family_card(s, (card.family.clone(), Range::All, Ok(Some(card))));
+        });
+        settle(&mut rt);
+        assert!(rt.state.families.card.is_some());
+        leave_and_return(&mut rt, Page::Families, "page/families");
+        assert!(rt.state.families.card.is_none(), "the family card stayed closed");
+
+        let mut rt = projects_runtime();
+        scroll_down(&mut rt, 8);
+        open_project_card(&mut rt, TT);
+        assert!(rt.state.projects.card.is_some());
+        leave_and_return(&mut rt, Page::Projects, "page/projects");
+        assert!(rt.state.projects.card.is_none(), "the project card stayed closed");
+    }
+
     #[test]
     fn escape_the_back_button_and_the_nav_word_leave_a_card() {
         let mut rt = models_runtime();
