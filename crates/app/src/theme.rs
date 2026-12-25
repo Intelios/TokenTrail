@@ -177,6 +177,7 @@ pub fn family_stops(family: &str, rank: usize) -> Vec<Color> {
         "SWE" => flat(0x5e6ad2),
         "Minimax" | "MiniMax" => flat(0xff3763),
         "Hunyuan" => flat(0x0052d9),
+        "Ergo" => flat(0xff6200),
         _ => flat(MODEL_PALETTE[rank % MODEL_PALETTE.len()]),
     }
 }

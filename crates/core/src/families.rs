@@ -33,6 +33,8 @@ const FAMILY_RULES: &[(&str, &str)] = &[
     // Tencent Hunyuan: the Hy line, by its API and WorkBuddy's spellings
     ("hunyuan", "Hunyuan"),
     ("hy4", "Hunyuan"),
+    // Amazon Ergo: the Ergo line, as its own ids and Bedrock's spellings
+    ("ergo", "Ergo"),
     // Minimax
     ("minimax", "Minimax"),
     ("abab", "Minimax"),
@@ -59,11 +61,38 @@ pub fn family_for(model: &str) -> &'static str {
     let norm = normalize_model(model);
     let base = norm.as_str();
     for (prefix, family) in FAMILY_RULES {
-        if base.starts_with(prefix) {
+        let matched = if *prefix == "ergo" { is_ergo(base) } else { base.starts_with(prefix) };
+        if matched {
             return family;
         }
     }
     "Other"
+}
+
+/// Amazon's Ergo ids, by the same rule as its logo: "ergo" is also a word, so
+/// it names a model only at an id's start or behind Amazon's own prefix, with
+/// a version or tag after it (`ergo-1.0`, `amazon-ergo-1.0`, `us.amazon.ergo-1.0`).
+fn is_ergo(base: &str) -> bool {
+    let after_ok = |rest: &str| {
+        rest.is_empty()
+            || rest.starts_with(':')
+            || rest.chars().next().is_some_and(char::is_whitespace)
+            || rest.strip_prefix('-').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    base.match_indices("ergo").any(|(i, _)| {
+        if !after_ok(&base[i + 4..]) {
+            return false;
+        }
+        let before = &base[..i];
+        if before.is_empty() || before.ends_with('.') || before.ends_with('/') {
+            return true;
+        }
+        let before = before.trim_end_matches(|c: char| " -_. /".contains(c));
+        let Some(head) = before.strip_suffix("amazon") else {
+            return false;
+        };
+        head.is_empty() || !head.as_bytes()[head.len() - 1].is_ascii_alphanumeric()
+    })
 }
 
 /// The canonical display spelling of a family, matched case-insensitively so a
@@ -125,6 +154,23 @@ mod tests {
     }
 
     #[test]
+    fn amazon_ergo() {
+        assert_eq!(family_for("ergo-1.0"), "Ergo");
+        assert_eq!(family_for("ergo:cloud"), "Ergo");
+        assert_eq!(family_for("ergo-2.0"), "Ergo");
+        assert_eq!(family_for("amazon-ergo-1.0"), "Ergo");
+        assert_eq!(family_for("Amazon Ergo 1.0"), "Ergo");
+        assert_eq!(family_for("Amazon-FMR/Ergo"), "Ergo");
+        assert_eq!(family_for("bedrock/us.amazon.ergo-1.0"), "Ergo");
+        assert_eq!(family_for("global.amazon.ergo-1.0"), "Ergo");
+        assert_eq!(family_for("ergo"), "Ergo");
+        assert_eq!(family_for("ergonomic-7b"), "Other");
+        assert_eq!(family_for("ergo-unknown"), "Other");
+        assert_eq!(family_for("my-ergo-1"), "Other");
+        assert_eq!(family_for("cogito-ergo"), "Other");
+    }
+
+    #[test]
     fn meta_mistral_grok() {
         assert_eq!(family_for("llama-4-maverick"), "Meta");
         assert_eq!(family_for("Llama-4-Scout"), "Meta");
@@ -159,6 +205,7 @@ mod tests {
         assert_eq!(canonical_family_name("Claude"), Some("Claude"));
         assert_eq!(canonical_family_name("GPT"), Some("GPT"));
         assert_eq!(canonical_family_name("minimax"), Some("Minimax"));
+        assert_eq!(canonical_family_name("ergo"), Some("Ergo"));
         assert_eq!(canonical_family_name(" other "), Some("Other"));
         assert_eq!(canonical_family_name("Claude Family"), None);
         assert_eq!(canonical_family_name(""), None);
