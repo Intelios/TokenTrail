@@ -279,6 +279,14 @@ const SCENES: &[Scene] = &[
         s.families.page = Some(Arc::new(page));
     }),
     ("family-card", |s| family_card_scene(s, Range::All)),
+    ("family-card-handovers", |s| {
+        family_card_scene(s, Range::All);
+        s.open_handover_editor();
+        s.use_first_day_handovers();
+        if let Some(edit) = s.families.card.as_mut().and_then(|ui| ui.handover_edit.as_mut()) {
+            edit.pick = edit.rows.first().map(|h| h.model.clone());
+        }
+    }),
     ("model-card", |s| card_scene(s, Range::All, false, None)),
     ("model-card-layers", |s| card_scene(s, Range::All, true, Some(104))),
     ("model-card-30d", |s| card_scene(s, Range::D30, false, Some(12))),
@@ -823,6 +831,8 @@ fn family_card_scene(s: &mut State, range: Range) {
         hover: None,
         project_sort: state::FamilyProjectSort::Tokens,
         search: rune::TextEdit::default(),
+        handover_date: rune::TextEdit::default(),
+        handover_edit: None,
     });
     s.families.snap = Some(state::FamilyCardSnap { family: card.family.clone(), range, card: Some(Arc::new(card)) });
 }
@@ -1050,6 +1060,8 @@ mod tests {
                 hover: None,
                 project_sort: state::FamilyProjectSort::Tokens,
                 search: rune::TextEdit::default(),
+                handover_date: rune::TextEdit::default(),
+                handover_edit: None,
             });
             s.families.snap = Some(state::FamilyCardSnap { family: card.family.clone(), range: Range::All, card: Some(Arc::new(card)) });
         }
@@ -2296,6 +2308,259 @@ mod tests {
             state::land_family_card(s, (card.family.clone(), Range::All, Ok(Some(card))));
         });
         assert!(rt.state.families.card.as_ref().unwrap().hover.is_some(), "hover survives a refresh");
+    }
+
+    #[test]
+    fn the_handover_editor_drafts_add_remove_and_cancel() {
+        let mut rt = families_runtime(true);
+        click_in_view(&mut rt, "family-card/handovers/edit");
+        assert!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .is_some()
+        );
+        assert!(rt.find("family-card/handovers/editor").is_some());
+        click_in_view(&mut rt, "family-card/handovers/customize");
+        assert_eq!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap()
+                .mode,
+            state::HandoverEditMode::Manual
+        );
+        let model = {
+            let card = rt.state.families.card_page().unwrap();
+            let edit = rt
+                .state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap();
+            card.model_starts
+                .iter()
+                .find(|m| !edit.rows.iter().any(|h| h.model == m.model))
+                .map(|m| m.model.clone())
+                .unwrap()
+        };
+        click_in_view(&mut rt, &format!("family-card/handovers/add/{model}"));
+        assert!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|h| h.model == model)
+        );
+        settle(&mut rt);
+        click_in_view(&mut rt, &format!("family-card/handovers/remove/{model}"));
+        assert!(
+            !rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|h| h.model == model)
+        );
+        click_in_view(&mut rt, "family-card/handovers/cancel");
+        assert!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .is_none()
+        );
+        assert!(rt.state.shared.queued().is_empty(), "cancel writes nothing");
+    }
+
+    #[test]
+    fn handover_done_queues_the_manual_list_and_the_draft_survives_range() {
+        let mut rt = families_runtime(true);
+        click_in_view(&mut rt, "family-card/handovers/edit");
+        click_in_view(&mut rt, "family-card/handovers/first-days");
+        let rows = rt
+            .state
+            .families
+            .card
+            .as_ref()
+            .unwrap()
+            .handover_edit
+            .as_ref()
+            .unwrap()
+            .rows
+            .clone();
+        assert!(!rows.is_empty());
+        assert!(rt.state.shared.queued().is_empty());
+
+        for _ in 0..10 {
+            rt.wheel_xy(620.0, 400.0, 0.0, 500.0);
+            rt.frame(1.0 / 60.0);
+        }
+        click_in_view(&mut rt, "family-card/range/30d");
+        let ui = rt.state.families.card.as_ref().unwrap();
+        assert_eq!(ui.range, Range::D30);
+        assert_eq!(ui.handover_edit.as_ref().unwrap().rows, rows);
+
+        click_in_view(&mut rt, "family-card/handovers/done");
+        assert!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .is_none()
+        );
+        let queued = rt.state.shared.queued();
+        assert_eq!(queued.len(), 1);
+        match &queued[0] {
+            service::Command::SetFamilyHandovers {
+                family,
+                custom,
+                handovers,
+            } => {
+                assert_eq!(family, "Claude");
+                assert!(*custom);
+                let want: Vec<_> = rows
+                    .iter()
+                    .map(|h| tt_core::store::StoredHandover {
+                        model: h.model.clone(),
+                        date: h.date.clone(),
+                    })
+                    .collect();
+                assert_eq!(handovers, &want);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handover_chart_placement_uses_the_hovered_day() {
+        let mut rt = families_runtime(true);
+        click_in_view(&mut rt, "family-card/handovers/edit");
+        click_in_view(&mut rt, "family-card/handovers/customize");
+        settle(&mut rt);
+        let model = rt
+            .state
+            .families
+            .card
+            .as_ref()
+            .unwrap()
+            .handover_edit
+            .as_ref()
+            .unwrap()
+            .rows
+            .first()
+            .unwrap()
+            .model
+            .clone();
+        click_in_view(&mut rt, &format!("family-card/handovers/place/{model}"));
+        assert_eq!(
+            rt.state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap()
+                .pick
+                .as_deref(),
+            Some(model.as_str())
+        );
+
+        for _ in 0..10 {
+            rt.wheel_xy(620.0, 400.0, 0.0, 500.0);
+            rt.frame(1.0 / 60.0);
+        }
+        scroll_down(&mut rt, 1);
+        hover(&mut rt, "family-chart/hover");
+        let k = rt.state.families.card.as_ref().unwrap().hover.unwrap();
+        let expected = {
+            let card = rt.state.families.card_page().unwrap();
+            let edit = rt
+                .state
+                .families
+                .card
+                .as_ref()
+                .unwrap()
+                .handover_edit
+                .as_ref()
+                .unwrap();
+            let cols = card.columns_for(&edit.rows);
+            let i = match cols[k] {
+                tt_core::pages::Column::Day(i) => i,
+                tt_core::pages::Column::Quiet { first, days } => first + days - 1,
+            };
+            card.days[i].date.clone()
+        };
+        click(&mut rt, "family-chart/hover");
+        let edit = rt
+            .state
+            .families
+            .card
+            .as_ref()
+            .unwrap()
+            .handover_edit
+            .as_ref()
+            .unwrap();
+        assert_eq!(edit.pick, None);
+        assert!(edit.dirty);
+        assert_eq!(
+            edit.rows.iter().find(|h| h.model == model).unwrap().date,
+            expected
+        );
+    }
+
+    #[test]
+    fn handover_editor_rows_settle_without_overlapping() {
+        let mut rt = families_runtime(true);
+        click_in_view(&mut rt, "family-card/handovers/edit");
+        click_in_view(&mut rt, "family-card/handovers/first-days");
+        settle(&mut rt);
+        let mut rows: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("family-card/handovers/row/"))
+            })
+            .map(|e| e.rect)
+            .collect();
+        rows.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert!(rows.len() > 1, "the editor lists the family's models");
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0][1] + pair[0][3] <= pair[1][1] + 0.5,
+                "rows overlap: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 
     #[test]

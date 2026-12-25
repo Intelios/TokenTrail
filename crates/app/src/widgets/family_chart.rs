@@ -2,11 +2,15 @@
 //! handover markers, a running total on its own axis and a 7-day average.
 //! Idle runs fold into quiet columns, as on the other cards.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Anim, Color, Edge, El, LineCap, Path, Shape, Transition, canvas, col, el, row, text};
+use rune::{
+    Align, Anim, Color, Cursor, Edge, El, LineCap, Path, Shape, Transition, canvas, col, el, row,
+    text,
+};
 use tt_core::pages::Column;
 use tt_core::pages::family::{FamilyDay, Handover};
 use tt_core::pages::family_card::FamilyCard;
@@ -31,9 +35,11 @@ pub fn view(
     text_color: Color,
     layers: Layers,
     hover: Option<usize>,
+    handovers: &[Handover],
+    placing: bool,
 ) -> El {
     let days = &card.days;
-    let geo = Geometry::new(card.columns());
+    let geo = Geometry::new(card.columns_for(handovers));
     if geo.cols.is_empty() {
         return col()
             .key("family-chart")
@@ -122,12 +128,19 @@ pub fn view(
         ));
     }
     if layers.handovers {
-        plot = plot.children(handover_marks(&card.handovers, days, &geo, color));
+        plot = plot.children(handover_marks(handovers, days, &geo, color));
     }
     if let Some(k) = hover {
         plot = plot.child(tooltip(days, &geo, k));
     }
-    plot = plot.child(columns::pointer("family-chart", &geo, H, set_hover));
+    let pointer = columns::pointer("family-chart", &geo, H, set_hover);
+    plot = plot.child(if placing {
+        pointer
+            .cursor(Cursor::Crosshair)
+            .on_press(|s: &mut State, _: &mut rune::Tx| s.place_handover_hover())
+    } else {
+        pointer
+    });
 
     let mut chart = row()
         .key("family-chart/chart")
@@ -236,6 +249,10 @@ fn handover_marks(
     let mut marks = Vec::new();
     let mut last_label = -10.0_f32;
     let mut lane = 0;
+    let mut per_date: HashMap<&str, usize> = HashMap::new();
+    for h in handovers {
+        *per_date.entry(h.date.as_str()).or_default() += 1;
+    }
     for h in handovers {
         // The lead can change hands on an idle day, as older days leave its
         // window, so a handover may stand on a quiet column.
@@ -247,8 +264,13 @@ fn handover_marks(
             continue;
         };
         let fx = geo.center(k) / VW;
+        let key = if per_date.get(h.date.as_str()).copied().unwrap_or(0) > 1 {
+            format!("family-chart/handover/{}/{}", h.date, h.model)
+        } else {
+            format!("family-chart/handover/{}", h.date)
+        };
         let mut mark = el()
-            .key(format!("family-chart/handover/{}", h.date))
+            .key(key)
             .absolute_frac(fx, 0.0)
             .w(1.0)
             .h(H)

@@ -132,6 +132,25 @@ impl History {
             .min()
     }
 
+    /// Every model of a family with its first recorded day, oldest first.
+    pub fn model_starts(&self, family: &str) -> Vec<FamilyModelStart> {
+        let mut out: Vec<FamilyModelStart> = self
+            .by_model
+            .iter()
+            .filter(|(m, _)| families::family_for(m) == family)
+            .map(|(model, days)| FamilyModelStart {
+                model: model.clone(),
+                first_date: days.keys().next().cloned(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.first_date
+                .cmp(&b.first_date)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        out
+    }
+
     /// Named families by all-time tokens, then `Other` last. This is the rank
     /// unbranded families keep for colour, regardless of the range shown.
     pub fn colour_order(&self) -> Vec<String> {
@@ -218,10 +237,18 @@ impl FamilyDay {
 }
 
 /// A model that led a family after the holding rule was met.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handover {
     pub date: String,
     pub model: String,
+}
+
+/// One model in a family and its first recorded day, for the manual
+/// handover picker. Unlike `FamilyModel.first_ts`, this is all-time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyModelStart {
+    pub model: String,
+    pub first_date: Option<String>,
 }
 
 /// The source timestamps a family's stats row gives for one model.

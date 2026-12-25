@@ -12,7 +12,7 @@ use tt_core::pages::compare::{
     PlaceShare, Places, ProjectPlace, Race, RaceColumn, RaceGap, Side, SideTiming, Speed, SpeedPair, Spend, NameTokens,
 };
 use tt_core::pages::families::{families_page, FamiliesPage, FamilyRow};
-use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, Handover};
+use tt_core::pages::family::{FamilyDay, FamilyDayModel, FamilyHarness, FamilyModel, FamilyModelDay, FamilyModelStart, Handover};
 use tt_core::pages::family_card::{family_card, FamilyCard, FamilyProject};
 use tt_core::pages::model_card::{model_card, CardHarness, CardProject, ModelCard};
 use tt_core::names::ModelNames;
@@ -684,6 +684,17 @@ pub fn family_card_for(range: Range) -> FamilyCard {
     }
     harnesses.sort_by_key(|h| std::cmp::Reverse(h.tokens));
     let peak = row.days.iter().enumerate().max_by_key(|(_, d)| d.tokens).map(|(i, d)| (d.date.clone(), d.tokens, i));
+    let handovers = vec![Handover {
+        date: row.days.iter().rev().nth(18).map(|d| d.date.clone()).unwrap_or_default(),
+        model: models.iter().max_by_key(|m| m.tokens).map(|m| m.model.clone()).unwrap_or_default(),
+    }];
+    let model_starts = models
+        .iter()
+        .map(|m| FamilyModelStart {
+            model: m.model.clone(),
+            first_date: m.days.iter().find(|d| d.tokens > 0).map(|d| d.date.clone()),
+        })
+        .collect();
     FamilyCard {
         family: row.family.clone(),
         is_other: row.is_other,
@@ -701,10 +712,11 @@ pub fn family_card_for(range: Range) -> FamilyCard {
         last_ts: Some(now),
         peak_day: peak.as_ref().map(|p| p.0.clone()),
         peak_day_tokens: peak.as_ref().map(|p| p.1).unwrap_or(0),
-        handovers: vec![Handover {
-            date: row.days.iter().rev().nth(18).map(|d| d.date.clone()).unwrap_or_default(),
-            model: models.iter().max_by_key(|m| m.tokens).map(|m| m.model.clone()).unwrap_or_default(),
-        }],
+        handovers: handovers.clone(),
+        auto_handovers: handovers,
+        manual_handovers: Vec::new(),
+        handovers_manual: false,
+        model_starts,
         days: row.days.clone(),
         models,
         harnesses,

@@ -19,7 +19,7 @@ use tt_core::models::IngestStats;
 use tt_core::names::NameChange;
 use tt_core::pages::project_folders::FolderChange;
 use tt_core::prices::{self, Answer};
-use tt_core::store::{Store, Undo};
+use tt_core::store::{Store, StoredHandover, Undo};
 use tt_core::{collectors, tt1_import, wackchatter};
 
 /// Full scan on launch, then an incremental pass every 30 seconds, as TT1.
@@ -96,6 +96,12 @@ pub enum Command {
     PinProjectColor { project: String, color: Option<String> },
     /// Replace a project's stack tags.
     SetProjectStack { project: String, stack: Vec<String> },
+    /// Replace a family's manual handovers and whether they are active.
+    SetFamilyHandovers {
+        family: String,
+        custom: bool,
+        handovers: Vec<StoredHandover>,
+    },
     /// Open WackChatter's verified frontend for this library. Not a store
     /// write: the service hands it to a short worker and reports the result.
     /// `character` opens it on them.
@@ -111,6 +117,9 @@ pub fn apply(store: &Store, command: &Command) -> Result<(), String> {
             store.clear_project_color(project).map(|_| ()).map_err(|e| format!("clear project color: {e}"))
         }
         Command::SetProjectStack { project, stack } => store.set_project_stack(project, stack),
+        Command::SetFamilyHandovers { family, custom, handovers } => {
+            store.set_family_handovers(family, *custom, handovers)
+        }
         Command::Change(Change::Names(change)) => store.change_names(change),
         Command::Change(Change::Folders(change)) => store.change_folders(change),
         // Not writes of one value: `apply_all` sees to these itself.
@@ -624,6 +633,45 @@ mod tests {
         assert_eq!(shared.applied.load(Ordering::SeqCst), 4);
         // Nothing queued: the wait ends at its deadline.
         assert!(shared.wait_commands(Instant::now() + Duration::from_millis(5)).is_empty());
+    }
+
+    #[test]
+    fn handover_commands_write_and_clear_the_manual_list() {
+        let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+        let shared = Arc::new(Shared::default());
+        let rows = vec![
+            StoredHandover {
+                model: "claude-a".into(),
+                date: "2026-01-01".into(),
+            },
+            StoredHandover {
+                model: "claude-b".into(),
+                date: "2026-02-01".into(),
+            },
+        ];
+        shared.send(Command::SetFamilyHandovers {
+            family: "Claude".into(),
+            custom: true,
+            handovers: rows.clone(),
+        });
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            tt_core::store::StoredHandovers { custom: true, rows }
+        );
+        assert_eq!(shared.generation.load(Ordering::SeqCst), 1);
+
+        shared.send(Command::SetFamilyHandovers {
+            family: "Claude".into(),
+            custom: false,
+            handovers: Vec::new(),
+        });
+        apply_all(&shared, &store, shared.wait_commands(Instant::now()));
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            tt_core::store::StoredHandovers::default()
+        );
+        assert_eq!(shared.generation.load(Ordering::SeqCst), 2);
     }
 
     #[test]

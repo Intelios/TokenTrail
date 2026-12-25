@@ -75,9 +75,22 @@ pub enum Column {
 /// outside), with every idle run of [`MIN_QUIET_RUN`] days or more folded
 /// into one quiet column. Empty when no day is active.
 pub fn fold_quiet(active: &[bool]) -> Vec<Column> {
-    let (Some(first), Some(last)) = (active.iter().position(|&a| a), active.iter().rposition(|&a| a)) else {
+    let (Some(first), Some(last)) = (
+        active.iter().position(|&a| a),
+        active.iter().rposition(|&a| a),
+    ) else {
         return Vec::new();
     };
+    fold_quiet_between(active, first, last)
+}
+
+/// `fold_quiet` over an explicit span, so a caller can keep a marker that
+/// sits beyond the first or last active day (a release date before the
+/// user's first use, say) inside the chart.
+pub(crate) fn fold_quiet_between(active: &[bool], first: usize, last: usize) -> Vec<Column> {
+    if first > last || last >= active.len() {
+        return Vec::new();
+    }
     let mut cols = Vec::new();
     let mut i = first;
     while i <= last {

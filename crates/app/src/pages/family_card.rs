@@ -4,14 +4,15 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use rune::{Align, Color, Cursor, Cx, El, GridTrack, col, el, row, text};
+use rune::{Align, Color, Cursor, Cx, El, GridTrack, TextEdit, Tx, col, el, row, text, text_input};
+use tt_core::pages::family::Handover;
 use tt_core::pages::family_card::FamilyCard;
 
 use crate::format;
 use crate::pages::models::range_text;
 use crate::pages::overview::waiting;
 use crate::shell::{figure, nav_word, rise};
-use crate::state::{FamilyCardUi, FamilyProjectSort, MODEL_RANGES, State};
+use crate::state::{FamilyCardUi, FamilyProjectSort, HandoverEditMode, MODEL_RANGES, State};
 use crate::theme::{self, GUTTER};
 use crate::widgets::family_chart::{self, Layers};
 use crate::widgets::glyphs::{self, Fact};
@@ -394,6 +395,12 @@ fn daily(ui: &FamilyCardUi, card: &FamilyCard, color: Color, text_color: Color) 
         running_total: ui.running_total,
         rolling: ui.rolling,
     };
+    let (handovers, placing) = match ui.handover_edit.as_ref() {
+        Some(edit) if edit.mode == HandoverEditMode::Manual => {
+            (edit.rows.as_slice(), edit.pick.is_some())
+        }
+        _ => (card.handovers.as_slice(), false),
+    };
     col()
         .key("family-card/daily")
         .w_full()
@@ -435,12 +442,335 @@ fn daily(ui: &FamilyCardUi, card: &FamilyCard, color: Color, text_color: Color) 
                             Color::WHITE,
                             Color::WHITE,
                             |c| c.rolling = !c.rolling,
-                        )),
+                        ))
+                        .child(handover_edit_link(ui, card)),
                 ),
         )
         .child(family_chart::view(
-            card, color, text_color, layers, ui.hover,
+            card, color, text_color, layers, ui.hover, handovers, placing,
         ))
+        .child(handover_editor(ui, card, color, text_color))
+}
+
+fn handover_edit_link(ui: &FamilyCardUi, card: &FamilyCard) -> El {
+    if card.is_other {
+        return el();
+    }
+    let editing = ui.handover_edit.is_some();
+    text(if editing { "cancel" } else { "edit" })
+        .key("family-card/handovers/edit")
+        .font(theme::LABEL)
+        .color(theme::soft())
+        .hover_brightness(1.4)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .on_press(move |s: &mut State, _: &mut Tx| {
+            if editing {
+                s.close_handover_editor(false);
+            } else {
+                s.open_handover_editor();
+            }
+        })
+}
+
+fn editor_link(key: String, label: &str) -> El {
+    text(label.to_string())
+        .key(key)
+        .font(theme::LABEL)
+        .color(theme::soft())
+        .hover_brightness(1.4)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .nowrap()
+}
+
+fn editor_chip(key: String, label: String) -> El {
+    row()
+        .key(key)
+        .h(28.0)
+        .px(12.0)
+        .radius(14.0)
+        .items_center()
+        .fill(Color::WHITE.alpha(0.075))
+        .hover_fill(Color::WHITE.alpha(0.15))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(label.clone())
+        .child(text(label).font(theme::LABEL).color(theme::text()).nowrap())
+}
+
+fn editor_done() -> El {
+    row()
+        .key("family-card/handovers/done")
+        .h(30.0)
+        .px(16.0)
+        .radius(15.0)
+        .items_center()
+        .fill(Color::WHITE)
+        .drop_shadow(0.0, 0.0, 22.0, Color::WHITE.alpha(0.28))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label("done")
+        .on_press(|s: &mut State, _: &mut Tx| s.close_handover_editor(true))
+        .child(
+            text("done")
+                .font(theme::COMMIT)
+                .color(Color::BLACK)
+                .nowrap(),
+        )
+}
+
+fn handover_editor(ui: &FamilyCardUi, card: &FamilyCard, color: Color, text_color: Color) -> El {
+    let Some(edit) = ui.handover_edit.as_ref() else {
+        return el();
+    };
+    let manual = edit.mode == HandoverEditMode::Manual;
+    let mut actions = row().gap(14.0).items_center();
+    if manual {
+        actions = actions.child(
+            editor_link("family-card/handovers/reset".into(), "reset to auto")
+                .on_press(|s: &mut State, _: &mut Tx| s.reset_handovers_to_auto()),
+        );
+    } else {
+        actions = actions
+            .child(
+                editor_link("family-card/handovers/customize".into(), "customize")
+                    .on_press(|s: &mut State, _: &mut Tx| s.customize_handovers()),
+            )
+            .child(
+                editor_link("family-card/handovers/first-days".into(), "use first days")
+                    .on_press(|s: &mut State, _: &mut Tx| s.use_first_day_handovers()),
+            );
+    }
+    let mut panel = col()
+        .key("family-card/handovers/editor")
+        .w_full()
+        .pt(26.0)
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(16.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text("handovers").font(theme::CAPTION).color(theme::dim()))
+                        .child(
+                            text(if manual { "manual" } else { "automatic" })
+                                .font(theme::MONO_XS)
+                                .color(if manual { text_color } else { theme::dim() }),
+                        ),
+                )
+                .child(actions),
+        );
+    if let Some(model) = &edit.pick {
+        panel = panel.child(
+            text(format!("click a day for {model}"))
+                .font(theme::LABEL)
+                .color(text_color),
+        );
+    }
+    let mut rows = col().key("family-card/handovers/rows").w_full().gap(2.0);
+    if edit.rows.is_empty() {
+        rows = rows.child(
+            text(if manual {
+                "no manual handovers yet"
+            } else {
+                "no automatic handovers"
+            })
+            .font(theme::LABEL)
+            .color(theme::dim())
+            .py(8.0),
+        );
+    }
+    for h in &edit.rows {
+        rows = rows.child(handover_row(ui, h, edit.mode, color, text_color));
+    }
+    panel = panel.child(rows);
+    if manual {
+        panel = panel.child(handover_add(card, &edit.rows));
+    }
+    panel.child(
+        row().gap(8.0).mt(4.0).child(editor_done()).child(
+            editor_chip("family-card/handovers/cancel".into(), "cancel".into())
+                .on_press(|s: &mut State, _: &mut Tx| s.close_handover_editor(false)),
+        ),
+    )
+}
+
+fn handover_row(
+    ui: &FamilyCardUi,
+    h: &Handover,
+    mode: HandoverEditMode,
+    color: Color,
+    text_color: Color,
+) -> El {
+    let manual = mode == HandoverEditMode::Manual;
+    let editing = ui
+        .handover_edit
+        .as_ref()
+        .is_some_and(|edit| edit.date_editing.as_deref() == Some(h.model.as_str()));
+    let picked = ui
+        .handover_edit
+        .as_ref()
+        .is_some_and(|edit| edit.pick.as_deref() == Some(h.model.as_str()));
+    let mut line = row()
+        .key(format!("family-card/handovers/row/{}", h.model))
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .py(4.0)
+        .items_center()
+        .gap(10.0)
+        .radius(10.0)
+        .hover_fill(Color::WHITE.alpha(0.035));
+    line = line.child(
+        el().size(7.0, 7.0)
+            .radius(1.0)
+            .fill(Color::WHITE)
+            .rotate(0.785)
+            .shadow(0.0, 8.0, color),
+    );
+    line = line.child(
+        text(format!("→ {}", h.model))
+            .font(theme::MONO_SM)
+            .color(text_color)
+            .w(220.0)
+            .truncate(),
+    );
+    if manual && editing {
+        line = line
+            .child(handover_date_field(&ui.handover_date, &h.model))
+            .child(
+                editor_chip(
+                    format!("family-card/handovers/date-done/{}", h.model),
+                    "set".into(),
+                )
+                .on_press(|s: &mut State, _: &mut Tx| s.commit_handover_date()),
+            )
+            .child(
+                editor_link(
+                    format!("family-card/handovers/date-cancel/{}", h.model),
+                    "cancel",
+                )
+                .on_press(|s: &mut State, _: &mut Tx| s.cancel_handover_date_edit()),
+            );
+    } else {
+        let date = text(format::short_date(&h.date))
+            .font(theme::MONO_SM)
+            .color(theme::soft());
+        if manual {
+            let model = h.model.clone();
+            line = line.child(
+                date.key(format!("family-card/handovers/date/{}", h.model))
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .on_press(move |s: &mut State, _: &mut Tx| s.start_handover_date_edit(&model)),
+            );
+        } else {
+            line = line.child(date);
+        }
+    }
+    line = line.child(el().grow(1.0));
+    if manual {
+        let model = h.model.clone();
+        line = line
+            .child(
+                editor_link(
+                    format!("family-card/handovers/first/{}", h.model),
+                    "first day",
+                )
+                .on_press({
+                    let model = model.clone();
+                    move |s: &mut State, _: &mut Tx| s.use_first_day_handover(&model)
+                }),
+            )
+            .child(
+                editor_link(
+                    format!("family-card/handovers/place/{}", h.model),
+                    if picked { "placing…" } else { "place" },
+                )
+                .on_press({
+                    let model = model.clone();
+                    move |s: &mut State, _: &mut Tx| s.arm_handover_pick(&model)
+                }),
+            )
+            .child(remove_handover_button(&h.model));
+    }
+    line
+}
+
+fn handover_date_field(edit: &TextEdit, model: &str) -> El {
+    let input = text_input(edit, theme::MONO_SM)
+        .key(format!("family-card/handovers/date-field/{model}"))
+        .label("handover date")
+        .color(theme::text())
+        .placeholder("YYYY-MM-DD", theme::axis())
+        .single_line()
+        .caret_blink(false)
+        .w(120.0)
+        .on_edit(|s: &mut State| &mut s.families.card.as_mut().unwrap().handover_date)
+        .on_submit(|s: &mut State, _: &mut Tx| s.commit_handover_date());
+    row()
+        .h(28.0)
+        .px(10.0)
+        .radius(14.0)
+        .items_center()
+        .fill(Color::WHITE.alpha(0.08))
+        .child(input)
+}
+
+fn remove_handover_button(model: &str) -> El {
+    col()
+        .key(format!("family-card/handovers/remove/{model}"))
+        .size(24.0, 24.0)
+        .radius(12.0)
+        .center()
+        .hover_fill(Color::WHITE.alpha(0.12))
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("remove {model}"))
+        .on_press({
+            let model = model.to_string();
+            move |s: &mut State, _: &mut Tx| s.remove_handover_model(&model)
+        })
+        .child(glyphs::cross(theme::dim()))
+}
+
+fn handover_add(card: &FamilyCard, rows: &[Handover]) -> El {
+    let mut chips = row().w_full().gap(6.0).flex_wrap();
+    let mut any = false;
+    for m in &card.model_starts {
+        if m.first_date.is_none() || rows.iter().any(|h| h.model == m.model) {
+            continue;
+        }
+        any = true;
+        let model = m.model.clone();
+        chips = chips.child(
+            editor_chip(
+                format!("family-card/handovers/add/{}", m.model),
+                m.model.clone(),
+            )
+            .on_press(move |s: &mut State, _: &mut Tx| s.add_handover_model(model.clone())),
+        );
+    }
+    col()
+        .key("family-card/handovers/add")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(if any {
+                "add a model"
+            } else {
+                "all models marked"
+            })
+            .font(theme::LABEL)
+            .color(theme::dim()),
+        )
+        .child(chips)
 }
 
 fn model_order(card: &FamilyCard) -> Vec<usize> {

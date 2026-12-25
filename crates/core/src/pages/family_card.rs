@@ -7,11 +7,12 @@ use crate::aggregate::{self, Achievement, DbResult};
 use crate::families;
 use crate::pages::family::{
     family_series, in_range, leadership, page_dates, range_start, FamilyDay, FamilyHarness,
-    FamilyModel, Handover, History, ModelSpan,
+    FamilyModel, FamilyModelStart, Handover, History, ModelSpan,
 };
 use crate::pages::overview::Range;
-use crate::pages::{fold_quiet, range_palette, Column, ProjectPaint};
-use crate::store::Store;
+use crate::pages::{fold_quiet_between, range_palette, Column, ProjectPaint};
+use crate::rollup::parse_day;
+use crate::store::{Store, StoredHandover};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyCard {
@@ -31,7 +32,16 @@ pub struct FamilyCard {
     pub last_ts: Option<i64>,
     pub peak_day: Option<String>,
     pub peak_day_tokens: i64,
+    /// Effective handovers in the selected range (what the chart draws).
     pub handovers: Vec<Handover>,
+    /// Automatic leadership handovers, all time, for the editor.
+    pub auto_handovers: Vec<Handover>,
+    /// The user's manual handovers, all time; empty when automatic.
+    pub manual_handovers: Vec<Handover>,
+    /// Whether the manual list replaces the automatic one.
+    pub handovers_manual: bool,
+    /// Every all-time model in the family with its first recorded day.
+    pub model_starts: Vec<FamilyModelStart>,
     pub models: Vec<FamilyModel>,
     pub days: Vec<FamilyDay>,
     pub harnesses: Vec<FamilyHarness>,
@@ -44,7 +54,31 @@ impl FamilyCard {
     /// The daily chart's columns: from the first active day to the last,
     /// idle runs of three days or more folded (`pages::fold_quiet`).
     pub fn columns(&self) -> Vec<Column> {
-        fold_quiet(&self.days.iter().map(|d| d.tokens > 0 || d.calls > 0).collect::<Vec<_>>())
+        self.columns_for(&self.handovers)
+    }
+
+    /// Columns for a particular handover list. A manual date outside the
+    /// usage span extends the folded window so its marker has somewhere to
+    /// stand; dates inside quiet runs keep the normal folded column.
+    pub fn columns_for(&self, handovers: &[Handover]) -> Vec<Column> {
+        let active: Vec<bool> = self
+            .days
+            .iter()
+            .map(|d| d.tokens > 0 || d.calls > 0)
+            .collect();
+        let (Some(mut first), Some(mut last)) = (
+            active.iter().position(|&a| a),
+            active.iter().rposition(|&a| a),
+        ) else {
+            return Vec::new();
+        };
+        for h in handovers {
+            if let Some(i) = self.days.iter().position(|d| d.date == h.date) {
+                first = first.min(i);
+                last = last.max(i);
+            }
+        }
+        fold_quiet_between(&active, first, last)
     }
 }
 
@@ -59,6 +93,42 @@ pub struct FamilyProject {
     pub paint: ProjectPaint,
 }
 
+/// Stored manual rows resolved through the user's naming decisions at each
+/// marker's date, so a rename or merge cannot orphan one. Two rows that
+/// resolve to the same model keep the earliest date.
+fn resolve_manual(store: &Store, family: &str, rows: &[StoredHandover]) -> DbResult<Vec<Handover>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = store.model_names()?;
+    let mut by_model: HashMap<String, String> = HashMap::new();
+    for row in rows {
+        let Some(day) = parse_day(&row.date) else {
+            continue;
+        };
+        // Noon UTC keeps the date clear of a local-day split boundary.
+        let ts = day as i64 * 86_400_000 + 43_200_000;
+        let model = names.shown_as(&row.model, ts).to_string();
+        if families::family_for(&model) != family {
+            continue;
+        }
+        by_model
+            .entry(model)
+            .and_modify(|date| {
+                if row.date.as_str() < date.as_str() {
+                    *date = row.date.clone();
+                }
+            })
+            .or_insert_with(|| row.date.clone());
+    }
+    let mut out: Vec<Handover> = by_model
+        .into_iter()
+        .map(|(model, date)| Handover { date, model })
+        .collect();
+    out.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.model.cmp(&b.model)));
+    Ok(out)
+}
+
 pub fn family_card(store: &Store, family: &str, range: Range) -> DbResult<Option<FamilyCard>> {
     let Some(canonical) = families::canonical_family_name(family) else {
         return Ok(None);
@@ -67,15 +137,59 @@ pub fn family_card(store: &Store, family: &str, range: Range) -> DbResult<Option
         return Ok(None);
     };
     let family = detail.family.clone();
+    let is_other = family == "Other";
+    let today = crate::pages::utc_date(aggregate::now_ms());
     let history = History::load(store)?;
     let source_measures = aggregate::model_source_measures(store, range.days())?;
     let order = history.colour_order();
     let color_rank = order.iter().position(|f| f == &family).unwrap_or(0);
+    let auto_handovers = if is_other {
+        Vec::new()
+    } else {
+        leadership(&history, &family, &today)
+    };
+    let stored = if is_other {
+        Default::default()
+    } else {
+        store.family_handovers(&family)?
+    };
+    let handovers_manual = !is_other && stored.custom;
+    let manual_handovers = if is_other {
+        Vec::new()
+    } else {
+        resolve_manual(store, &family, &stored.rows)?
+    };
+    let effective: &[Handover] = if handovers_manual {
+        &manual_handovers
+    } else {
+        &auto_handovers
+    };
     let first_date = history.first_date(&family);
-    let dates = page_dates(range, first_date.as_deref());
+    let first_effective = effective.iter().map(|h| h.date.as_str()).min();
+    let chart_first = match (first_date.as_deref(), first_effective) {
+        (Some(a), Some(b)) => Some(a.min(b).to_string()),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    let dates = page_dates(range, chart_first.as_deref());
     let first_in_range = match range {
-        Range::All => first_date.clone(),
+        Range::All => chart_first.clone(),
         _ => range_start(range),
+    };
+    let handovers: Vec<Handover> = if is_other {
+        Vec::new()
+    } else {
+        effective
+            .iter()
+            .filter(|h| h.date <= today && in_range(&h.date, first_in_range.as_deref()))
+            .cloned()
+            .collect()
+    };
+    let model_starts = if is_other {
+        Vec::new()
+    } else {
+        history.model_starts(&family)
     };
 
     let stats: Vec<_> = detail
@@ -136,20 +250,10 @@ pub fn family_card(store: &Store, family: &str, range: Range) -> DbResult<Option
             .then_with(|| a.project.cmp(&b.project))
     });
 
-    let is_other = family == "Other";
     let achievements = if is_other {
         Vec::new()
     } else {
         aggregate::family_achievements(store, &family)?
-    };
-    let all_handovers = leadership(&history, &family, &crate::pages::utc_date(aggregate::now_ms()));
-    let handovers: Vec<Handover> = if is_other {
-        Vec::new()
-    } else {
-        all_handovers
-            .into_iter()
-            .filter(|h| in_range(&h.date, first_in_range.as_deref()))
-            .collect()
     };
 
     Ok(Some(FamilyCard {
@@ -174,6 +278,10 @@ pub fn family_card(store: &Store, family: &str, range: Range) -> DbResult<Option
         peak_day: detail.peak_day,
         peak_day_tokens: detail.peak_day_tokens,
         handovers,
+        auto_handovers,
+        manual_handovers,
+        handovers_manual,
+        model_starts,
         models: model_rows,
         days,
         harnesses: detail
@@ -197,6 +305,8 @@ mod tests {
     use std::path::Path;
 
     use crate::models::{Source, UsageEvent};
+    use crate::names::NameChange;
+    use crate::store::StoredHandover;
 
     use super::*;
 
@@ -252,6 +362,124 @@ mod tests {
             Some("claude-sonnet-4-5")
         );
         assert!(card.handovers.is_empty());
+    }
+
+    fn date(ms: i64) -> String {
+        crate::pages::utc_date(ms)
+    }
+
+    #[test]
+    fn manual_handovers_replace_automatic_and_filter_by_range() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let now = aggregate::now_ms();
+        store
+            .insert_events(&[
+                event("a", "claude-a", now - 40 * DAY, 100),
+                event("b", "claude-b", now - 2 * DAY, 200),
+                event("c", "claude-b", now - DAY, 200),
+            ])
+            .unwrap();
+        let release = date(now - 50 * DAY);
+        store
+            .set_family_handovers(
+                "Claude",
+                true,
+                &[
+                    StoredHandover {
+                        model: "claude-a".into(),
+                        date: release.clone(),
+                    },
+                    StoredHandover {
+                        model: "claude-b".into(),
+                        date: date(now - 2 * DAY),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let all = family_card(&store, "claude", Range::All).unwrap().unwrap();
+        assert!(all.handovers_manual);
+        assert_eq!(all.handovers, all.manual_handovers);
+        assert_eq!(all.days.first().unwrap().date, release);
+        assert!(matches!(
+            all.columns().first(),
+            Some(Column::Quiet { first: 0, .. })
+        ));
+        assert_eq!(
+            all.model_starts
+                .iter()
+                .find(|m| m.model == "claude-a")
+                .and_then(|m| m.first_date.as_deref()),
+            Some(date(now - 40 * DAY).as_str())
+        );
+
+        let week = family_card(&store, "claude", Range::D7).unwrap().unwrap();
+        assert_eq!(week.handovers.len(), 1);
+        assert_eq!(week.handovers[0].model, "claude-b");
+    }
+
+    #[test]
+    fn an_empty_manual_list_still_replaces_automatic_handovers() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let now = aggregate::now_ms();
+        let mut events = Vec::new();
+        for d in 1..=20 {
+            events.push(event(
+                &format!("a{d}"),
+                "claude-a",
+                now - (60 - d) * DAY,
+                100,
+            ));
+        }
+        for d in 21..=50 {
+            events.push(event(
+                &format!("b{d}"),
+                "claude-b",
+                now - (60 - d) * DAY,
+                500,
+            ));
+        }
+        store.insert_events(&events).unwrap();
+        let auto = family_card(&store, "claude", Range::All).unwrap().unwrap();
+        assert!(!auto.handovers_manual);
+        assert!(!auto.auto_handovers.is_empty());
+
+        store.set_family_handovers("Claude", true, &[]).unwrap();
+        let manual = family_card(&store, "claude", Range::All).unwrap().unwrap();
+        assert!(manual.handovers_manual);
+        assert!(manual.handovers.is_empty());
+        assert_eq!(manual.auto_handovers, auto.auto_handovers);
+    }
+
+    #[test]
+    fn manual_handovers_follow_model_renames() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let now = aggregate::now_ms();
+        store
+            .insert_events(&[
+                event("a", "claude-a", now - 2 * DAY, 100),
+                event("b", "claude-a", now - DAY, 100),
+            ])
+            .unwrap();
+        store
+            .set_family_handovers(
+                "Claude",
+                true,
+                &[StoredHandover {
+                    model: "claude-a".into(),
+                    date: date(now - 2 * DAY),
+                }],
+            )
+            .unwrap();
+        store
+            .change_names(&NameChange::Merge {
+                names: vec!["claude-a".into()],
+                into: "claude-b".into(),
+            })
+            .unwrap();
+        let card = family_card(&store, "claude", Range::All).unwrap().unwrap();
+        assert_eq!(card.manual_handovers[0].model, "claude-b");
+        assert_eq!(card.handovers[0].model, "claude-b");
     }
 
     #[test]

@@ -10,11 +10,13 @@ use rune::{Latest, TextEdit, Tx};
 use tt_core::pages::activity::{activity_page, ActivityPage};
 use tt_core::pages::compare::{compare_page, ComparePage, Spend as SpendAmount};
 use tt_core::pages::families::{families_page, FamiliesPage};
+use tt_core::pages::family::Handover;
 use tt_core::pages::family_card::{family_card, FamilyCard};
 use tt_core::pages::model_card::{model_card, ModelCard};
 use tt_core::pages::models::{models_page, ModelsPage};
 use tt_core::pages::overview::{overview_page, OverviewPage, Range};
 use tt_core::pages::project_card::{project_card, ProjectCard};
+use tt_core::pages::Column;
 use tt_core::pages::projects::{projects_page, ProjectsPage};
 use tt_core::pages::model_names::names_page;
 use tt_core::pages::project_folders::folders_page;
@@ -25,7 +27,7 @@ use tt_core::pages::wackchatter::{
     wackchatter_library, wackchatter_range, WackChatterLibrary, WackChatterRange, WackLibraryState,
 };
 use tt_core::pages::wackcode::{wackcode_calls, wackcode_page, WackCodeCall, WackCodePage};
-use tt_core::store::Store;
+use tt_core::store::{Store, StoredHandover};
 use tt_core::weights::Weights;
 
 use crate::aurora::Swirl;
@@ -817,6 +819,26 @@ pub enum FamilyProjectSort {
     Cost,
 }
 
+/// Which handover story the editor is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverEditMode {
+    Auto,
+    Manual,
+}
+
+/// A family card's handover edits, kept as a draft until `done`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandoverEdit {
+    pub mode: HandoverEditMode,
+    /// All-time rows: the effective list when automatic, the draft when manual.
+    pub rows: Vec<Handover>,
+    pub dirty: bool,
+    /// The row whose date is being typed; the text lives in `FamilyCardUi`.
+    pub date_editing: Option<String>,
+    /// The row waiting for a click on the chart.
+    pub pick: Option<String>,
+}
+
 /// The open family card's own view state. Its data lives in `FamiliesUi::snap`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyCardUi {
@@ -829,6 +851,8 @@ pub struct FamilyCardUi {
     pub hover: Option<usize>,
     pub project_sort: FamilyProjectSort,
     pub search: TextEdit,
+    pub handover_date: TextEdit,
+    pub handover_edit: Option<HandoverEdit>,
 }
 
 impl FamilyCardUi {
@@ -842,8 +866,21 @@ impl FamilyCardUi {
             hover: None,
             project_sort: FamilyProjectSort::Tokens,
             search: TextEdit::default(),
+            handover_date: TextEdit::default(),
+            handover_edit: None,
         }
     }
+}
+
+fn sort_handovers(rows: &mut [Handover]) {
+    rows.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.model.cmp(&b.model)));
+}
+
+fn utc_today() -> String {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
+        .to_string()
 }
 
 /// The last family-card snapshot that landed, and which family and range it is for.
@@ -1231,6 +1268,354 @@ impl State {
         card.hover = None;
         self.families.range = range;
         self.remembered.set_range(RangePref::Families, range);
+    }
+
+    /// Open the family card's handover editor on the story it is showing.
+    pub fn open_handover_editor(&mut self) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        if card.is_other {
+            return;
+        }
+        let (mode, rows) = if card.handovers_manual {
+            (HandoverEditMode::Manual, card.manual_handovers.clone())
+        } else {
+            (HandoverEditMode::Auto, card.auto_handovers.clone())
+        };
+        let Some(ui) = self.families.card.as_mut() else {
+            return;
+        };
+        ui.handovers = true;
+        ui.handover_edit = Some(HandoverEdit {
+            mode,
+            rows,
+            dirty: false,
+            date_editing: None,
+            pick: None,
+        });
+    }
+
+    /// Close the handover editor. `save` writes the draft when it changed.
+    pub fn close_handover_editor(&mut self, save: bool) {
+        let Some(ui) = self.families.card.as_mut() else {
+            return;
+        };
+        let Some(edit) = ui.handover_edit.take() else {
+            return;
+        };
+        if !save || !edit.dirty {
+            return;
+        }
+        let family = ui.family.clone();
+        let custom = edit.mode == HandoverEditMode::Manual;
+        let handovers = if custom {
+            edit.rows
+                .into_iter()
+                .map(|h| StoredHandover {
+                    model: h.model,
+                    date: h.date,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.shared.send(Command::SetFamilyHandovers {
+            family,
+            custom,
+            handovers,
+        });
+    }
+
+    /// Turn the automatic list into an editable manual one.
+    pub fn customize_handovers(&mut self) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        let auto = card.auto_handovers.clone();
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        if edit.mode == HandoverEditMode::Manual {
+            return;
+        }
+        edit.mode = HandoverEditMode::Manual;
+        edit.rows = auto;
+        edit.dirty = true;
+        edit.date_editing = None;
+        edit.pick = None;
+    }
+
+    /// Seed the manual list with every model's first recorded day.
+    pub fn use_first_day_handovers(&mut self) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        let mut rows: Vec<Handover> = card
+            .model_starts
+            .iter()
+            .filter_map(|m| {
+                Some(Handover {
+                    date: m.first_date.clone()?,
+                    model: m.model.clone(),
+                })
+            })
+            .collect();
+        sort_handovers(&mut rows);
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        edit.mode = HandoverEditMode::Manual;
+        edit.rows = rows;
+        edit.dirty = true;
+        edit.date_editing = None;
+        edit.pick = None;
+    }
+
+    /// Put the editor back on the automatic story.
+    pub fn reset_handovers_to_auto(&mut self) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        let auto = card.auto_handovers.clone();
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        edit.mode = HandoverEditMode::Auto;
+        edit.rows = auto;
+        edit.dirty = true;
+        edit.date_editing = None;
+        edit.pick = None;
+    }
+
+    /// Add a model to the manual list at its first recorded day.
+    pub fn add_handover_model(&mut self, model: String) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        let Some(first) = card
+            .model_starts
+            .iter()
+            .find(|m| m.model == model)
+            .and_then(|m| m.first_date.clone())
+        else {
+            return;
+        };
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        if edit.rows.iter().any(|h| h.model == model) {
+            return;
+        }
+        edit.mode = HandoverEditMode::Manual;
+        edit.rows.push(Handover { date: first, model });
+        sort_handovers(&mut edit.rows);
+        edit.dirty = true;
+        edit.date_editing = None;
+        edit.pick = None;
+    }
+
+    /// Set one manual row back to that model's first recorded day.
+    pub fn use_first_day_handover(&mut self, model: &str) {
+        let Some(card) = self.families.card_page() else {
+            return;
+        };
+        let Some(first) = card
+            .model_starts
+            .iter()
+            .find(|m| m.model == model)
+            .and_then(|m| m.first_date.clone())
+        else {
+            return;
+        };
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        if edit.mode != HandoverEditMode::Manual {
+            return;
+        }
+        if let Some(row) = edit.rows.iter_mut().find(|h| h.model == model) {
+            row.date = first;
+            sort_handovers(&mut edit.rows);
+            edit.dirty = true;
+            edit.date_editing = None;
+            edit.pick = None;
+        }
+    }
+
+    pub fn remove_handover_model(&mut self, model: &str) {
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        // Removing an automatic marker is the first manual correction.
+        if edit.mode == HandoverEditMode::Auto {
+            edit.mode = HandoverEditMode::Manual;
+            edit.dirty = true;
+        }
+        let before = edit.rows.len();
+        edit.rows.retain(|h| h.model != model);
+        if edit.rows.len() != before {
+            edit.dirty = true;
+        }
+        if edit.date_editing.as_deref() == Some(model) {
+            edit.date_editing = None;
+        }
+        if edit.pick.as_deref() == Some(model) {
+            edit.pick = None;
+        }
+    }
+
+    pub fn start_handover_date_edit(&mut self, model: &str) {
+        let Some(ui) = self.families.card.as_mut() else {
+            return;
+        };
+        let Some(edit) = ui.handover_edit.as_mut() else {
+            return;
+        };
+        if edit.mode != HandoverEditMode::Manual {
+            return;
+        }
+        let Some(row) = edit.rows.iter().find(|h| h.model == model) else {
+            return;
+        };
+        let date = row.date.clone();
+        edit.date_editing = Some(model.to_string());
+        edit.pick = None;
+        ui.handover_date = TextEdit::new(date);
+    }
+
+    pub fn commit_handover_date(&mut self) {
+        let Some(ui) = self.families.card.as_mut() else {
+            return;
+        };
+        let Some(model) = ui
+            .handover_edit
+            .as_mut()
+            .and_then(|edit| edit.date_editing.take())
+        else {
+            return;
+        };
+        let text = ui.handover_date.text.clone();
+        let Ok(parsed) = text.trim().parse::<jiff::civil::Date>() else {
+            if let Some(edit) = ui.handover_edit.as_mut() {
+                edit.date_editing = Some(model);
+            }
+            return;
+        };
+        let date = parsed.to_string();
+        if date > utc_today() {
+            if let Some(edit) = ui.handover_edit.as_mut() {
+                edit.date_editing = Some(model);
+            }
+            return;
+        }
+        let Some(edit) = ui.handover_edit.as_mut() else {
+            return;
+        };
+        if let Some(row) = edit.rows.iter_mut().find(|h| h.model == model) {
+            row.date = date;
+            sort_handovers(&mut edit.rows);
+            edit.dirty = true;
+        }
+    }
+
+    pub fn cancel_handover_date_edit(&mut self) {
+        if let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        {
+            edit.date_editing = None;
+        }
+    }
+
+    pub fn arm_handover_pick(&mut self, model: &str) {
+        let Some(edit) = self
+            .families
+            .card
+            .as_mut()
+            .and_then(|ui| ui.handover_edit.as_mut())
+        else {
+            return;
+        };
+        if edit.mode != HandoverEditMode::Manual {
+            return;
+        }
+        if edit.rows.iter().any(|h| h.model == model) {
+            edit.pick = (edit.pick.as_deref() != Some(model)).then(|| model.to_string());
+            edit.date_editing = None;
+        }
+    }
+
+    /// Place the armed model on the day under the chart pointer.
+    pub fn place_handover_hover(&mut self) {
+        let f = &mut self.families;
+        let Some(ui) = f.card.as_mut() else {
+            return;
+        };
+        let Some(edit) = ui.handover_edit.as_mut() else {
+            return;
+        };
+        if edit.mode != HandoverEditMode::Manual {
+            return;
+        }
+        let Some(model) = edit.pick.clone() else {
+            return;
+        };
+        let Some(k) = ui.hover else {
+            return;
+        };
+        let Some(card) = f.snap.as_ref().and_then(|s| s.card.as_deref()) else {
+            return;
+        };
+        let cols = card.columns_for(&edit.rows);
+        let Some(col) = cols.get(k) else {
+            return;
+        };
+        let i = match *col {
+            Column::Day(i) => i,
+            Column::Quiet { first, days } => first + days - 1,
+        };
+        let Some(date) = card.days.get(i).map(|d| d.date.clone()) else {
+            return;
+        };
+        if let Some(row) = edit.rows.iter_mut().find(|h| h.model == model) {
+            row.date = date;
+            sort_handovers(&mut edit.rows);
+            edit.dirty = true;
+        }
+        edit.pick = None;
     }
 
     pub fn set_projects_range(&mut self, range: Range) {

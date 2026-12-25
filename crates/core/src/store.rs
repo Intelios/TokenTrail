@@ -56,6 +56,21 @@ pub struct WackContext {
     pub legacy_id: Option<String>,
 }
 
+/// One user-pinned model arrival in a family's manual handovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHandover {
+    pub model: String,
+    /// `YYYY-MM-DD`, UTC.
+    pub date: String,
+}
+
+/// A family's manual handovers and whether they replace the automatic ones.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredHandovers {
+    pub custom: bool,
+    pub rows: Vec<StoredHandover>,
+}
+
 /// TokenTrail's own long-term store. Append-mostly: rows are keyed by
 /// (source, source_event_id) so re-ingesting harness data is always safe,
 /// and upserts let late-finalized token counts (e.g. ZCode) land correctly.
@@ -214,6 +229,18 @@ CREATE TABLE IF NOT EXISTS project_auto_link (
     reason TEXT NOT NULL,
     snapshot TEXT NOT NULL,
     undone INTEGER NOT NULL DEFAULT 0
+);
+-- A user's manual handover dates for a family, one per model. A row in
+-- family_handover_custom means the family uses its manual list (even an
+-- empty one); without one the automatic leadership handovers apply.
+CREATE TABLE IF NOT EXISTS family_handover (
+    family TEXT NOT NULL,
+    model TEXT NOT NULL,
+    date TEXT NOT NULL,
+    PRIMARY KEY(family, model)
+);
+CREATE TABLE IF NOT EXISTS family_handover_custom (
+    family TEXT PRIMARY KEY
 );
 "#;
 
@@ -1902,6 +1929,98 @@ impl Store {
 
     pub fn unhide_model(&self, name: &str) -> Result<(), String> {
         self.change_names(&NameChange::Unhide { name: name.to_string() })
+    }
+
+    /// A family's manual handover markers and whether they replace the
+    /// automatic leadership handovers.
+    pub fn family_handovers(&self, family: &str) -> rusqlite::Result<StoredHandovers> {
+        let conn = self.read_conn();
+        let custom = conn
+            .query_row(
+                "SELECT 1 FROM family_handover_custom WHERE family = ?1",
+                [family],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !custom {
+            return Ok(StoredHandovers::default());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT model, date FROM family_handover WHERE family = ?1 ORDER BY date, model",
+        )?;
+        let rows = stmt
+            .query_map([family], |r| {
+                Ok(StoredHandover {
+                    model: r.get(0)?,
+                    date: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(StoredHandovers { custom, rows })
+    }
+
+    /// Replace a family's manual handovers and its mode in one transaction.
+    /// `custom = false` clears the list and returns the family to automatic.
+    pub fn set_family_handovers(
+        &self,
+        family: &str,
+        custom: bool,
+        rows: &[StoredHandover],
+    ) -> Result<(), String> {
+        let family = family.trim();
+        if family.is_empty() {
+            return Err("cannot set handovers for an empty family".into());
+        }
+        let mut seen = HashSet::new();
+        let mut clean = Vec::new();
+        for row in rows {
+            let model = row.model.trim();
+            if model.is_empty() {
+                return Err("a handover needs a model".into());
+            }
+            let date = row
+                .date
+                .trim()
+                .parse::<jiff::civil::Date>()
+                .map_err(|_| format!("invalid handover date {:?}", row.date))?
+                .to_string();
+            if seen.insert(model.to_string()) {
+                clean.push(StoredHandover {
+                    model: model.to_string(),
+                    date,
+                });
+            }
+        }
+        let conn = self.writer();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("begin handovers transaction: {e}"))?;
+        tx.execute(
+            "DELETE FROM family_handover WHERE family = ?1",
+            params![family],
+        )
+        .map_err(|e| format!("clear handovers: {e}"))?;
+        tx.execute(
+            "DELETE FROM family_handover_custom WHERE family = ?1",
+            params![family],
+        )
+        .map_err(|e| format!("clear handover mode: {e}"))?;
+        if custom {
+            tx.execute(
+                "INSERT INTO family_handover_custom(family) VALUES(?1)",
+                params![family],
+            )
+            .map_err(|e| format!("set handover mode: {e}"))?;
+            for row in &clean {
+                tx.execute(
+                    "INSERT INTO family_handover(family, model, date) VALUES(?1, ?2, ?3)",
+                    params![family, row.model, row.date],
+                )
+                .map_err(|e| format!("write handover: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit handovers: {e}"))
     }
 
     pub fn get_project_colors(&self) -> rusqlite::Result<Vec<ProjectColor>> {
@@ -4051,6 +4170,90 @@ mod tests {
         assert!(store.set_project_color("unknown", "#ff4d00").is_err());
         assert!(store.set_project_color("  ", "#ff4d00").is_err());
         assert!(store.get_project_colors().unwrap().is_empty());
+    }
+
+    #[test]
+    fn family_handovers_round_trip_and_modes() {
+        let store = test_store();
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            StoredHandovers::default()
+        );
+
+        let rows = vec![
+            StoredHandover {
+                model: "claude-b".into(),
+                date: "2026-02-01".into(),
+            },
+            StoredHandover {
+                model: "claude-a".into(),
+                date: "2026-01-01".into(),
+            },
+            // A duplicate model is written once.
+            StoredHandover {
+                model: "claude-a".into(),
+                date: "2026-01-02".into(),
+            },
+        ];
+        store.set_family_handovers("Claude", true, &rows).unwrap();
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            StoredHandovers {
+                custom: true,
+                rows: vec![
+                    StoredHandover {
+                        model: "claude-a".into(),
+                        date: "2026-01-01".into()
+                    },
+                    StoredHandover {
+                        model: "claude-b".into(),
+                        date: "2026-02-01".into()
+                    },
+                ],
+            }
+        );
+
+        // An intentionally empty manual list is still manual.
+        store.set_family_handovers("Claude", true, &[]).unwrap();
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            StoredHandovers {
+                custom: true,
+                rows: Vec::new()
+            }
+        );
+
+        // Back to automatic clears the list and the mode.
+        store.set_family_handovers("Claude", false, &rows).unwrap();
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            StoredHandovers::default()
+        );
+
+        assert!(store
+            .set_family_handovers(
+                "Claude",
+                true,
+                &[StoredHandover {
+                    model: "claude-a".into(),
+                    date: "not-a-date".into(),
+                }]
+            )
+            .is_err());
+        assert!(store
+            .set_family_handovers(
+                "Claude",
+                true,
+                &[StoredHandover {
+                    model: "  ".into(),
+                    date: "2026-01-01".into(),
+                }]
+            )
+            .is_err());
+        assert_eq!(
+            store.family_handovers("Claude").unwrap(),
+            StoredHandovers::default()
+        );
     }
 
     #[test]
