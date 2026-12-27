@@ -18,7 +18,7 @@ use crate::pages::{days_between, next_date, utc_date};
 use crate::rollup::{format_day, ts_to_day, RollupCache};
 use crate::store::{open_readonly, Store};
 use crate::wackchatter::{
-    character_files, character_looks, current_library_path, file_version, has, pinned_colors,
+    character_files, character_looks, co_creator_sessions, current_library_path, file_version, has, pinned_colors,
 };
 
 /// Known purposes in chart, legend and table order. Unknown additive purposes
@@ -231,16 +231,6 @@ fn library_name(root: &Path) -> String {
         .unwrap_or_else(|| "library".into())
 }
 
-fn table_exists(db: &Connection, table: &str) -> bool {
-    db.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-        params![table],
-        |_| Ok(()),
-    )
-    .optional()
-    .is_ok_and(|x| x.is_some())
-}
-
 fn count_deleted_backups(root: &Path) -> i64 {
     let mut n = 0;
     let Ok(entries) = fs::read_dir(root.join("backups")) else { return 0 };
@@ -394,12 +384,7 @@ pub fn wackchatter_library(home: &Path) -> Result<WackChatterLibrary, String> {
     } else {
         0
     };
-    let co_creator_sessions: i64 = if table_exists(&db, "cocreator_sessions") {
-        db.query_row("SELECT COUNT(*) FROM cocreator_sessions", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?
-    } else {
-        0
-    };
+    let co_creator_sessions = co_creator_sessions(&root, &db);
     let deleted_chats = count_deleted_backups(&root);
     let has_messages = user_messages + replies > 0;
 
@@ -1278,6 +1263,55 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn version_fours_library_takes_the_place_of_the_one_it_was_copied_from() {
+        let h = home("version-4");
+        let old = seed(&h);
+        let app = h.join(crate::collectors::wackchatter::APP_DATA).join("WackChatter");
+        let new = app.join("Library");
+        fs::create_dir_all(new.join("characters")).unwrap();
+        fs::copy(old.join(".wackchatter"), new.join(".wackchatter")).unwrap();
+        fs::copy(old.join("chats.db"), new.join("chats.db")).unwrap();
+        fs::write(new.join("wackchatter.json"), "{}").unwrap();
+        add_chat(&Connection::open(old.join("chats.db")).unwrap(), "c1", Some("A.png"), "direct", 1000);
+        let db = Connection::open(new.join("chats.db")).unwrap();
+        for id in ["c1", "c2"] {
+            add_chat(&db, id, Some("B.png"), "direct", 1000);
+        }
+        db.execute("INSERT INTO cocreator_sessions VALUES('s1')", []).unwrap();
+        let shown = || {
+            let lib = wackchatter_library(&h).unwrap();
+            assert_eq!(lib.id, "lib-1", "a copy goes by the same name");
+            (lib.name, lib.top_character.unwrap(), lib.habits.co_creator_sessions)
+        };
+
+        // The app makes an empty library by itself, and that is nobody's yet.
+        fs::write(new.join("characters/.DS_Store"), "").unwrap();
+        assert_eq!(shown(), ("library".into(), "A.png".into(), 0));
+        let before = wackchatter::source_stamp(&h);
+        fs::write(new.join("characters/B.png"), "").unwrap();
+        assert_eq!(shown(), ("Library".into(), "B.png".into(), 1));
+        assert_ne!(wackchatter::source_stamp(&h), before);
+
+        // Its sessions are folders. A deleted one from version 3 leaves an empty one.
+        for (id, file) in [("s1", "session.jsonl"), ("s2", "session.jsonl"), ("s3", "from-3.json")] {
+            let folder = new.join("cocreator/sessions").join(id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(file), "{}").unwrap();
+        }
+        assert_eq!(shown().2, 2);
+
+        // Moved to a drive, it is still the one, also while that isn't there.
+        drop(db);
+        let drive = h.join("Drive");
+        fs::rename(&new, &drive).unwrap();
+        assert_eq!(shown().0, "library");
+        fs::write(app.join("library.json"), json!({"version":1,"library":drive}).to_string()).unwrap();
+        assert_eq!(shown().0, "Drive");
+        fs::rename(&drive, h.join("unplugged")).unwrap();
+        assert!(wackchatter_library(&h).unwrap().state == WackLibraryState::Unavailable);
     }
 
     #[test]

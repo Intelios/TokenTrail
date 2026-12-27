@@ -1,6 +1,6 @@
 //! WackChatter's current library, read-only. No transcript text crosses the IPC boundary.
 use crate::{
-    collectors::wackchatter::{library_key, pointed_library},
+    collectors::wackchatter::{current_library, library_key},
     store::{open_readonly, Store},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -130,23 +130,17 @@ pub struct Stats {
     pub name: String,
 }
 
+/// Every library known, the current one first: a copy goes by the same id as the one
+/// it was made from, and then the first counts.
 fn paths(store: &Store, home: &Path) -> Vec<PathBuf> {
-    let current = pointed_library(&home.join(".wackchatter"));
-    let mut paths: Vec<PathBuf> = store
-        .known_paths("wackchatter:library")
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    if let Some(p) = current {
-        if !paths.contains(&p) {
-            paths.push(p);
-        }
-    }
-    paths
+    let current = current_library(home);
+    let known = store.known_paths("wackchatter:library").into_iter().map(PathBuf::from);
+    let known: Vec<PathBuf> = known.filter(|p| Some(p) != current.as_ref()).collect();
+    current.into_iter().chain(known).collect()
 }
 pub fn libraries(store: &Store, home: &Path) -> Vec<Library> {
-    let current = pointed_library(&home.join(".wackchatter"));
-    let mut by_id = BTreeMap::new();
+    let current = current_library(home);
+    let mut by_id: BTreeMap<String, Library> = BTreeMap::new();
     for path in paths(store, home) {
         let id = if path.join("chats.db").exists() {
             library_key(&path)
@@ -165,7 +159,8 @@ pub fn libraries(store: &Store, home: &Path) -> Vec<Library> {
             available: path.join("chats.db").exists(),
             current: current.as_ref() == Some(&path),
         };
-        if !by_id.contains_key(&id) || item.available {
+        let had = by_id.get(&id).is_some_and(|had| had.available || !item.available);
+        if !had {
             by_id.insert(id, item);
         }
     }
@@ -380,11 +375,25 @@ pub(crate) fn safe_file(root: &Path, base: &Path, id: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// The library WackChatter's pointer names, whether or not it is reachable.
+/// The library to show, whether or not it is reachable: WackChatter 4's once
+/// somebody is in it, else the one version 3's pointer names.
 pub fn current_library_path(home: &Path) -> Option<PathBuf> {
-    let raw = fs::read(home.join(".wackchatter/library.json")).ok()?;
-    let v: Value = serde_json::from_slice(&raw).ok()?;
-    Some(PathBuf::from(v.get("dataDir")?.as_str()?))
+    current_library(home)
+}
+
+/// How many Co-Creator sessions there are. WackChatter 4 has a folder for each,
+/// version 3's included once they came along; a deleted one of those leaves its
+/// folder, without a session in it.
+pub(crate) fn co_creator_sessions(root: &Path, db: &Connection) -> i64 {
+    let folders = fs::read_dir(root.join("cocreator/sessions")).into_iter().flatten().flatten();
+    let there: Vec<bool> = folders.map(|e| e.path().join("session.jsonl").exists()).collect();
+    if !there.is_empty() {
+        there.into_iter().filter(|there| *there).count() as i64
+    } else if has(db, "cocreator_sessions", "id") {
+        scalar(db, "SELECT COUNT(*) FROM cocreator_sessions")
+    } else {
+        0
+    }
 }
 
 fn metadata_ns_len(path: &Path) -> (i64, u64) {
@@ -446,8 +455,8 @@ fn hash_tree(h: &mut u64, tag: &str, dir: &Path) {
 }
 
 /// A cheap filesystem fingerprint of everything the WackChatter page reads:
-/// the current pointer, the database and its WAL, settings, character assets
-/// and backup metadata. No file contents are read.
+/// the current pointer, the database and its WAL, settings, character assets,
+/// Co-Creator sessions and backup metadata. No file contents are read.
 pub fn source_stamp(home: &Path) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     let ptr = home.join(".wackchatter/library.json");
@@ -463,6 +472,7 @@ pub fn source_stamp(home: &Path) -> u64 {
         ("wal", root.join("chats.db-wal")),
         ("settings", root.join("settings.json")),
         ("marker", root.join(".wackchatter")),
+        ("sessions", root.join("cocreator/sessions")),
     ] {
         hash_file_state(&mut h, tag, &path);
     }
@@ -955,7 +965,7 @@ pub fn stats(
         persona_cast,
         colors: pinned_colors(&root),
         co_creator_sessions: if character.is_none() && group.is_none() {
-            scalar(&db, "SELECT COUNT(*) FROM cocreator_sessions")
+            co_creator_sessions(&root, &db)
         } else {
             0
         },

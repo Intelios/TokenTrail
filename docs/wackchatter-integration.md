@@ -27,6 +27,15 @@ Generation identity is independent of its memberships in libraries and conversat
 Library identity is the `created` string in `.wackchatter`, with canonical directory as a
 legacy fallback. Character identity is its bare PNG filename, qualified by library.
 Persona identity is its opaque filename stem. Group replies use message character_id.
+
+Version 3 names its library in `~/.wackchatter/library.json` (`dataDir`). Version 4 keeps its
+own in `WackChatter/Library` in the user's application data (on a Mac `~/Library/Application
+Support`), or where `library.json` beside that folder says it was moved (`library`), and marks
+it with a `wackchatter.json` inside. TokenTrail shows version 4's as soon as there is a
+character in it, and version 3's otherwise. It reads the chats of both. A copy has the identity
+of the library it was made from, and the same chats and generations, so what is in both counts
+once. Version 4's Co-Creator sessions are the folders in `cocreator/sessions` that hold a
+`session.jsonl`.
 For aura display TokenTrail reads only `dialogueColors` from the library's settings.json,
 read-only: custom colour lists by those identities; portrait-derived colours are extracted
 from the stripped portrait instead.

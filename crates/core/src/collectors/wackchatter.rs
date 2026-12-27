@@ -27,13 +27,15 @@ use std::{
 /// same `source_event_id` from the generation id WackChatter mints per request, so the
 /// store's upsert collapses the overlap instead of double-counting it.
 ///
-/// `~/.wackchatter/library.json` is how the database half is found at all — the library
-/// moves, and the pointer is written outside it for exactly this reason.
+/// `~/.wackchatter/library.json` is how version 3's database half is found at all — the
+/// library moves, and the pointer is written outside it for exactly this reason. Version 4
+/// is an app and keeps its library in its own folder ([`app_library`]), usually as a copy
+/// of that one: same chats, same ids, so what is in both is one event.
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
     let dir = home.join(".wackchatter");
-    if !dir.exists() {
+    if !dir.exists() && app_library(home).is_none() {
         return Ok(0);
     }
     let files = log_files(&dir);
@@ -51,7 +53,7 @@ pub fn collect(store: &Store, home: &Path) -> Result<usize, String> {
         }
         // The database half never fails the sync: a library that has moved, been deleted,
         // or is mid-write is a normal state, and the log is still worth reading.
-        collect_db(b, &dir);
+        collect_db(b, home);
         Ok(())
     })?;
     if errors.is_empty() {
@@ -331,12 +333,54 @@ fn project_for(character: Option<&str>) -> Option<String> {
 // The transcripts
 // ---------------------------------------------------------------------------
 
-/// Which library WackChatter published on its last boot.
+/// Where an app keeps its own data, below the home folder.
+pub(crate) const APP_DATA: &str = if cfg!(target_os = "macos") {
+    "Library/Application Support"
+} else if cfg!(windows) {
+    "AppData/Roaming"
+} else {
+    ".local/share"
+};
+
+/// WackChatter 4's library: in the app's folder, or where the note beside it says it was
+/// moved to. A moved one counts while it can't be reached too, as on a drive that isn't
+/// plugged in.
+///
+/// The app makes an empty library by itself, so one without a character is nobody's yet and
+/// must not stand in for version 3's.
+fn app_library(home: &Path) -> Option<PathBuf> {
+    let folder = home.join(APP_DATA).join("WackChatter");
+    let moved = std::fs::read_to_string(folder.join("library.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("library").and_then(|x| x.as_str()).map(PathBuf::from))
+        .filter(|path| path.is_absolute());
+    let was_moved = moved.is_some();
+    let root = moved.unwrap_or_else(|| folder.join("Library"));
+    if !root.join("chats.db").exists() {
+        return was_moved.then_some(root);
+    }
+    let somebody = std::fs::read_dir(root.join("characters"))
+        .is_ok_and(|all| all.flatten().any(|e| !e.file_name().to_string_lossy().starts_with('.')));
+    somebody.then_some(root)
+}
+
+/// The library to show, whether or not it can be reached: version 4's once somebody is in
+/// it, else the one version 3's pointer names.
+pub(crate) fn current_library(home: &Path) -> Option<PathBuf> {
+    app_library(home).or_else(|| {
+        let raw = std::fs::read(home.join(".wackchatter/library.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        Some(PathBuf::from(v.get("dataDir")?.as_str()?))
+    })
+}
+
+/// Which library WackChatter 3 published on its last boot.
 ///
 /// Only ever the *current* one, because that is all the pointer can say — it is rewritten
 /// on every launch and a machine can hold several libraries. Reading only this one would
 /// mean the rest stop being kept current the moment someone launches the other install.
-pub(crate) fn pointed_library(dir: &Path) -> Option<PathBuf> {
+fn pointed_library(dir: &Path) -> Option<PathBuf> {
     let raw = std::fs::read_to_string(dir.join("library.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let data_dir = PathBuf::from(v.get("dataDir").and_then(|x| x.as_str())?);
@@ -361,6 +405,17 @@ pub(crate) fn library_key(data_dir: &Path) -> String {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.get("created").and_then(|c| c.as_str()).map(String::from))
         .unwrap_or_else(|| data_dir.display().to_string())
+}
+
+/// What a library's cursors go by. A copy in version 4 has the identity of the one it was
+/// made from, and both can be written in, so they must not share one either. Version 4 marks
+/// its libraries with a file of its own.
+fn cursor_key(data_dir: &Path, library: &str) -> String {
+    if data_dir.join("wackchatter.json").exists() {
+        format!("{library}:v4")
+    } else {
+        library.to_string()
+    }
 }
 
 /// One SQL shape for both transcript tables.
@@ -458,10 +513,10 @@ struct SwipeExtra {
 /// each library as it appears and reading all of them makes "WackChatter" one source
 /// regardless of how many libraries are behind it. Each keeps its own cursor, so this
 /// costs one cheap no-op query per idle library per sync.
-fn collect_db(b: &mut Batch<'_>, dir: &Path) {
+fn collect_db(b: &mut Batch<'_>, home: &Path) {
     const REGISTRY: &str = "wackchatter:library";
-    if let Some(current) = pointed_library(dir) {
-        let _ = b.remember_path(REGISTRY, &current.display().to_string());
+    for found in [pointed_library(&home.join(".wackchatter")), app_library(home)].into_iter().flatten() {
+        let _ = b.remember_path(REGISTRY, &found.display().to_string());
     }
     for path in b.known_paths(REGISTRY) {
         collect_library(b, Path::new(&path));
@@ -489,6 +544,7 @@ fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
         return Some(());
     }
     let conn = open_readonly(&db).ok()?;
+    let cursor = cursor_key(data_dir, &library);
 
     // Two cursors per library, because the two tables advance independently: a week of
     // Co-Creator work must not be skipped because a chat was touched more recently.
@@ -502,7 +558,7 @@ fn collect_library(b: &mut Batch<'_>, data_dir: &Path) -> Option<()> {
             "cocreator",
         ),
     ] {
-        let key = &format!("wackchatter:{scope}:{library}");
+        let key = &format!("wackchatter:{scope}:{cursor}");
         // Overlapping the watermark covers the window between a swipe being written and
         // its chat's `modified` settling, the same guard opencode.rs uses.
         let upgraded = b.watermark(&format!("{key}:context-v2")) > 0;
@@ -1241,6 +1297,67 @@ mod tests {
             sessions(&store),
             vec!["chat-a", "chat-a2", "chat-b", "chat-b2"]
         );
+    }
+
+    /// Version 4 works on a copy of version 3's library: the same identity and the same
+    /// chats, each with its own cursor, or the newest chat of one hides what is new in the other.
+    #[test]
+    fn version_4s_copy_is_read_beside_the_original_and_shared_chats_count_once() {
+        let home = test_home("wc-v4");
+        let store = test_store("wc-v4");
+        let old = seed_named_library(&home, "Old", "chat-a", LEGACY_SWIPE, 1756634405000);
+        let old = old.parent().unwrap().to_path_buf();
+        let new = seed_named_library(
+            &home,
+            &format!("{APP_DATA}/WackChatter/Library"),
+            "chat-a",
+            LEGACY_SWIPE,
+            1756634405000,
+        );
+        let new = new.parent().unwrap().to_path_buf();
+        std::fs::copy(old.join(".wackchatter"), new.join(".wackchatter")).unwrap();
+        std::fs::write(new.join("wackchatter.json"), "{}").unwrap();
+        aim_pointer(&home, &old);
+        let count = |store: &Store| -> i64 {
+            store
+                .read_conn()
+                .query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // Nobody is in it yet.
+        add_chat(&new, "chat-new", LEGACY_SWIPE, 1756635000000);
+        collect(&store, &home).unwrap();
+        assert_eq!(sessions(&store), ["chat-a"]);
+
+        // Somebody goes on in version 3, later than anything in the copy.
+        std::fs::create_dir_all(new.join("characters")).unwrap();
+        std::fs::write(new.join("characters/Ayla.png"), "").unwrap();
+        add_chat(&old, "chat-old", LEGACY_SWIPE, 1756720805000);
+        collect(&store, &home).unwrap();
+        assert_eq!(sessions(&store), ["chat-a", "chat-new", "chat-old"]);
+        assert_eq!(count(&store), 3, "chat-a is in both and counts once");
+
+        add_chat(&new, "chat-newer", LEGACY_SWIPE, 1756700000000);
+        collect(&store, &home).unwrap();
+        assert_eq!(sessions(&store), ["chat-a", "chat-new", "chat-newer", "chat-old"]);
+        assert_eq!(count(&store), 4);
+        assert_eq!(collect(&store, &home).unwrap(), 0, "an idle sync reads nothing");
+    }
+
+    /// Without version 3 there is no `~/.wackchatter` when recording is off.
+    #[test]
+    fn version_4_alone_is_enough() {
+        let home = test_home("wc-v4-alone");
+        let store = test_store("wc-v4-alone");
+        let name = format!("{APP_DATA}/WackChatter/Library");
+        let db = seed_named_library(&home, &name, "chat-a", LEGACY_SWIPE, 1756634405000);
+        let characters = db.parent().unwrap().join("characters");
+        std::fs::create_dir_all(&characters).unwrap();
+        std::fs::write(characters.join("Ayla.png"), "").unwrap();
+        std::fs::remove_dir_all(home.join(".wackchatter")).unwrap();
+        collect(&store, &home).unwrap();
+        assert_eq!(sessions(&store), ["chat-a"]);
     }
 
     /// An unplugged drive is not a deleted library.
