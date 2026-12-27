@@ -102,8 +102,9 @@ pub enum Command {
         custom: bool,
         handovers: Vec<StoredHandover>,
     },
-    /// Open WackChatter's verified frontend for this library. Not a store
-    /// write: the service hands it to a short worker and reports the result.
+    /// Open this library in the WackChatter app, or in version 3's verified
+    /// frontend where there is no app. Not a store write: the service hands it
+    /// to a short worker and reports the result.
     /// `character` opens it on them.
     OpenWackChatter { library: String, character: Option<String> },
 }
@@ -433,7 +434,7 @@ fn apply_all(shared: &Arc<Shared>, store: &Arc<Store>, commands: Vec<(u64, Comma
             Command::OpenWackChatter { library, character } => {
                 let (shared, home, library, character) = (Arc::clone(shared), home(), library.clone(), character.clone());
                 std::thread::spawn(move || {
-                    let result = open_wackchatter(&home, &library, character.as_deref());
+                    let result = open_wackchatter(&home, &library, character.as_deref(), launch_url);
                     *shared.open_result.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, result));
                     shared.wake();
                 });
@@ -568,18 +569,34 @@ fn start_export(shared: &Arc<Shared>, format: Format) {
     });
 }
 
-fn open_wackchatter(home: &std::path::Path, library: &str, character: Option<&str>) -> Result<(), String> {
-    let url = wackchatter::destination(home, library, None, character)?;
-    launch_url(&url)
+/// The app comes first. Where the system knows none, its link opens nothing,
+/// and WackChatter 3 is a page that has to be running. There is no app for
+/// Windows yet, which would ask the user what to open such a link with.
+fn open_wackchatter(
+    home: &std::path::Path,
+    library: &str,
+    character: Option<&str>,
+    launch: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if cfg!(not(windows)) && launch(&wackchatter::app_link(library, None, character)).is_ok() {
+        return Ok(());
+    }
+    launch(&wackchatter::destination(home, library, None, character)?)
 }
 
-#[cfg(target_os = "macos")]
+/// Tests open nothing on the computer they run on.
+#[cfg(test)]
+fn launch_url(_: &str) -> Result<(), String> {
+    Err("Could not open WackChatter.".into())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
 fn launch_url(url: &str) -> Result<(), String> {
     let status = std::process::Command::new("open").arg(url).status().map_err(|e| e.to_string())?;
     status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn launch_url(url: &str) -> Result<(), String> {
     let status = std::process::Command::new("cmd")
         .args(["/C", "start", ""])
@@ -589,7 +606,7 @@ fn launch_url(url: &str) -> Result<(), String> {
     status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 fn launch_url(url: &str) -> Result<(), String> {
     let status = std::process::Command::new("xdg-open").arg(url).status().map_err(|e| e.to_string())?;
     status.success().then_some(()).ok_or_else(|| "Could not open WackChatter.".into())
@@ -719,6 +736,27 @@ mod tests {
         assert_eq!(shared.generation.load(Ordering::SeqCst), 1, "Settings says when");
         assert_eq!(say(Ok(Answer::Same)).failed, None);
         assert_eq!(store.price_list_tag().as_deref(), Some("a"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn the_wackchatter_app_is_asked_before_its_page() {
+        let home = std::env::temp_dir().join(format!("tokentrail-no-wackchatter-{}", std::process::id()));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let open = |there: bool| {
+            asked.borrow_mut().clear();
+            let launch = |url: &str| {
+                asked.borrow_mut().push(url.to_string());
+                there.then_some(()).ok_or_else(|| "nobody".to_string())
+            };
+            open_wackchatter(&home, "library", Some("Captain Ito.png"), launch)
+        };
+        assert_eq!(open(true), Ok(()));
+        let link = "wackchatter://open?library=library&character=Captain+Ito.png";
+        assert_eq!(*asked.borrow(), [link]);
+        // Without the app, version 3 has to be running.
+        assert!(open(false).unwrap_err().contains("Start WackChatter"));
+        assert_eq!(*asked.borrow(), [link], "a page that isn't there is not opened");
     }
 
     #[test]

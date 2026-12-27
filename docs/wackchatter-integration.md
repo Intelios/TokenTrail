@@ -33,8 +33,17 @@ from the stripped portrait instead.
 
 `tokentrail://wackchatter?library=<id>&character=<optional-id>` opens the Stats destination,
 or that character's card in it.
+
+`wackchatter://open?library=<id>&chat=<id>` or `&character=<id>` opens a chat, or a character's
+card in the Studio, in the WackChatter 4 app; without either it only brings the app forward. A
+`chat` wins over a `character`, and anything else in the link is ignored. The app compares the
+library with its own and says so when it is another one, or when what the link names isn't in
+it. TokenTrail tries this link first, except on Windows, where there is no such app yet. A copied library keeps its identity, so it works for a
+library TokenTrail knows from version 3.
+
+Where no app takes that link, version 3 is asked.
 `~/.wackchatter/runtime.json` contains `{version:1, libraryId, apiUrl, frontendUrl}` for
-the running normal library. It is separate from library.json, follows relocation, and
+its running normal library. It is separate from library.json, follows relocation, and
 is never published by WC_DATA_DIR scratch launches. GET /api/integration returns the
 same identity. TokenTrail validates loopback URLs and the live library identity before
 opening `<frontendUrl>/?ttLibrary=<id>&ttChat=<id>` or `&ttCharacter=<id>`.

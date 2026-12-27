@@ -1089,8 +1089,22 @@ fn loopback(raw: &str) -> Result<url::Url> {
     Ok(u)
 }
 
+/// The link that opens `library` (optionally one chat or character) in the
+/// WackChatter 4 app, which checks the library itself and says so when it is
+/// another one. `docs/wackchatter-integration.md` has its shape.
+pub fn app_link(library: &str, chat: Option<&str>, character: Option<&str>) -> String {
+    let mut link = url::Url::parse("wackchatter://open").expect("a constant");
+    link.query_pairs_mut().append_pair("library", library);
+    if let Some(id) = chat {
+        link.query_pairs_mut().append_pair("chat", id);
+    } else if let Some(id) = character {
+        link.query_pairs_mut().append_pair("character", id);
+    }
+    link.into()
+}
+
 /// Where to send the user to open `library` (optionally one chat or character) in
-/// the running WackChatter, after checking the live app really serves that
+/// the running WackChatter 3, after checking the live app really serves that
 /// library. Blocks for at most a few seconds: call it off the UI thread.
 pub fn destination(
     home: &Path,
@@ -1733,6 +1747,26 @@ mod tests {
                 .chats,
             2
         );
+    }
+
+    #[test]
+    fn a_link_to_the_app_names_the_library_and_where_in_it() {
+        let read = |link: String| -> Vec<(String, String)> {
+            assert!(link.starts_with("wackchatter://open?library="), "{link}");
+            let link = url::Url::parse(&link).unwrap();
+            link.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let library = pair("library", "2026-01-02T03:04:05.678Z");
+        assert_eq!(read(app_link(&library.1, None, None)).len(), 1);
+        let somebody = pair("character", "A & É+1.png");
+        let link = app_link(&library.1, None, Some(&somebody.1));
+        assert_eq!(read(link), [library.clone(), somebody]);
+        let chat = pair("chat", "chat with spaces");
+        let link = app_link(&library.1, Some(&chat.1), Some("A.png"));
+        assert_eq!(read(link), [library, chat]);
     }
 
     #[test]
